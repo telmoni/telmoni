@@ -9190,13 +9190,20 @@ fn a_check_outside_a_chat_prints_what_the_checker_found() {
     let checkout = says_two_uncommitted();
     let sent = checkout.0.join("sent");
     let before = checkout.state();
-    let said = "I could not run the tests.\n\
+    let new_file = if cfg!(target_os = "linux") {
+        "/tmp/telmoni-review-7-0/tree/new.txt"
+    } else {
+        "new.txt"
+    };
+    let said = format!(
+        "I could not run the tests.\n\
                 FINDING 1: a.txt:1: says two (sure)\n\
-                FINDING 2: `/tmp/telmoni-review-7-0/tree/new.txt:1`: nothing reads it (unsure)\n\
+                FINDING 2: `{new_file}:1`: nothing reads it (unsure)\n\
                 FINDING 3: the change has no test (likely)\n\
-                CHECK: findings\n";
+                CHECK: findings\n"
+    );
     let (ended, printed, hints, started) =
-        check_outside(&checkout, Outside::answering(look(&sent, said), "yes"));
+        check_outside(&checkout, Outside::answering(look(&sent, &said), "yes"));
     assert_eq!(ended.unwrap(), check::Outcome::Findings);
     assert_eq!(check::Outcome::Findings.status(), 3);
     assert_eq!(started, 1);
@@ -9231,17 +9238,19 @@ fn a_check_outside_a_chat_prints_what_the_checker_found() {
     );
     assert_eq!(
         printed,
-        "[checker · Small · check · finished]\n\
+        format!(
+            "[checker · Small · check · finished]\n\
          \x20 | I could not run the tests.\n\
          \x20 | FINDING 1: a.txt:1: says two (sure)\n\
-         \x20 | FINDING 2: `/tmp/telmoni-review-7-0/tree/new.txt:1`: nothing reads it (unsure)\n\
+         \x20 | FINDING 2: `{new_file}:1`: nothing reads it (unsure)\n\
          \x20 | FINDING 3: the change has no test (likely)\n\
          \x20 | CHECK: findings\n\
          Finding 1: a.txt, around line 1, as the checker read it:\n\
          \x20 |    1  two\n\
-         Finding 2: /tmp/telmoni-review-7-0/tree/new.txt, around line 1, as the checker read it:\n\
+         Finding 2: {new_file}, around line 1, as the checker read it:\n\
          \x20 |    1  new\n\
          Check by checker · Small: 3 findings in what differs from the last commit (2 files)\n"
+        )
     );
     assert!(!format!("{printed}{hints}").contains("synthetic-value"));
     assert_eq!(checkout.state(), before);

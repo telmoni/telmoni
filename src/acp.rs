@@ -305,9 +305,9 @@ impl Agent {
         }
         self.outbox = None;
         if !self.exits_within(GRACE) {
-            signal_group(self.group, "TERM");
+            signal_group(self.group, GroupSignal::Terminate);
             if !self.exits_within(GRACE) {
-                signal_group(self.group, "KILL");
+                signal_group(self.group, GroupSignal::Kill);
             }
         }
         // What it started may have outlived it, in its group.
@@ -441,14 +441,14 @@ pub fn watch(group: u32, mut told: impl Read) {
 /// ⚠ Each signal goes only to a group that still has a process in it, since
 /// an id whose group has emptied can come to name another.
 pub(crate) fn end_group(group: u32) {
-    if !signal_group(group, "0") {
+    if !signal_group(group, GroupSignal::Probe) {
         return;
     }
-    signal_group(group, "TERM");
+    signal_group(group, GroupSignal::Terminate);
     let deadline = Instant::now() + GRACE;
-    while signal_group(group, "0") {
+    while signal_group(group, GroupSignal::Probe) {
         if Instant::now() >= deadline {
-            signal_group(group, "KILL");
+            signal_group(group, GroupSignal::Kill);
             return;
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -488,32 +488,31 @@ pub(crate) fn own_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn own_group(_command: &mut Command) {}
 
-/// Sends `signal` to every process in `group`, and says whether there was
-/// one to send it to; signal `0` only asks.
+enum GroupSignal {
+    Probe,
+    Terminate,
+    Kill,
+}
+
+/// A direct group signal avoids platform differences in how kill parses negative PIDs.
 #[cfg(unix)]
-fn signal_group(group: u32, signal: &str) -> bool {
-    // 0 and 1 would name this process's own group and every process.
-    if group <= 1 {
+fn signal_group(group: u32, signal: GroupSignal) -> bool {
+    use nix::sys::signal::{Signal, killpg};
+    use nix::unistd::Pid;
+
+    let Ok(pid) = i32::try_from(group) else {
         return false;
-    }
-    let sent = Command::new("/bin/kill")
-        .arg(format!("-{signal}"))
-        .arg(format!("-{group}"))
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-    match sent {
-        Ok(status) => status.success(),
-        Err(err) => {
-            debug!("no /bin/kill to end the agent's processes with: {err}");
-            false
-        }
-    }
+    };
+    let signal = match signal {
+        GroupSignal::Probe => None,
+        GroupSignal::Terminate => Some(Signal::SIGTERM),
+        GroupSignal::Kill => Some(Signal::SIGKILL),
+    };
+    pid > 1 && killpg(Pid::from_raw(pid), signal).is_ok()
 }
 
 #[cfg(not(unix))]
-fn signal_group(_group: u32, _signal: &str) -> bool {
+fn signal_group(_group: u32, _signal: GroupSignal) -> bool {
     false
 }
 
