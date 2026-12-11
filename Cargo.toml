@@ -1,0 +1,127 @@
+[package]
+name = "telmoni"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Command-line client for Telmoni: one chat with the coding agents on this machine, and a sign-in from a terminal to see the workspaces you belong to."
+keywords = ["telmoni", "cli"]
+categories = ["command-line-utilities"]
+# What `cargo install` builds, and nothing else of the repository.
+include = ["/src", "/README.md", "/LICENSE", "/NOTICE"]
+default-run = "telmoni"
+
+[[bin]]
+name = "telmoni"
+path = "src/main.rs"
+
+[lib]
+name = "telmoni"
+path = "src/lib.rs"
+
+[workspace]
+resolver = "3"
+members = [
+    ".",
+    "xtask",
+]
+default-members = ["."]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+authors = ["Kendrick Lawton"]
+repository = "https://github.com/telmoni/telmoni"
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+strip         = "symbols"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[workspace.dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "wrap_help", "env"] }
+serde_json = "1"
+tracing = "0.1"
+# `signal` is for the Ctrl-C that stops a chat's turn (`main.rs`).
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "process", "signal"] }
+serde = { version = "1", features = ["derive"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+dirs = "7"
+# Opens the sign-in page for a person who asks, at a terminal (`main.rs`).
+open = "5"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+open = { workspace = true }
+hyper-rustls = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+rustyline = { version = "19", default-features = false }
+# The Agent Client Protocol's own SDK (`src/acp.rs`). One exact version:
+# `session/options` is behind a feature its semver does not cover.
+agent-client-protocol = { version = "=5.8.0", features = ["unstable_session_options", "unstable_end_turn_token_usage"] }
+# The channels between the chat's threads and the SDK's connection.
+futures = { version = "0.3", default-features = false, features = ["std"] }
+
+# The macOS Keychain, where a Mac keeps the saved login (`src/auth/storage.rs`).
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = { version = "3.7", default-features = false }
+
+[target."cfg(unix)".dependencies]
+nix = { version = "0.31.4", default-features = false, features = ["signal", "term"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+
+use_self = "warn"
+manual_let_else = "warn"
+unnested_or_patterns = "warn"
+ignored_unit_patterns = "warn"
+semicolon_if_nothing_returned = "warn"
+elidable_lifetime_names = "warn"
+needless_raw_string_hashes = "warn"
+map_unwrap_or = "warn"
+unused_async = "warn"
+useless_let_if_seq = "warn"
+unnecessary_wraps = "warn"
+match_wildcard_for_single_variants = "warn"
+cast_possible_truncation = "warn"
+cast_precision_loss = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cast_lossless = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+allow_attributes_without_reason = "warn"
+allow_attributes = "warn"
+
+[lints]
+workspace = true

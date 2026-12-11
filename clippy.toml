@@ -1,0 +1,9 @@
+# Allow unwrap/expect/panic/indexing in tests. The clippy lints in Cargo.toml
+# deny them in non-test code. An exception there is
+# written `#[expect(lint, reason = "…")]`: `allow_attributes` warns on `#[allow]`, and
+# the gate's `-D warnings` makes that fatal.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true

@@ -1,0 +1,5 @@
+# `cargo xtask <cmd>` → runs the dev-orchestration crate (the cargo-xtask pattern).
+# `cargo xtask ci` is the full local gate (fmt, toolchain = rust-version, clippy -D warnings,
+# build, test, docs, deny).
+[alias]
+xtask = "run --locked --quiet --package xtask --"

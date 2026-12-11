@@ -1,0 +1,573 @@
+//! Telmoni's command-line entry point for terminal chats and ACP editor threads.
+
+#![forbid(unsafe_code)]
+
+use std::io::{BufRead, IsTerminal};
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+use tracing_subscriber::{EnvFilter, fmt};
+
+use telmoni::acp;
+use telmoni::agents::Roots;
+use telmoni::auth::{CredentialsStore, NotSignedIn, SessionEnded};
+use telmoni::chat::Event;
+use telmoni::commands::{agent, chat, check, config_cmd, eval, login, logout, status, workspaces};
+use telmoni::config::{Config, load_config};
+use telmoni::transport::ReqwestTransport;
+
+#[derive(Parser)]
+#[command(
+    name = "telmoni",
+    version,
+    about = "Work with your coding agents in one conversation",
+    long_about = "Work with your installed coding agents in one conversation, in the terminal or in Zed.\n\n\
+                  Find agents with `telmoni agent scan`, choose one with `telmoni agent add <ID>`, \
+                  then run `telmoni` in your project folder to start chatting. Your agents use their \
+                  existing sign-ins."
+)]
+struct Cli {
+    #[arg(short, long, global = true, help = "Enable verbose debug logging")]
+    verbose: bool,
+
+    /// With no command, a chat with the first agent you added.
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start a chat in this folder with the agents you added (the default command).
+    Chat(chat::ChatArgs),
+
+    /// Find the coding agents on this machine, and choose the ones to use.
+    Agent(agent::AgentArgs),
+
+    /// Connect Zed or another ACP editor to your coding agents.
+    ///
+    /// The editor starts this command over standard input and output. Each thread gets its own chat.
+    Acp,
+
+    /// List the chats held in this folder, or reopen one.
+    Resume(chat::ResumeArgs),
+
+    /// Have an agent check your uncommitted changes, and print what it finds.
+    #[command(
+        after_help = "Exit status: 0 nothing found, 3 findings, 5 the change was not checked, \
+                      1 any other failure."
+    )]
+    Check(check::CheckArgs),
+
+    /// Give a task to several agents or models, each in a copy of its own, and compare them.
+    Eval(eval::EvalArgs),
+
+    /// Delete a chat's record, its snapshots of your files and its runs' copies.
+    Forget {
+        /// The chat, as `telmoni resume` lists it.
+        chat: String,
+    },
+
+    /// Manage local Telmoni configuration.
+    Config(config_cmd::ConfigArgs),
+
+    /// Sign in to a Telmoni server for workspace access.
+    ///
+    /// Confirm the code in your browser. Chats, reviews and evaluations work without this login.
+    Login(login::LoginArgs),
+
+    /// List your workspaces on the server you signed in to.
+    Workspaces,
+
+    /// Show your server sign-in status and selected workspace.
+    Status(status::StatusArgs),
+
+    /// Alias for status.
+    Whoami(status::StatusArgs),
+
+    /// End your server session and clear the saved login.
+    Logout,
+
+    /// Ends an agent's processes if the CLI that started it dies.
+    #[command(name = acp::WATCH_COMMAND, hide = true)]
+    Watch { group: u32 },
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let cmd = cli.cmd.unwrap_or(Cmd::Chat(chat::ChatArgs::default()));
+    // Before anything that can fail: it is all that stands between a killed
+    // CLI and an agent left running.
+    if let Cmd::Watch { group } = cmd {
+        acp::watch(group, std::io::stdin());
+        return;
+    }
+
+    // The protocol's SDK is kept out of the log: its lines would cross a chat.
+    let filter = if cli.verbose {
+        EnvFilter::new("telmoni=debug,agent_client_protocol=off,info")
+    } else {
+        EnvFilter::new("telmoni=info,agent_client_protocol=off,warn")
+    };
+
+    // Colour only on a terminal, and not under NO_COLOR, as clap's help: -v
+    // is for CI logs as much as for people.
+    let colour = std::io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+    let _ = fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .without_time()
+        .with_ansi(colour)
+        .with_writer(std::io::stderr)
+        .try_init();
+
+    // ⚠ Never a path resolved against the working directory, so
+    // TELMONI_CONFIG_DIR takes an absolute path alone: the configuration file
+    // names the endpoint a session is sent to, so a checkout the CLI runs in
+    // could send it to a host of its choosing, and a login there would leave
+    // the session in that checkout.
+    let named = match std::env::var_os("TELMONI_CONFIG_DIR") {
+        // Not UTF-8 is a path all the same, never passed over for the default.
+        Some(dir) if dir.to_str().is_none() => Some(PathBuf::from(dir)),
+        _ => env_var("TELMONI_CONFIG_DIR").map(|dir| PathBuf::from(dir.trim())),
+    };
+    let telmoni_dir = match named {
+        Some(dir) if dir.is_absolute() => dir,
+        Some(_) => {
+            eprintln!("TELMONI_CONFIG_DIR must be an absolute path");
+            std::process::exit(1);
+        }
+        // A relative HOME gives a relative directory here.
+        None => match dirs::config_dir().filter(|dir| dir.is_absolute()) {
+            Some(config_dir) => config_dir.join("telmoni"),
+            None => {
+                eprintln!(
+                    "no configuration directory for Telmoni settings and chat records. \
+                     Set HOME or TELMONI_CONFIG_DIR to an absolute path."
+                );
+                std::process::exit(1);
+            }
+        },
+    };
+    let config_path = telmoni_dir.join("config.json");
+
+    if matches!(cmd, Cmd::Acp) {
+        let served = match load_config(&config_path) {
+            Ok(config) => {
+                chat::acp(
+                    std::io::stdin(),
+                    std::io::stdout(),
+                    agent_roots(),
+                    config,
+                    std::env::current_exe().ok(),
+                    (telmoni_dir.join(CHATS), telmoni_dir.join(MEMORIES)),
+                    git_environment(),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        if let Err(error) = served {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // A Keychain dialog waits for a person, who is there only when stderr is
+    // a terminal.
+    let store = CredentialsStore::system(
+        telmoni_dir.join("credentials.json"),
+        std::io::stderr().is_terminal(),
+    );
+    let transport = match ReqwestTransport::new() {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("{e:#}");
+            std::process::exit(1);
+        }
+    };
+
+    let config = match load_config(&config_path) {
+        Ok(c) => c,
+        // `config` and `agent` read the file themselves, and fail on it.
+        Err(_) if matches!(cmd, Cmd::Config(_) | Cmd::Agent(_)) => Config::default(),
+        Err(e) => {
+            eprintln!("note: could not load config file: {e}");
+            Config::default()
+        }
+    };
+    // The environment is read here and nowhere else, so every library
+    // function takes values and can be tested without touching it.
+    let endpoint_env = env_var("TELMONI_ENDPOINT");
+    // Somebody to ask: a person types on one and reads the other.
+    let at_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+
+    // What a command that succeeded still ends with, when not zero.
+    let mut status = 0;
+    let res = match cmd {
+        Cmd::Login(args) => {
+            login::execute(
+                args,
+                &transport,
+                &store,
+                &config,
+                endpoint_env,
+                tokio::time::sleep,
+                |address| offer_browser(address, at_terminal),
+            )
+            .await
+        }
+        Cmd::Logout => logout::execute(&transport, &store).await,
+        Cmd::Status(args) | Cmd::Whoami(args) => {
+            status::execute(args, &transport, &store, &config, endpoint_env).await
+        }
+        Cmd::Workspaces => workspaces::execute(&transport, &store, &config).await,
+        Cmd::Config(args) => config_cmd::execute(args, &config_path),
+        Cmd::Agent(args) => agent::execute(
+            args,
+            &agent_roots(),
+            &config_path,
+            std::env::current_exe().ok().as_deref(),
+        ),
+        Cmd::Chat(args) => chat_here(
+            Opened::New(args),
+            &config,
+            &telmoni_dir,
+            at_terminal,
+            colour,
+        ),
+        Cmd::Resume(args) => chat_here(
+            Opened::Again(args),
+            &config,
+            &telmoni_dir,
+            at_terminal,
+            colour,
+        ),
+        Cmd::Forget { chat } => chat::forget(&chat, &telmoni_dir.join(CHATS)),
+        Cmd::Check(args) => check_here(args, &config, &telmoni_dir, at_terminal)
+            .map(|ended| status = ended.status()),
+        Cmd::Eval(args) => eval_here(args, &config, &telmoni_dir, at_terminal, colour),
+        Cmd::Watch { .. } | Cmd::Acp => Ok(()),
+    };
+
+    if let Err(e) = res {
+        eprintln!("{e}");
+        // No session to act with: a script signs in rather than retrying.
+        let code = if e.is::<NotSignedIn>() || e.is::<SessionEnded>() {
+            4
+        } else {
+            1
+        };
+        std::process::exit(code);
+    }
+    if status != 0 {
+        std::process::exit(status);
+    }
+}
+
+/// A chat in the working directory, its lines read from standard input on a
+/// thread of their own so the agent is drawn while the person types.
+fn chat_here(
+    opened: Opened,
+    config: &Config,
+    telmoni_dir: &std::path::Path,
+    at_terminal: bool,
+    colour: bool,
+) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let binary = std::env::current_exe().ok();
+    let (sender, events) = std::sync::mpsc::channel();
+    let edit = cfg!(unix)
+        && at_terminal
+        && std::io::stdout().is_terminal()
+        && !env_var("TERM").is_some_and(|term| {
+            ["dumb", "cons25", "emacs"]
+                .iter()
+                .any(|name| term.eq_ignore_ascii_case(name))
+        });
+    if let Opened::Begun(line) = &opened {
+        if !edit {
+            anyhow::bail!(
+                "this asks for a yes before anything starts: run it at an interactive terminal"
+            );
+        }
+        // Before anything the person types.
+        sender.send(Event::Line(line.clone()))?;
+    }
+    let editor_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    interrupts(sender.clone(), editor_active.clone())?;
+    if !edit {
+        typed_lines(sender.clone());
+    }
+    let edge = chat::Edge {
+        editor_active: edit.then_some(editor_active),
+        git_environment: git_environment(),
+        cwd: &cwd,
+        binary: binary.as_deref(),
+        sender,
+        events,
+        at_terminal,
+        colour,
+        chats: Some(telmoni_dir.join(CHATS)),
+        evaluations: Some(telmoni_dir.join(EVALUATIONS)),
+        memories: Some(telmoni_dir.join(MEMORIES)),
+    };
+    match opened {
+        Opened::New(args) => chat::execute(args, &agent_roots(), config, edge),
+        Opened::Again(args) => chat::resume(args, &agent_roots(), config, edge),
+        Opened::Begun(_) => chat::execute(chat::ChatArgs::default(), &agent_roots(), config, edge),
+    }
+}
+
+/// The folder this machine's chats are recorded in.
+const CHATS: &str = "chats";
+
+/// The file this machine's evaluations are recorded in, beside the chats.
+const EVALUATIONS: &str = "evaluations.jsonl";
+
+/// The file this machine's memories are recorded in, beside the chats.
+const MEMORIES: &str = "memories.jsonl";
+
+/// `telmoni eval`: an evaluation begun in a new chat in the working
+/// directory, or this folder's record of them.
+fn eval_here(
+    args: eval::EvalArgs,
+    config: &Config,
+    telmoni_dir: &std::path::Path,
+    at_terminal: bool,
+    colour: bool,
+) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let record = telmoni_dir.join(EVALUATIONS);
+    match args.cmd {
+        Some(eval::EvalCmd::List) => eval::list(&record, &cwd),
+        Some(eval::EvalCmd::Show { evaluation }) => {
+            eval::show(&record, &telmoni_dir.join(CHATS), &cwd, evaluation)
+        }
+        None => {
+            let line = eval::asked(args.task.as_deref(), args.models.as_deref())?;
+            chat_here(
+                Opened::Begun(line),
+                config,
+                telmoni_dir,
+                at_terminal,
+                colour,
+            )
+        }
+    }
+}
+
+/// A check of the working directory's files: the answer to its question is
+/// read from standard input on a thread of its own, so a Ctrl-C is heard
+/// while the checker works.
+fn check_here(
+    args: check::CheckArgs,
+    config: &Config,
+    telmoni_dir: &std::path::Path,
+    at_terminal: bool,
+) -> anyhow::Result<check::Outcome> {
+    let cwd = std::env::current_dir()?;
+    let binary = std::env::current_exe().ok();
+    let (sender, events) = std::sync::mpsc::channel();
+    let editing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    interrupts(sender.clone(), editing)?;
+    typed_lines(sender.clone());
+    let edge = check::Edge {
+        cwd: &cwd,
+        binary: binary.as_deref(),
+        sender,
+        events,
+        at_terminal,
+        git_environment: git_environment(),
+        memories: Some(telmoni_dir.join(MEMORIES)),
+    };
+    check::execute(args, &agent_roots(), config, edge)
+}
+
+/// Sends each line of standard input to `typed`, then that it ended, from
+/// a thread of its own.
+fn typed_lines(typed: std::sync::mpsc::Sender<Event>) {
+    std::thread::spawn(move || {
+        let mut stdin = std::io::stdin().lock();
+        let mut line = Vec::new();
+        // Bytes, not text: a byte that is no UTF-8 must not end the chat.
+        while stdin
+            .read_until(b'\n', &mut line)
+            .is_ok_and(|read| read > 0)
+        {
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end_matches(['\n', '\r']).to_owned();
+            if typed.send(Event::Line(text)).is_err() {
+                return;
+            }
+            line.clear();
+        }
+        let _ = typed.send(Event::InputClosed);
+    });
+}
+
+/// What Git needs of the environment to honour the person's ignore rules
+/// where it lists the files of a folder, and nothing else of it.
+fn git_environment() -> Vec<(&'static str, std::ffi::OsString)> {
+    [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+    ]
+    .into_iter()
+    .filter_map(|key| std::env::var_os(key).map(|value| (key, value)))
+    .collect()
+}
+
+/// A chat begun, or one reopened.
+enum Opened {
+    New(chat::ChatArgs),
+    Again(chat::ResumeArgs),
+    /// A new chat that begins with this line, typed for the person.
+    Begun(String),
+}
+
+/// Sends each Ctrl-C to the chat as an interrupt, where it stops the turn
+/// and then the chat, in place of ending the CLI where it stands. The agent
+/// is in a process group of its own, so the key reaches the CLI alone.
+/// ⚠ The handler is in place when this returns: a key pressed during the
+/// first turn must not find the default one.
+#[cfg(unix)]
+fn interrupts(
+    chat: std::sync::mpsc::Sender<Event>,
+    editor_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut pressed = signal(SignalKind::interrupt())?;
+    tokio::spawn(async move {
+        while pressed.recv().await.is_some() {
+            if !editor_active.load(std::sync::atomic::Ordering::Acquire)
+                && chat.send(Event::Interrupt).is_err()
+            {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn interrupts(
+    chat: std::sync::mpsc::Sender<Event>,
+    _editor_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<()> {
+    tokio::spawn(async move {
+        while tokio::signal::ctrl_c().await.is_ok() {
+            if chat.send(Event::Interrupt).is_err() {
+                return;
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Where `agent` looks: the absolute directories of `PATH`, so a checkout
+/// the CLI runs in cannot plant an agent, and Zed's folder of installed ones.
+fn agent_roots() -> Roots {
+    let zed = if cfg!(target_os = "macos") {
+        "Zed"
+    } else {
+        "zed"
+    };
+    Roots {
+        path: std::env::var_os("PATH").map_or_default(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        }),
+        zed: dirs::data_dir()
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(zed).join("external_agents")),
+    }
+}
+
+/// At a terminal, offers to open the sign-in page at `address`: Enter does,
+/// and ignoring the offer costs nothing. A detached thread waits for the key,
+/// so polling goes on and the process can end without it. With no terminal,
+/// in a script, a pipe or CI, nothing is offered.
+fn offer_browser(address: &str, at_terminal: bool) {
+    if !at_terminal {
+        return;
+    }
+    eprintln!("Press Enter to open it in your browser, or open it yourself.");
+    let address = address.to_owned();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if std::io::stdin()
+            .read_line(&mut line)
+            .is_ok_and(|read| read > 0)
+            && let Err(err) = open::that_detached(&address)
+        {
+            eprintln!("note: no browser could be opened ({err}); open the address yourself");
+        }
+    });
+}
+
+/// A non-blank variable from the environment, else from `.env` in a debug build.
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| dotenv_var(key))
+}
+
+/// Unquotes a single or double-quoted value and strips surrounding whitespace.
+#[cfg(debug_assertions)]
+fn unquote(value: &str) -> &str {
+    let trimmed = value.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim()
+}
+
+/// Parses a single `.env` line looking for `target_key`.
+#[cfg(debug_assertions)]
+fn parse_dotenv_line(line: &str, target_key: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (key, value) = trimmed.split_once('=')?;
+    if key.trim() != target_key {
+        return None;
+    }
+    let unquoted = unquote(value);
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(unquoted.to_string())
+    }
+}
+
+/// `.env` in the working directory serves `cargo run` from the repository
+/// root and is compiled out of release builds: a released binary run inside
+/// someone else's checkout would otherwise take that checkout's endpoint
+/// without a word.
+#[cfg(debug_assertions)]
+fn dotenv_var(key: &str) -> Option<String> {
+    let content = std::fs::read_to_string(".env").ok()?;
+    content
+        .lines()
+        .find_map(|line| parse_dotenv_line(line, key))
+}
+
+#[cfg(not(debug_assertions))]
+fn dotenv_var(_key: &str) -> Option<String> {
+    None
+}
