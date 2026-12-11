@@ -2170,6 +2170,17 @@ impl OnATerminal {
         self.master.write_all(keys).unwrap();
     }
 
+    /// Wait for the editor to accept answers before confirming a preview.
+    fn confirm(&mut self, done: &[u8]) {
+        self.until(b"yes or no? ");
+        loop {
+            self.keys(b"yes\r");
+            if self.until_one_of(&[done, b"answer it again)"]) == 0 {
+                break;
+            }
+        }
+    }
+
     /// The chat ended well and left the terminal in the mode it found:
     /// all it wrote there.
     fn ended(self) -> Vec<u8> {
@@ -3094,17 +3105,7 @@ fn a_run_at_a_terminal_works_in_a_clone_and_is_kept_on_a_yes() {
     terminal.until(b"> ");
     terminal.keys(b"/run opencode = make it\r");
     terminal.until(b"Start this run?");
-    // The preview can be printed while the editor still reads a chat message.
-    let answer = |terminal: &mut OnATerminal, done: &[u8]| {
-        terminal.until(b"yes or no? ");
-        loop {
-            terminal.keys(b"yes\r");
-            if terminal.until_one_of(&[done, b"answer it again)"]) == 0 {
-                break;
-            }
-        }
-    };
-    answer(&mut terminal, b"starting, from the files as they are now)");
+    terminal.confirm(b"starting, from the files as they are now)");
     // Its turn is drawn whole once it ends, with what it changed.
     terminal.until("[Fake · run #1 · finished]".as_bytes());
     terminal.until(b"  | made it");
@@ -3112,7 +3113,7 @@ fn a_run_at_a_terminal_works_in_a_clone_and_is_kept_on_a_yes() {
     assert!(!sandbox.work().join("made.txt").exists());
     terminal.keys(b"/keep 1\r");
     terminal.until(b"? Keep this file?");
-    answer(&mut terminal, b"(/undo takes that back");
+    terminal.confirm(b"(/undo takes that back");
     terminal.keys(b"/quit\r");
     let written = String::from_utf8_lossy(&terminal.ended()).into_owned();
     assert!(!written.contains("synthetic-value"), "{written}");
@@ -3335,14 +3336,7 @@ fn eval_at_a_terminal_tests_each_run_and_compares_them() {
     );
     terminal.until("Evaluation by Fake · Small, Fake · Large".as_bytes());
     terminal.until(b"Start this evaluation?");
-    // A yes typed before the question could be read is asked for again.
-    let answer = |terminal: &mut OnATerminal, done: &[u8]| loop {
-        terminal.keys(b"yes\r");
-        if terminal.until_one_of(&[done, b"answer it again)"]) == 0 {
-            break;
-        }
-    };
-    answer(&mut terminal, b"(evaluation #1 ");
+    terminal.confirm(b"(evaluation #1 ");
     terminal.until("Evaluation #1 · make it".as_bytes());
     terminal.until(b"before it began: tests failed (exit 1)");
     terminal.until(b"tests passed, failing before");
@@ -3351,8 +3345,8 @@ fn eval_at_a_terminal_tests_each_run_and_compares_them() {
     assert!(!sandbox.work().join("made.txt").exists());
     terminal.keys(b"/keep 1\r");
     terminal.until(b"? Keep this file?");
-    answer(&mut terminal, b"? Discard the other run of evaluation #1");
-    answer(&mut terminal, b"(run #2 discarded: its copy is deleted)");
+    terminal.confirm(b"? Discard the other run of evaluation #1");
+    terminal.confirm(b"(run #2 discarded: its copy is deleted)");
     terminal.keys(b"/quit\r");
     let written = String::from_utf8_lossy(&terminal.ended()).into_owned();
     assert!(!written.contains("synthetic-value"), "{written}");
