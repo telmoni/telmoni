@@ -27,7 +27,10 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Self {
         let n = RUN.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!("telmoni-cli-{}-{n}", std::process::id()));
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("telmoni-cli-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("home")).unwrap();
         std::fs::create_dir_all(root.join("work")).unwrap();
@@ -584,8 +587,20 @@ fn the_configuration_directory_is_absolute_or_refused() {
         .env("TELMONI_CONFIG_DIR", &named)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(named.join("config.json").exists());
+    if out.status.success() {
+        assert!(named.join("config.json").is_file());
+    } else {
+        // A filesystem that refuses these bytes must get the same path from the CLI.
+        let error = std::fs::create_dir(&named).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(nix::libc::EILSEQ));
+        assert_eq!(out.status.code(), Some(1));
+        let diagnostic = stderr(&out);
+        assert!(
+            diagnostic.contains(named.to_string_lossy().as_ref()),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains(&error.to_string()), "{diagnostic}");
+    }
     assert!(!sandbox.telmoni_dir().join("config.json").exists());
 }
 
@@ -2167,10 +2182,19 @@ impl OnATerminal {
     /// exit status, and all it wrote there.
     fn ended_with(mut self) -> (Option<i32>, Vec<u8>) {
         let status = self.child.0.wait().unwrap().code();
-        assert_eq!(
-            nix::sys::termios::tcgetattr(&self.slave).unwrap(),
-            self.original
-        );
+        let restored = nix::sys::termios::tcgetattr(&self.slave).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            // Darwin sets PENDIN when canonical input resumes and clears it on input.
+            let settings = |mode: nix::sys::termios::Termios| {
+                let mut raw = nix::libc::termios::from(mode);
+                raw.c_lflag &= !nix::libc::PENDIN;
+                raw
+            };
+            assert_eq!(settings(restored), settings(self.original));
+        }
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(restored, self.original);
         drop(self.slave);
         self.reader.join().unwrap();
         let (mut written, _) = self.written.into_inner();
