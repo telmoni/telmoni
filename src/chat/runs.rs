@@ -2,61 +2,41 @@
 //! the chat, whose work the developer then keeps or discards. ⚠ Nothing a
 //! run changes reaches the developer's folder until they say yes to it.
 
+mod keeping;
+mod worker;
+
 use std::collections::BTreeSet;
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
-use std::thread::JoinHandle;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::acp::{self, Agent, Answer, Incoming, RpcError, called, models, protocol, text};
-use crate::auth::storage::private_dir;
+use crate::acp::{self, protocol, text};
 use crate::transport::{printable, printable_error};
 
-use super::changes::{self, drawn, most, paths, shown, some};
+use super::changes::{self, some};
 use super::memories::Block;
-use super::reviews::{Approval, asked, ended, failed, refuse};
-use super::snapshots::{self, Change, GIT, How, Merged, RULES, Store};
-use super::testing::{self, STOPPED, STOPPING, Tests};
+use super::reviews::{Approval, ended, failed};
+use super::snapshots::Change;
+use super::testing::{self, STOPPING, Tests};
 use super::{
-    Ask, Asked, Beside, Chat, Drawing, Entry, Event, Pending, Role, START_LIMIT, Screen, Target,
-    Use, addressed, board, lines, now, settings,
+    Ask, Beside, Chat, Drawing, Entry, Role, Screen, Target, Use, addressed, board, lines, now,
+    settings,
 };
+
+pub(crate) use keeping::delete;
+pub(super) use worker::{Origin, laid_out};
+pub use worker::{Start, Update, View, Worker};
 
 /// The most runs at work at once.
 pub(super) const AT_ONCE: usize = 3;
-
-/// A run's checkout, in its own folder, and the folder beside it that
-/// holds what is kept of it: its index and the ignore rules it began with.
-const TREE: &str = "tree";
-const OWN: &str = "own";
-
-/// The checkout and the folder beside it in the folder `home`, a run's
-/// own or a project's tests'.
-fn made_in(home: &Path) -> (PathBuf, PathBuf) {
-    (home.join(TREE), home.join(OWN))
-}
-
-/// Who a commit made in a run's checkout is by: no person.
-const NAME: &str = "Telmoni run";
-const EMAIL: &str = "run@telmoni.invalid";
 
 /// How a run stands whose end the chat's record does not hold.
 const INTERRUPTED: &str = "interrupted";
 
 /// Why a run ends whose agent has gone.
 const DISCONNECTED: &str = "its agent disconnected";
-
-/// The most files a run's conflicts are shown in, and the most lines of each.
-const CONFLICTS: usize = 10;
-const MARKED: usize = 30;
 
 /// What a run's agent can reach, as the person is told before one starts.
 pub(super) const REACH: &str = "works in a copy of this repository of its own, with its whole history. \
@@ -65,408 +45,6 @@ pub(super) const REACH: &str = "works in a copy of this repository of its own, w
     commit has it. .env-prefixed files and credentials.json are there only as a commit holds \
     them. It is not closed off: it runs as you run it, signed in as you are, and can reach what \
     you can. What it changes in that copy comes here only if you keep it.";
-
-/// How Git is started to read a run's checkout, and where it then finds
-/// the chat's store, the checkout and the run's own folder.
-#[derive(Debug, Clone)]
-pub struct View {
-    /// The program, then its first arguments.
-    pub start: Vec<OsString>,
-    pub store: PathBuf,
-    pub work: PathBuf,
-    pub own: PathBuf,
-}
-
-/// What a run is started with.
-#[derive(Debug, Clone)]
-pub struct Start {
-    /// Its number among what works beside the chat.
-    pub id: usize,
-    /// Its agent, by id, and the model the person named, by its id.
-    pub agent: String,
-    pub model: Option<String>,
-    /// Its first message: the task, opened by the memories it is given.
-    pub task: String,
-    /// The snapshot of the chat's folder that its checkout begins as.
-    pub base: String,
-    /// The run's own folder, which its checkout is made in.
-    pub home: PathBuf,
-    /// The chat's store of snapshots.
-    pub store: PathBuf,
-    /// The developer's repository: the top of its working tree, the chat's
-    /// folder from there, and the commit it is at, once it has one.
-    pub top: PathBuf,
-    pub within: PathBuf,
-    pub head: Option<String>,
-    /// The ignore rules the checkout is listed by, beyond its own files'.
-    pub rules: Vec<u8>,
-}
-
-/// What a run says of itself.
-#[derive(Debug)]
-pub enum Update {
-    /// Its agent has opened a session: its name, and its model's when it
-    /// says.
-    Working {
-        title: String,
-        model: Option<String>,
-    },
-    /// One update of its session, as its agent sent it.
-    Heard(Box<protocol::SessionUpdate>),
-    /// Its agent asks permission: the request's id, and what it asks.
-    Asks(Value, Box<protocol::RequestPermissionRequest>),
-    /// Its turn ended, with its agent's answer or refusal; and its files
-    /// then, by their snapshot, or why none was taken.
-    Ended {
-        result: Result<protocol::PromptResponse, RpcError>,
-        files: Result<String, String>,
-    },
-    /// Its agent is gone, and how the run stands for it; and its files as
-    /// that left them, where its checkout had been made.
-    Gone {
-        state: String,
-        files: Option<Result<String, String>>,
-    },
-}
-
-/// What a run's thread is sent.
-enum Mail {
-    From(Incoming),
-    /// A message for its agent, its turn having ended.
-    Prompt(String),
-    /// The person's answer to the permission request of that id.
-    Answer(Value, protocol::RequestPermissionResponse),
-    Stop,
-}
-
-/// Control of one run, independent of the chat's own session.
-pub struct Worker {
-    cancelled: Arc<AtomicBool>,
-    inbox: Sender<Mail>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Worker {
-    /// Makes the run's checkout and starts its agent there on its task.
-    /// `launch` starts the agent in the checkout, in the folder of it that
-    /// is the chat's, and says where the agent finds that folder; `view`
-    /// says how Git is started to read the checkout from then on.
-    pub fn start(
-        start: Start,
-        events: Sender<Event>,
-        launch: impl FnOnce(
-            &Path,
-            &Path,
-            &AtomicBool,
-            Box<dyn Fn(Incoming) + Send + Sync>,
-        ) -> Result<(Agent, PathBuf)>
-        + Send
-        + 'static,
-        view: impl FnOnce(&Path, &Path, &Path) -> Result<View> + Send + 'static,
-    ) -> Self {
-        let (inbox, received) = mpsc::channel();
-        let messages = inbox.clone();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let stopped = Arc::clone(&cancelled);
-        let thread = std::thread::spawn(move || {
-            let id = start.id;
-            let update = |what| events.send(Event::Run(id, what)).is_ok();
-            let mut files = None;
-            let sink: Box<dyn Fn(Incoming) + Send + Sync> = Box::new(move |message| {
-                let _ = messages.send(Mail::From(message));
-            });
-            let worked = work(
-                &start,
-                (&received, &stopped),
-                &update,
-                &mut files,
-                |tree, within| launch(tree, within, &stopped, sink),
-                view,
-            );
-            let state = worked
-                .unwrap_or_else(|why| failed(&format!("{why:#}"), stopped.load(Ordering::Acquire)));
-            // Its agent has been stopped by now, and everything it started:
-            // the checkout is as they left it.
-            let files = files.map(|files: Store| recorded(&files));
-            update(Update::Gone { state, files });
-        });
-        Self {
-            cancelled,
-            inbox,
-            thread: Some(thread),
-        }
-    }
-
-    /// Tells it to stop: its end follows as an update, like any other.
-    fn stop(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        let _ = self.inbox.send(Mail::Stop);
-    }
-
-    /// Sends its agent `message`, its turn having ended.
-    fn prompt(&self, message: String) {
-        let _ = self.inbox.send(Mail::Prompt(message));
-    }
-
-    /// Answers its agent's permission request `id` with `outcome`.
-    fn answer(&self, id: Value, outcome: protocol::RequestPermissionResponse) {
-        let _ = self.inbox.send(Mail::Answer(id, outcome));
-    }
-}
-
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
-/// The snapshot of a run's files as they are now, or why none was taken.
-fn recorded(files: &Store) -> Result<String, String> {
-    let taken = files.take(&mut || ());
-    taken.map_err(|why| printable_error(&why))
-}
-
-/// A run from its checkout's making to its agent's end: how it stands
-/// then. `files` is given the store that reads its checkout, once made.
-fn work(
-    start: &Start,
-    (received, stopped): (&Receiver<Mail>, &AtomicBool),
-    update: &dyn Fn(Update) -> bool,
-    files: &mut Option<Store>,
-    launch: impl FnOnce(&Path, &Path) -> Result<(Agent, PathBuf)>,
-    view: impl FnOnce(&Path, &Path, &Path) -> Result<View>,
-) -> Result<String> {
-    let stops = || stopped.load(Ordering::Acquire);
-    let branch = format!("telmoni/run-{}", start.id);
-    let origin = Origin {
-        top: &start.top,
-        head: start.head.as_deref(),
-        rules: &start.rules,
-        branch: &branch,
-    };
-    let chat = (start.store.as_path(), start.within.as_path());
-    let (tree, store) = laid_out(&origin, &start.home, chat, &start.base, view)?;
-    let files = files.insert(store);
-    if stops() {
-        return Ok(STOPPED.to_owned());
-    }
-    let (mut agent, folder) = launch(&tree, &start.within)?;
-    if stops() {
-        return Ok(STOPPED.to_owned());
-    }
-    let started = acp::started(request(&mut agent, received, acp::initialize())?)?;
-    let opened = acp::opened(request(&mut agent, received, acp::new_session(&folder))?)?;
-    let session = &opened.session_id.to_string();
-    let title = called(&started);
-    let offered = opened.config_options.as_deref().and_then(models);
-    let model = on_model(
-        &mut agent,
-        received,
-        session,
-        offered,
-        start.model.as_deref(),
-    )?;
-    if stops() || !update(Update::Working { title, model }) {
-        return Ok(STOPPED.to_owned());
-    }
-    let mut message = start.task.clone();
-    loop {
-        let prompt = asked(
-            &mut agent,
-            acp::prompt(session, [message.as_str()]),
-            DISCONNECTED,
-        )?;
-        let result = loop {
-            match received.recv() {
-                Ok(Mail::From(Incoming::Response { id, result })) if id == prompt => {
-                    break acp::turn(result);
-                }
-                Ok(Mail::From(Incoming::Update(heard))) => {
-                    if !update(Update::Heard(heard)) {
-                        return Ok(STOPPED.to_owned());
-                    }
-                }
-                Ok(Mail::From(Incoming::Permission { id, request })) => {
-                    if !update(Update::Asks(id, request)) {
-                        return Ok(STOPPED.to_owned());
-                    }
-                }
-                Ok(Mail::From(Incoming::Closed)) => bail!(DISCONNECTED),
-                Ok(Mail::Answer(id, outcome)) => agent.respond(&id, outcome)?,
-                Ok(Mail::From(_) | Mail::Prompt(_)) => {}
-                Ok(Mail::Stop) | Err(_) => return Ok(STOPPED.to_owned()),
-            }
-        };
-        let taken = recorded(files);
-        if !update(Update::Ended {
-            result,
-            files: taken,
-        }) {
-            return Ok(STOPPED.to_owned());
-        }
-        // Its turn over, it waits to be sent back, or for its end.
-        message = loop {
-            match received.recv() {
-                Ok(Mail::Prompt(message)) => break message,
-                Ok(Mail::From(Incoming::Closed)) => return Ok("ended".to_owned()),
-                Ok(Mail::From(other)) => refuse(&mut agent, other, DISCONNECTED)?,
-                Ok(Mail::Answer(..)) => {}
-                Ok(Mail::Stop) | Err(_) => return Ok(STOPPED.to_owned()),
-            }
-        };
-    }
-}
-
-/// What a checkout is made from: the developer's repository and the commit
-/// it is at, the ignore rules it is listed by, and the branch it is on.
-pub(super) struct Origin<'a> {
-    pub(super) top: &'a Path,
-    pub(super) head: Option<&'a str>,
-    pub(super) rules: &'a [u8],
-    pub(super) branch: &'a str,
-}
-
-/// A checkout of `origin` made in the folder `home`, the snapshot `snapshot`
-/// of the chat's `store` laid out in it as `view` sees it: the checkout, and
-/// its store.
-pub(super) fn laid_out(
-    origin: &Origin<'_>,
-    home: &Path,
-    (store, within): (&Path, &Path),
-    snapshot: &str,
-    view: impl FnOnce(&Path, &Path, &Path) -> Result<View>,
-) -> Result<(PathBuf, Store)> {
-    let (tree, own) = made_in(home);
-    checkout(origin, &tree, &own)?;
-    let view = view(&tree, store, &own)?;
-    let apart = Store::apart(store, &tree, within, &own, view)?;
-    apart.lay_out(snapshot)?;
-    Ok((tree, apart))
-}
-
-/// Makes a checkout's own folder, a run's or a project's tests': a clone
-/// of the developer's repository at the commit it is at, on a branch of
-/// its own, and beside it the ignore rules it is listed by. ⚠ The
-/// repository is copied whole and only read: no file of the copy is one of
-/// its own, and nothing it or the person's settings name is started.
-fn checkout(origin: &Origin<'_>, tree: &Path, own: &Path) -> Result<()> {
-    private_dir(own)?;
-    if tree.symlink_metadata().is_ok() {
-        bail!("its checkout is already there");
-    }
-    let git = |cwd: &Path| {
-        let mut git = snapshots::sealed(GIT, cwd);
-        git.env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["-c", "core.hooksPath=/dev/null"]);
-        git
-    };
-    let copied = snapshots::run(
-        git(own)
-            .args(["clone", "--quiet", "--no-local", "--no-checkout"])
-            .args(["--template=", "--"])
-            .arg(origin.top)
-            .arg(tree),
-        None,
-    );
-    copied.context("copying the repository")?;
-    let branch = origin.branch;
-    let at = match origin.head {
-        Some(head) => vec!["checkout", "--quiet", "-B", branch, head],
-        // No commit yet: the branch is named, and holds nothing.
-        None => vec!["checkout", "--quiet", "-b", branch],
-    };
-    snapshots::run(git(tree).args(at), None).context("checking the copy out")?;
-    for (key, value) in [("user.name", NAME), ("user.email", EMAIL)] {
-        snapshots::run(git(tree).args(["config", key, value]), None)?;
-    }
-    // The copy has no way back to the repository it was made from.
-    let _ = snapshots::run(
-        git(tree).args(["config", "--unset", "remote.origin.url"]),
-        None,
-    );
-    std::fs::write(own.join(RULES), origin.rules)?;
-    Ok(())
-}
-
-/// Puts the run's session on the model the person named, and returns the
-/// name of the model it is on, when its agent says. ⚠ A run never works on
-/// another model than the one named: where its agent is not on it, and
-/// cannot be put on it, the run does not start.
-fn on_model(
-    agent: &mut Agent,
-    received: &Receiver<Mail>,
-    session: &str,
-    offered: Option<(String, acp::Offer)>,
-    wanted: Option<&str>,
-) -> Result<Option<String>> {
-    let Some(wanted) = wanted else {
-        return Ok(offered.map(|(_, offer)| printable(offer.current_name())));
-    };
-    let Some((option, mut offer)) = offered else {
-        bail!("its agent offers no choice of model");
-    };
-    if !offer.choices.iter().any(|choice| choice.id == wanted) {
-        bail!("its agent offers no model `{}`", printable(wanted));
-    }
-    if offer.current != wanted {
-        let answer = request(agent, received, acp::set_option(session, &option, wanted))?;
-        let said = match &answer {
-            Answer::Options(options) => models(options),
-            _ => None,
-        };
-        match said {
-            Some((_, now)) => offer = now,
-            // It agreed and said no more: the model is the one asked for.
-            None => wanted.clone_into(&mut offer.current),
-        }
-        if offer.current != wanted {
-            bail!(
-                "its agent kept the model {}",
-                printable(offer.current_name())
-            );
-        }
-    }
-    Ok(Some(printable(offer.name(wanted))))
-}
-
-/// Sends the run's agent a request made as it starts, and waits for its
-/// answer.
-fn request(
-    agent: &mut Agent,
-    received: &Receiver<Mail>,
-    asking: protocol::ClientRequest,
-) -> Result<Answer> {
-    let method = asking.method().to_owned();
-    let id = asked(agent, asking, DISCONNECTED)?;
-    let until = Instant::now() + START_LIMIT;
-    loop {
-        let left = until.saturating_duration_since(Instant::now());
-        match received.recv_timeout(left) {
-            Ok(Mail::From(Incoming::Response { id: got, result })) if got == id => {
-                return result.map_err(|refusal| {
-                    if refusal.wants_sign_in() {
-                        anyhow::anyhow!(
-                            "its agent is not signed in: sign in to it with its own program"
-                        )
-                    } else {
-                        anyhow::anyhow!(
-                            "its agent refused {method}: {}",
-                            printable(&refusal.message)
-                        )
-                    }
-                });
-            }
-            Ok(Mail::From(other)) => refuse(agent, other, DISCONNECTED)?,
-            Ok(Mail::Answer(..) | Mail::Prompt(_)) => {}
-            Ok(Mail::Stop) | Err(RecvTimeoutError::Disconnected) => bail!(STOPPED),
-            Err(RecvTimeoutError::Timeout) => bail!("its agent did not finish starting"),
-        }
-    }
-}
 
 /// A run the person asked for, until they say yes to it.
 pub(super) struct Wanted {
@@ -884,6 +462,44 @@ fn asking(id: usize, by: &str) -> String {
     format!("run #{id} · {by}: ")
 }
 
+/// Says what run `id` changed in its copy: what each agent is told of it.
+fn changes_told(
+    screen: &mut Screen<'_, '_>,
+    id: usize,
+    changed: &Result<Option<Vec<Change>>, String>,
+    back: &str,
+) -> Result<String> {
+    match changed {
+        Ok(Some(changes)) if changes.is_empty() => {
+            screen.note(&format!("(run #{id} changed no file in its copy)"))?;
+            Ok("It changed no file in its own copy of the repository.".to_owned())
+        }
+        Ok(Some(changes)) => {
+            let named = changes::named(changes, &BTreeSet::new());
+            let files = some(changes.len(), "file");
+            screen.note(&format!("(run #{id} changed {files} in its copy: {named})"))?;
+            screen.hint(&format!(
+                "(/diff {id} shows them; /keep {id} puts them here, asking first; /discard \
+                 {id} deletes the copy{back})\n"
+            ))?;
+            Ok(format!(
+                "In its own copy of the repository it changed {files}: {named}. None of \
+                 that is in the developer's folder unless they keep it."
+            ))
+        }
+        Ok(None) => Ok("Its own copy of the repository was not made.".to_owned()),
+        Err(why) => {
+            screen.note(&format!(
+                "(run #{id}: its files could not be recorded: {why})"
+            ))?;
+            Ok(
+                "What it changed in its own copy of the repository could not be recorded."
+                    .to_owned(),
+            )
+        }
+    }
+}
+
 /// What a run changed in its copy, in a line for the board, where that is
 /// known.
 fn named(changed: &Result<Option<Vec<Change>>, String>) -> Option<String> {
@@ -1267,6 +883,29 @@ impl Chat<'_> {
                     }
                 }
             }
+            Update::IncompleteUsage(meta) => {
+                run.spent.incomplete(meta.as_ref(), now());
+                if let Some(used) = Use::of(&mut self.used, &run.agent, &run.agent, Role::Runner) {
+                    used.incomplete(meta.as_ref(), now());
+                }
+            }
+            Update::Revised(chunks) => {
+                run.said = super::screen::revised_text(&chunks);
+                let mut drawn = Screen::apart(&mut run.drawn, std::mem::take(&mut run.drawing));
+                drawn.revised(chunks)?;
+                run.drawing = drawn.drawing();
+            }
+            Update::Withdrawn(request) => {
+                let shown = self
+                    .asks
+                    .iter()
+                    .any(|(run, ask)| *run == id && ask.id == request && ask.shown.is_some());
+                self.asks
+                    .retain(|(run, ask)| *run != id || ask.id != request);
+                if shown {
+                    screen.aside("(the agent withdrew its permission request)")?;
+                }
+            }
             Update::Asks(request, params) => {
                 let mut ask = Ask::new(request, &params, run.drawing.tool_called(&params));
                 let answerable = !ask.options.is_empty() && !closed && run.state != STOPPING;
@@ -1286,7 +925,14 @@ impl Chat<'_> {
                 ask.order = self.asked;
                 self.asks.push_back((id, ask));
             }
-            Update::Ended { result, files } => {
+            Update::Ended {
+                result,
+                files,
+                retired,
+            } => {
+                if retired {
+                    run.worker.take();
+                }
                 let state = match &result {
                     Ok(answer) => ended(answer),
                     Err(refusal) => failed(&refusal.message, false),
@@ -1378,33 +1024,7 @@ impl Chat<'_> {
         if let Some(run) = among(&mut self.runs, id) {
             run.files = named(&changed);
         }
-        let told = match &changed {
-            Ok(Some(changes)) if changes.is_empty() => {
-                screen.note(&format!("(run #{id} changed no file in its copy)"))?;
-                "It changed no file in its own copy of the repository.".to_owned()
-            }
-            Ok(Some(changes)) => {
-                let named = changes::named(changes, &BTreeSet::new());
-                let files = some(changes.len(), "file");
-                screen.note(&format!("(run #{id} changed {files} in its copy: {named})"))?;
-                screen.hint(&format!(
-                    "(/diff {id} shows them; /keep {id} puts them here, asking first; /discard \
-                     {id} deletes the copy{back})\n"
-                ))?;
-                format!(
-                    "In its own copy of the repository it changed {files}: {named}. None of \
-                     that is in the developer's folder unless they keep it."
-                )
-            }
-            Ok(None) => "Its own copy of the repository was not made.".to_owned(),
-            Err(why) => {
-                screen.note(&format!(
-                    "(run #{id}: its files could not be recorded: {why})"
-                ))?;
-                "What it changed in its own copy of the repository could not be recorded."
-                    .to_owned()
-            }
-        };
+        let told = changes_told(screen, id, &changed, &back)?;
         // A turn in which its agent said nothing has no line for it.
         let mut text = format!("Run task: {task}\n{state}\n");
         if !said.is_empty() {
@@ -1412,20 +1032,9 @@ impl Chat<'_> {
             text.push('\n');
         }
         text.push_str(&told);
-        let mut row =
+        let row =
             json!({ "run": id, "runEnd": state, "runBy": agent, "signed": signed, "text": text });
-        let (measured, test) = among(&mut self.runs, id).map_or_default(|run| {
-            let used = json!({ "said": run.spent.said, "unsaid": run.spent.unsaid,
-                "tokens": run.spent.tokens });
-            let measured = run.eval.map(|_| (run.worked.as_secs(), run.requests, used));
-            (measured, run.test.clone())
-        });
-        // What an evaluation compares of it is kept for it reopened.
-        if let (Some((worked, requests, used)), Some(fields)) = (measured, row.as_object_mut()) {
-            fields.insert("runWorked".to_owned(), json!(worked));
-            fields.insert("runRequests".to_owned(), json!(requests));
-            fields.insert("runUsed".to_owned(), used);
-        }
+        let (row, test) = self.measured(id, row);
         let result = files.and_then(Result::ok);
         let row = changes::with(row, "runResult", result.as_deref());
         self.record.push(
@@ -1438,23 +1047,51 @@ impl Chat<'_> {
             },
             row,
         );
-        // Its files as the turn left them are tested, where the project
-        // names its tests: earlier tests of it end.
         if let (Some(result), Some(test)) = (result, test) {
-            let started = self.start_tests(&test, &result);
-            if let Some(run) = among(&mut self.runs, id) {
-                match started {
-                    Ok(worker) => run.testing = Some(worker),
-                    Err(why) => {
-                        run.testing = None;
-                        screen.note(&format!("(run #{id}'s tests could not start: {why})"))?;
-                        self.run_tested_as(id, &result, Err(why));
-                    }
-                }
-            }
+            self.test_run(screen, id, &test, &result)?;
         }
         if writing {
             screen.note(&format!("[Writer · {}]", self.working()))?;
+        }
+        Ok(())
+    }
+
+    /// The row of run `id`'s turn with what an evaluation compares of it,
+    /// kept for it reopened, and the tests the run was started with.
+    fn measured(&mut self, id: usize, mut row: Value) -> (Value, Option<String>) {
+        let (measured, test) = among(&mut self.runs, id).map_or_default(|run| {
+            let used = json!({ "said": run.spent.said, "unsaid": run.spent.unsaid,
+                "tokens": run.spent.tokens });
+            let measured = run.eval.map(|_| (run.worked.as_secs(), run.requests, used));
+            (measured, run.test.clone())
+        });
+        if let (Some((worked, requests, used)), Some(fields)) = (measured, row.as_object_mut()) {
+            fields.insert("runWorked".to_owned(), json!(worked));
+            fields.insert("runRequests".to_owned(), json!(requests));
+            fields.insert("runUsed".to_owned(), used);
+        }
+        (row, test)
+    }
+
+    /// Tests run `id`'s files as its turn left them, the snapshot `result`, with the
+    /// project's command `test`: earlier tests of it end.
+    fn test_run(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        id: usize,
+        test: &str,
+        result: &str,
+    ) -> Result<()> {
+        let started = self.start_tests(test, result);
+        if let Some(run) = among(&mut self.runs, id) {
+            match started {
+                Ok(worker) => run.testing = Some(worker),
+                Err(why) => {
+                    run.testing = None;
+                    screen.note(&format!("(run #{id}'s tests could not start: {why})"))?;
+                    self.run_tested_as(id, result, Err(why));
+                }
+            }
         }
         Ok(())
     }
@@ -1579,38 +1216,6 @@ impl Chat<'_> {
         }
     }
 
-    /// The snapshot of run `id`'s files as they were last recorded: taken
-    /// now where none was, as for a run a chat reopened finds interrupted.
-    fn result_of(&mut self, id: usize) -> Result<String> {
-        let run = self.a_run(id).context("no such run")?;
-        if let Some(result) = &run.result {
-            return Ok(result.clone());
-        }
-        if run.worker.is_some() {
-            bail!("its files are recorded when its turn ends");
-        }
-        let home = self
-            .place
-            .runs
-            .as_ref()
-            .context("this chat keeps no runs")?;
-        let (tree, own) = made_in(&home.join(id.to_string()));
-        if !tree.is_dir() {
-            bail!("its copy is gone");
-        }
-        self.opened()?;
-        let store = self.store()?;
-        let (_, within) = store.whereabouts()?;
-        let view = (self.place.view)(&tree, store.dir(), &own)?;
-        let files = Store::apart(store.dir(), &tree, &within, &own, view)?;
-        let now = files.take(&mut || ())?;
-        self.record.write(json!({ "run": id, "runResult": now }));
-        if let Some(run) = among(&mut self.runs, id) {
-            run.result = Some(now.clone());
-        }
-        Ok(now)
-    }
-
     /// The run a command names by `number`, when it can be worked with:
     /// its number. What is wrong is said.
     fn named_run(&mut self, screen: &mut Screen<'_, '_>, number: &str) -> Result<Option<usize>> {
@@ -1622,293 +1227,6 @@ impl Chat<'_> {
                 .map(|()| None),
             Some((id, _)) => Ok(Some(id)),
         }
-    }
-
-    /// Shows what the run `rest` names has changed in its copy since it
-    /// began: each file, or how the one named after it changed.
-    pub(super) fn diff(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
-        let (number, file) = match rest.split_once(char::is_whitespace) {
-            Some((number, file)) => (number, file.trim()),
-            None => (rest, ""),
-        };
-        if number.is_empty() {
-            return screen.aside("Usage: /diff <run's number> [file]");
-        }
-        let Some(id) = self.named_run(screen, number)? else {
-            return Ok(());
-        };
-        let result = match self.result_of(id) {
-            Ok(result) => result,
-            Err(why) => {
-                return screen.aside(&format!(
-                    "(run #{id} has no record of its files to show: {})",
-                    printable_error(&why)
-                ));
-            }
-        };
-        let Some(run) = self.a_run(id) else {
-            return Ok(());
-        };
-        let (name, base, busy) = (run.name(id), run.base.clone(), run.busy);
-        let store = match self.opened().and_then(|()| self.store()) {
-            Ok(store) => store,
-            Err(why) => return changes::unread(screen, &why),
-        };
-        // At work again, it has changed more than its last turn's end holds.
-        let so_far = if busy {
-            ", as its last turn left them"
-        } else {
-            ""
-        };
-        if !file.is_empty() {
-            let Some(path) = self.inside(file) else {
-                return screen.aside(&format!(
-                    "(`{}` is no file in this folder)",
-                    printable(file)
-                ));
-            };
-            return match drawn(store, &path, (&base, &result), false) {
-                Ok(Some(drawn)) => {
-                    let mut shown = vec![(format!("In the copy of {name}{so_far}:"), false)];
-                    shown.extend(drawn.into_iter().map(|line| (line, false)));
-                    screen.listed(&shown)
-                }
-                Ok(None) => {
-                    screen.aside(&format!("(`{}` did not change in {name})", printable(file)))
-                }
-                Err(why) => changes::unread(screen, &why),
-            };
-        }
-        let changes = match store.changes(&base, &result) {
-            Ok(changes) => changes,
-            Err(why) => return changes::unread(screen, &why),
-        };
-        if changes.is_empty() {
-            return screen.aside(&format!("({name} changed no file in its copy{so_far})"));
-        }
-        let files = some(changes.len(), "file");
-        let mut shown = vec![(
-            format!("{name} changed {files} in its copy{so_far}:"),
-            false,
-        )];
-        shown.extend(changes::rows(&changes, &BTreeSet::new()));
-        shown.push((
-            format!(
-                "/diff {id} <file> shows how one changed; /keep {id} puts them here, asking \
-                 first."
-            ),
-            false,
-        ));
-        screen.listed(&shown)
-    }
-
-    /// Shows what keeping the work of the run `rest` names would change in
-    /// the files here, merged with what they have become since it began,
-    /// and asks whether to. ⚠ Changes that do not go together are shown,
-    /// and nothing is put in place.
-    pub(super) fn keep(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
-        if rest.is_empty() {
-            return screen.aside("Usage: /keep <run's number>");
-        }
-        let Some(id) = self.named_run(screen, rest)? else {
-            return Ok(());
-        };
-        if self.a_run(id).is_some_and(|run| run.busy) {
-            return screen.aside(&format!(
-                "(run #{id} is still at work: wait for it, or /stop {id})"
-            ));
-        }
-        let Some(now) = self.look(screen)? else {
-            return self.no_snapshot(screen);
-        };
-        let result = match self.result_of(id) {
-            Ok(result) => result,
-            Err(why) => {
-                return screen.aside(&format!(
-                    "(run #{id} has no record of its files to keep: {})",
-                    printable_error(&why)
-                ));
-            }
-        };
-        let Some(run) = self.a_run(id) else {
-            return Ok(());
-        };
-        let (name, base) = (run.name(id), run.base.clone());
-        if result == base {
-            return screen.aside(&format!(
-                "({name} changed no file in its copy: nothing to keep)"
-            ));
-        }
-        let store = match self.store() {
-            Ok(store) => store,
-            Err(why) => return changes::unread(screen, &why),
-        };
-        let merged = store.merged(&base, &now, &result, &format!("run-{id}"));
-        let merged = match merged {
-            Ok(Merged::Clean(merged)) => merged,
-            Ok(Merged::Conflicts(marked, files)) => {
-                let shown = conflicts(store, id, &name, &marked, &files);
-                return screen.listed(&shown);
-            }
-            Err(why) => return changes::unread(screen, &why),
-        };
-        let read = store.changes(&now, &merged).and_then(|changes| {
-            let refused = store.refused(&now, paths(&changes))?;
-            Ok((changes, refused))
-        });
-        let (changes, refused) = match read {
-            Ok(read) => read,
-            Err(why) => return changes::unread(screen, &why),
-        };
-        if changes.is_empty() {
-            return screen.aside(&format!(
-                "(what {name} changed is in the files here already: nothing to keep)"
-            ));
-        }
-        let mut lines = vec![(format!("To keep what {name} changed:"), false)];
-        for change in changes.iter().take(changes::LISTED) {
-            let what = match (refused.get(&change.path), change.how) {
-                (Some(why), _) => format!("stays as it is: {}", printable(why)),
-                (None, How::Added) => format!("is added{}", counted(change)),
-                (None, How::Deleted) => "is deleted".to_owned(),
-                (None, How::Changed) => format!("is changed{}", counted(change)),
-            };
-            lines.push((format!("  {}  {what}", shown(&change.path)), false));
-        }
-        lines.extend(changes::more(changes.len(), changes::LISTED));
-        if now != base {
-            let since = "The files here have changed since it began: its changes are merged \
-                         with them.";
-            lines.push((since.to_owned(), false));
-        }
-        screen.listed(&lines)?;
-        let paths = changes::unrefused(changes, &refused);
-        let Some(these) = changes::these_files(paths.len()) else {
-            return screen.aside("(no file would change: nothing to keep)");
-        };
-        screen.aside(&format!(
-            "? Keep {these}? yes changes them here; no leaves every file as it is"
-        ))?;
-        self.pending = Some(Pending::now(Asked::Keep(Keeping {
-            run: id,
-            merged,
-            shown: now,
-            paths,
-        })));
-        Ok(())
-    }
-
-    /// Puts a run's work in the files, the person having said yes, if they
-    /// are still as they were shown. ⚠ They are snapshotted first, so
-    /// `/undo` takes it back, and each agent is told with what it missed.
-    pub(super) fn keep_put(&mut self, screen: &mut Screen<'_, '_>, plan: Keeping) -> Result<()> {
-        let id = plan.run;
-        let Some(was) = self.look(screen)? else {
-            let why = self.files.why();
-            return screen.note(&format!(
-                "(nothing was kept: no snapshot of the files could be taken first: {why})"
-            ));
-        };
-        let run = self.a_run(id).filter(|run| !run.discarded);
-        let (Some(run), Ok(store), true) = (run, self.store(), was == plan.shown) else {
-            return screen
-                .note("(nothing was kept: the files changed after you were shown what would be)");
-        };
-        let (name, by, task) = (run.name(id), run.by().to_owned(), run.task.clone());
-        let left = match store.put_back(&plan.merged, &was, &plan.paths) {
-            Ok(left) => left,
-            Err(why) => {
-                return screen.note(&format!("(nothing was kept: {})", printable_error(&why)));
-            }
-        };
-        let now = self.snapshot(screen)?;
-        let (kept, not) = changes::sorted(&plan.paths, &left);
-        if kept.is_empty() {
-            return screen.note(&format!("(no file was kept: {})", most(&not)));
-        }
-        let files = some(kept.len(), "file");
-        let mut line = format!(
-            "The developer kept the work of {name} in the files here, changing {files}: {}",
-            most(&kept)
-        );
-        if !not.is_empty() {
-            line.push_str(&format!("; not kept: {}", most(&not)));
-        }
-        let row = json!({ "keep": id, "signed": by, "asked": task, "was": was });
-        let row = changes::with(row, "snapshot", now.as_deref());
-        self.tell(screen, line, row)?;
-        if let Some(run) = among(&mut self.runs, id) {
-            run.kept = true;
-        }
-        self.after(screen, now.as_deref(), Some("/undo"))?;
-        self.eval_kept(screen, id)
-    }
-
-    /// Asks whether to delete the copy of the run `rest` names.
-    pub(super) fn discard(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
-        if rest.is_empty() {
-            return screen.aside("Usage: /discard <run's number>");
-        }
-        let Some(id) = self.named_run(screen, rest)? else {
-            return Ok(());
-        };
-        let Some(run) = self.a_run(id) else {
-            return Ok(());
-        };
-        let first = match (run.busy, run.worker.is_some()) {
-            (true, _) => "stops it, then ",
-            (false, true) => "ends its agent, then ",
-            (false, false) => "",
-        };
-        let kept = if run.kept {
-            "what was kept of it here stays"
-        } else {
-            "nothing of it was kept here"
-        };
-        screen.aside(&format!(
-            "? Discard {}? yes {first}deletes its copy ({kept}); no leaves it",
-            run.name(id)
-        ))?;
-        self.pending = Some(Pending::now(Asked::Discard(vec![id])));
-        Ok(())
-    }
-
-    /// Deletes the copy of run `id`, the person having said yes: its agent
-    /// is stopped first, if it has one.
-    pub(super) fn discarded(&mut self, screen: &mut Screen<'_, '_>, id: usize) -> Result<()> {
-        let Some(home) = self
-            .place
-            .runs
-            .as_ref()
-            .map(|runs| runs.join(id.to_string()))
-        else {
-            return Ok(());
-        };
-        let Some(run) = among(&mut self.runs, id) else {
-            return Ok(());
-        };
-        // ⚠ Its agent and all it started have ended before a file goes, and
-        // its tests with what they started.
-        drop(run.worker.take());
-        drop(run.testing.take());
-        if std::mem::take(&mut run.busy) {
-            run.state = STOPPED.to_owned();
-            run.began = None;
-        }
-        self.asks.retain(|(asking, _)| *asking != id);
-        if let Err(why) = delete(&home) {
-            return screen.note(&format!(
-                "(run #{id} is stopped, but its copy could not be deleted: {}; it is in {})",
-                printable(&why.to_string()),
-                shown(&home)
-            ));
-        }
-        if let Some(run) = among(&mut self.runs, id) {
-            run.discarded = true;
-        }
-        self.record.write(json!({ "discard": id }));
-        screen.note(&format!("(run #{id} discarded: its copy is deleted)"))?;
-        self.eval_discarded(screen, id)
     }
 
     /// Takes `line` as the person's answer to the permission request of a
@@ -1944,125 +1262,6 @@ impl Run {
     fn name(&self, id: usize) -> String {
         changes::run_named(self.by(), id, &self.task)
     }
-}
-
-/// Deletes the folder `home`, a run's own or all of a chat's runs, with
-/// what is in it; one that is not there is deleted already. ⚠ Only once no
-/// agent is left that could write there: a folder an agent left closed to
-/// its owner is opened first, and no link is followed.
-pub(crate) fn delete(home: &Path) -> std::io::Result<()> {
-    let gone = |deleted: std::io::Result<()>| match deleted {
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        deleted => deleted,
-    };
-    match gone(std::fs::remove_dir_all(home)) {
-        Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => {
-            open_up(home);
-            gone(std::fs::remove_dir_all(home))
-        }
-        deleted => deleted,
-    }
-}
-
-/// Lets their owner list, enter and change each folder under `folder`,
-/// and it: what cannot be changed is left, for the deleting to name.
-fn open_up(folder: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Ok(found) = folder.symlink_metadata() else {
-            return;
-        };
-        // ⚠ A link is no folder here: what it names is not this run's.
-        if !found.is_dir() {
-            return;
-        }
-        let mut allowed = found.permissions();
-        allowed.set_mode(allowed.mode() | 0o700);
-        let _ = std::fs::set_permissions(folder, allowed);
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            open_up(&entry.path());
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = folder;
-}
-
-/// The lines `change` added and removed, in brackets after a space, where
-/// it is of text.
-fn counted(change: &Change) -> String {
-    match (change.how, change.lines) {
-        (_, None) => " (not text)".to_owned(),
-        (How::Added, Some((came, _))) => format!(" (+{came})"),
-        (How::Changed, Some((0, 0))) => " (its permissions)".to_owned(),
-        (_, Some((came, left))) => format!(" (+{came} -{left})"),
-    }
-}
-
-/// What is shown of a run's work that does not go together with what the
-/// files here have become: each of `files`, with both sides as the
-/// snapshot `marked` marks them.
-fn conflicts(
-    store: &Store,
-    id: usize,
-    name: &str,
-    marked: &str,
-    files: &[PathBuf],
-) -> Vec<(String, bool)> {
-    let mut lines = vec![(
-        format!(
-            "What {name} changed does not go together with what the files here have become \
-             since it began, in {}:",
-            some(files.len(), "file")
-        ),
-        false,
-    )];
-    for path in files.iter().take(CONFLICTS) {
-        lines.push((format!("  {}", shown(path)), false));
-        let held = store.read(marked, path, changes::SHOWN).ok().flatten();
-        let text = held.map(|held| String::from_utf8_lossy(&held).into_owned());
-        let sides = text.as_deref().map_or_default(both_sides);
-        if sides.is_empty() {
-            let how = "    (one side changed it and the other deleted it, or it is not text)";
-            lines.push((how.to_owned(), false));
-        }
-        lines.extend(sides.into_iter().map(|line| (line, false)));
-    }
-    lines.extend(changes::more(files.len(), CONFLICTS));
-    lines.push((
-        format!(
-            "Nothing was changed. `yours` is the files here; /diff {id} <file> shows the run's \
-             side. Change the files here, or send it back with /run {id} = <message>, then \
-             /keep {id} again."
-        ),
-        false,
-    ));
-    lines
-}
-
-/// The lines of `text` that Git marked as changed two ways, from each
-/// `<<<<<<<` to its `>>>>>>>`, as far as `MARKED` lines go.
-fn both_sides(text: &str) -> Vec<String> {
-    let mut sides = Vec::new();
-    let mut inside = false;
-    let mut more = 0usize;
-    for line in text.lines() {
-        inside |= line.starts_with("<<<<<<< ");
-        if inside {
-            if sides.len() < MARKED {
-                sides.push(format!("    {}", lines(line)));
-            } else {
-                more += 1;
-            }
-        }
-        if line.starts_with(">>>>>>> ") {
-            inside = false;
-        }
-    }
-    if more > 0 {
-        sides.push(format!("    ({more} more lines marked so)"));
-    }
-    sides
 }
 
 #[cfg(test)]
@@ -2113,27 +1312,5 @@ mod tests {
         assert_eq!(first.result.as_deref(), Some("r1"));
         assert_eq!(first.base, "b1");
         assert!(first.worker.is_none());
-    }
-
-    #[test]
-    fn the_lines_marked_as_changed_two_ways_are_shown_and_no_others() {
-        let text = "a\n<<<<<<< yours\none\n=======\nuno\n>>>>>>> run-2\nb\n<<<<<<< yours\nx\n";
-        assert_eq!(
-            both_sides(text),
-            [
-                "    <<<<<<< yours",
-                "    one",
-                "    =======",
-                "    uno",
-                "    >>>>>>> run-2",
-                "    <<<<<<< yours",
-                "    x",
-            ]
-        );
-        assert!(both_sides("a\nb\n").is_empty());
-        let long = format!("<<<<<<< yours\n{}>>>>>>> run-1\n", "l\n".repeat(40));
-        let shown = both_sides(&long);
-        assert_eq!(shown.len(), MARKED + 1);
-        assert_eq!(shown.last().unwrap(), "    (12 more lines marked so)");
     }
 }
