@@ -21,6 +21,7 @@ use super::{Event, START_LIMIT, lines};
 pub enum Update {
     Working(String),
     Text(String),
+    Revised(String),
     /// The plan its agent reported, as the protocol has it.
     Plan(protocol::Plan),
     /// What the reviewer said its answer used.
@@ -85,14 +86,24 @@ impl Worker {
                 let mut mid_line = false;
                 while let Ok(Some(message)) = received.recv() {
                     match message {
+                        Incoming::Expired(id) if id == prompt => {
+                            bail!("{}", acp::RpcError::stalled().message)
+                        }
                         Incoming::Response { id, result } if id == prompt => {
-                            let Ok(Answer::Turn(answer)) = result else {
+                            let Ok(answer) = acp::turn(result) else {
                                 bail!("reviewer refused the prompt");
                             };
                             if let Some(usage) = answer.usage.clone() {
                                 update(Update::Used(usage));
                             }
                             return Ok(ended(&answer));
+                        }
+                        Incoming::Revised(chunks) => {
+                            let text = super::screen::revised_text(&chunks);
+                            mid_line = !text.is_empty() && !text.ends_with('\n');
+                            if !update(Update::Revised(text)) {
+                                break;
+                            }
                         }
                         Incoming::Update(said) => match *said {
                             protocol::SessionUpdate::AgentMessageChunk(chunk) => {
@@ -676,6 +687,7 @@ impl Chat<'_> {
                 run.model = Some(model);
             }
             Update::Text(text) => run.answer.push_str(&text),
+            Update::Revised(text) => run.answer = text,
             Update::Plan(plan) => run.plan = board::steps(&plan),
             Update::Used(usage) => run.used = Some(usage),
             Update::End(state) => {
