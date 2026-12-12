@@ -47,9 +47,9 @@ Fix the retry loop so a request stops after three attempts.
 /codex Review the test against your fix.
 ```
 
-The first time you hand the conversation to another agent, Telmoni shows the handover and asks for your approval. Returning to an agent reuses its session and catches it up on what it missed. One agent at a time takes the next turn in the working directory.
+The first time you hand the conversation to another agent, Telmoni shows the handover and asks for your approval. Returning to an agent with a live session reuses that session and catches it up on what it missed. One agent at a time takes the next turn in the working directory.
 
-Type `/model` to see the available models or `/usage` for the token counts agents reported. Ctrl-C stops a turn. Use `/quit` to leave the chat or `/help` for the full set of commands.
+Type `/model` to see the available models or `/usage` for the token counts agents reported. Ctrl-C asks the agent to stop. For agents using ACP v2, the turn fails after ten minutes without progress or five seconds after cancellation. Waiting for your permission pauses the ten-minute timer. If a turn times out, Telmoni stops that worker. You can continue in the same chat. The next time you message that agent, Telmoni starts a fresh session and asks you to approve the catch-up from the chat record. A plain message keeps the previously reported model. If the fresh session cannot select it, the message stays unsent. Telmoni leaves the timed-out request in the record and never resends it automatically. A piped chat exits with status 1 if a turn timed out. Use `/quit` to leave the chat or `/help` for the full set of commands.
 
 ## Use several agents in one Zed thread
 
@@ -68,9 +68,9 @@ Add your agents with the CLI as above. In Zed, open **Agent Settings → Externa
 }
 ```
 
-Open your project and start a **Telmoni** thread in the Agent Panel. Its model picker lists models with the agent that runs them. Changing models within one agent keeps its session. Choosing another agent opens a permission card with the handover. Approve it to send that context with your next message, or decline to keep talking to the current agent. If the working agent exits, use the picker to restart it or return to another agent in the same thread.
+Open your project and start a **Telmoni** thread in the Agent Panel. Its model picker lists models with the agent that runs them. Changing models within one agent keeps its session. Choosing another agent opens a permission card with the handover. Approve it to send that context with your next message, or decline to keep talking to the current agent. If the working agent exits or its turn times out, use the picker to restart it with a fresh handover or return to another agent in the same thread.
 
-Zed handles tool approvals and cancellation. Each thread works in one project folder, accepts text and resource links, and forwards Zed’s configured stdio MCP servers. After closing the thread, you can reopen its record from the terminal. The slash commands below are for terminal chats.
+Zed handles tool approvals and cancellation. Each thread works in one project folder, accepts text and resource links, and forwards Zed’s configured stdio MCP servers. An ACP v2 agent must advertise stdio support to open a thread with those servers. After closing the thread, you can reopen its record from the terminal. The slash commands below are for terminal chats.
 
 ## Review, run and compare changes
 
@@ -83,7 +83,7 @@ Zed handles tool approvals and cancellation. Each thread works in one project fo
 
 Reviewers and checkers work in copies of your files and currently require Linux and a Git working tree. Runs and evaluations require a recorded chat in a Git working tree and can run up to three agents or models at once. You see what each task will send before it starts. Agents and project tests run with your normal access to files and the network.
 
-Use `/board` to see who is working or waiting for permission. `/runs` lists the run numbers. For run 2, `/diff 2` lists the changed files and `/diff 2 <file>` shows a patch. Use `/keep 2` to preview and approve a merge into your working files, or `/discard 2` to delete its clone after confirmation. Keeping changes requires Git 2.38 or later.
+Use `/board` to see who is working or waiting for permission. `/runs` lists the run numbers. If a run times out, its worker stops and its clone stays available for inspection. For run 2, `/diff 2` lists the changed files and `/diff 2 <file>` shows a patch. Use `/keep 2` to preview and approve a merge into your working files, or `/discard 2` to delete its clone after confirmation. Keeping changes requires Git 2.38 or later.
 
 To test each run automatically, set the project’s test command in `.telmoni/settings.json`, for example `{"test": "cargo test"}` in a Rust project. Evaluations also test the starting files so you can compare each result with the baseline.
 
@@ -94,7 +94,7 @@ telmoni check --with opencode
 telmoni eval "Add a retry limit" --models codex,opencode
 ```
 
-`telmoni check` reviews the current uncommitted changes. Its exit status is 0 for a clean check or an empty change, 3 for findings, and 5 if the change was not checked. Use `telmoni eval list` and `telmoni eval show <NUMBER>` to revisit comparisons for this folder.
+`telmoni check` reviews the current uncommitted changes. Its exit status is 0 for a clean check or an empty change, 3 for findings, and 5 if the change was not checked. Use `telmoni eval list` and `telmoni eval show <EVALUATION>` to revisit comparisons for this folder.
 
 ## Pick up where you left off
 
