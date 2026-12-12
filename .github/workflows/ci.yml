@@ -85,6 +85,9 @@ jobs:
       - name: actionlint
         run: ./actionlint -color
 
+      - name: Test release planning
+        run: node --test xtask/release-state.test.mjs
+
   ci-status:
     name: CI status
     if: always()

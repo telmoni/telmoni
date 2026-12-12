@@ -10,13 +10,14 @@
 # library load into the binary it trusts. A Mac builds from source until then,
 # and CI's gate still tests on one.
 #
-# A push to main starts it, not CI's `workflow_run`, which crates.io's trusted
-# publishing refuses. `plan` reads the version and asks crates.io and GitHub for
-# it, and only what is still missing runs, so every other push ends green with
-# nothing done; a version still to release first waits for CI to pass on the
-# same commit, the one the release builds. The two jobs that release run in the
-# `release` environment, whose reviewer is the owner; they start together, so
-# one approval sends both. crates.io trusts this file in that environment and
+# Started by hand alone, from main (the Actions tab, or `gh workflow run
+# release.yml --ref main`): a push releases nothing, so no run waits on an
+# approval the owner will not give. `plan` reads the version and asks crates.io
+# and GitHub for it, and only what is still missing runs, so a run with nothing
+# to release ends green with nothing done; a version still to release needs CI
+# to have passed on the same commit, the one the release builds. One approval
+# in the `release` environment starts the publisher. It verifies the public
+# release and its assets before publishing the crate. crates.io trusts this file and
 # mints the job a token of its own (trusted publishing), so no secret is stored
 # anywhere. The build runs where nothing can publish, restoring no cache, and
 # every action is pinned to a commit: a tag moved under this file would change
@@ -24,8 +25,7 @@
 name: Release
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -51,6 +51,15 @@ jobs:
       crates: ${{ steps.plan.outputs.crates }}
       release: ${{ steps.plan.outputs.release }}
     steps:
+      - name: Release from main alone
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [ "$REF" != refs/heads/main ]; then
+            echo "::error::a release is started from main, not $REF"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -62,30 +71,18 @@ jobs:
           SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          python3 - "$RUNNER_TEMP/version" <<'PY'
-          import re, sys, tomllib
-
-          def toml(path):
-              with open(path, "rb") as f:
-                  return tomllib.load(f)
-
-          found = {"Cargo.toml": toml("Cargo.toml")["workspace"]["package"]["version"]}
-          for package in toml("Cargo.lock")["package"]:
-              if package["name"] in ("telmoni", "xtask") and "source" not in package:
-                  found[f"Cargo.lock, {package['name']}"] = package["version"]
-          if len(found) != 3:
-              sys.exit("::error::Cargo.lock does not hold entries for telmoni and xtask")
-          if len(set(found.values())) != 1:
-              for path, version in found.items():
-                  print(f"::error::{path} says {version}")
-              sys.exit("::error::Cargo.toml and Cargo.lock versions disagree")
-          version = found["Cargo.toml"]
-          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
-              sys.exit(f"::error::{version} is not a plain X.Y.Z")
-          with open(sys.argv[1], "w", encoding="utf-8") as f:
-              f.write(version)
-          PY
-          version="$(cat "$RUNNER_TEMP/version")"
+          if ! version="$(yq -p toml -o json '.workspace.package.version' Cargo.toml |
+            jq -er 'strings | select(test("\\A(0|[1-9][0-9]*)(\\.(0|[1-9][0-9]*)){2}\\z"))')"; then
+            echo "::error::expected a plain X.Y.Z workspace version"
+            exit 1
+          fi
+          if ! yq -p toml -o json '.package' Cargo.lock | jq -e --arg version "$version" '
+            map(select(has("source") | not) | select(.name == "telmoni" or .name == "xtask"))
+            | (map(.name) | sort) == ["telmoni", "xtask"] and all(.[]; .version == $version)
+          ' >/dev/null; then
+            echo "::error::Cargo.lock must contain telmoni and xtask at the workspace version $version"
+            exit 1
+          fi
 
           # 200 is there and 404 is not; any other answer stops the run rather
           # than guess.
@@ -96,35 +93,15 @@ jobs:
             *) echo "::error::crates.io answered $code"; exit 1 ;;
           esac
 
+          state="$(node xtask/release-state.mjs "$version")"
           release=true
-          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then release=false; fi
-
-          # The commit the tag names, if there is one.
-          named=""
-          if object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" --jq '.object.type + " " + .object.sha' 2>/dev/null)"; then
-            named="${object##* }"
-            if [ "${object%% *}" = tag ]; then
-              named="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$named" --jq .object.sha)"
-            fi
-          fi
-
-          # On crates.io with no tag here, the version went up by hand or from a
-          # run whose release failed: nothing here knows its commit, so it waits
-          # for that run's re-run or a new version.
-          if [ "$crates" = false ] && [ -z "$named" ] && [ "$release" = true ]; then
-            echo "::notice::telmoni $version is on crates.io but not tagged here: re-run the release that published it, or bump the version"
-            release=false
-          fi
-
-          build=false
-          if [ "$crates" = true ] || [ "$release" = true ]; then build=true; fi
-          # A tag on another commit while crates.io or the release still lacks
-          # the version is that commit's release, half done: finished by
-          # re-running its run, never by shipping this commit under its version.
-          if [ -n "$named" ] && [ "$named" != "$SHA" ] && [ "$build" = true ]; then
-            echo "::error::v$version is tagged at ${named:0:12} but not yet released everywhere: re-run that commit's release, or bump the version"
+          if [ "$state" = published ]; then release=false; fi
+          if [ "$crates" = false ] && [ "$state" = untagged ]; then
+            echo "::error::crate $version has no tag proving its commit; check its publishing run before releasing"
             exit 1
           fi
+          build=false
+          if [ "$crates" = true ] || [ "$release" = true ]; then build=true; fi
 
           {
             echo "version=$version"
@@ -141,8 +118,8 @@ jobs:
             echo "| The tag \`v$version\` and its GitHub release | $release |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # CI starts beside this run, from the same push, and a run it cancels or
-      # fails stops this one: the next push's run, or a re-run, releases.
+      # CI ran on this commit's push: one still going is waited for, and one
+      # that failed or was cancelled stops this run.
       - name: Wait for CI to pass on this commit
         if: steps.plan.outputs.build == 'true'
         env:
@@ -161,7 +138,7 @@ jobs:
             exit 1
           fi
           if ! gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30 >/dev/null; then
-            echo "::error::CI did not pass on ${SHA:0:12}: re-run this release once it has, or push again"
+            echo "::error::CI did not pass on ${SHA:0:12}: start the release again once it has"
             exit 1
           fi
 
@@ -211,23 +188,102 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
 
-  crates:
-    name: crates.io
+  release:
+    name: Publish v${{ needs.plan.outputs.version }}
     needs: [plan, dist]
-    if: needs.plan.outputs.crates == 'true'
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     environment:
       name: release
-      url: https://crates.io/crates/telmoni/${{ needs.plan.outputs.version }}
+      url: https://github.com/${{ github.repository }}/releases/tag/v${{ needs.plan.outputs.version }}
     permissions:
-      contents: read
-      id-token: write # crates.io's token, minted for this job
+      contents: write # the tag and the release
+      # Build provenance, signed for this workflow's identity, so a download is
+      # checked against this repository rather than a checksum beside it.
+      id-token: write # Sigstore provenance and crates.io trusted publishing
+      attestations: write # the provenance, kept with the repository
     env:
       VERSION: ${{ needs.plan.outputs.version }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - if: needs.plan.outputs.release == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-linux-x86_64
+          path: release
+
+      - name: Assemble the release directory
+        if: needs.plan.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          cp install.sh release/
+          cd release
+          sha256sum telmoni-linux-x86_64.tar.gz | cmp - SHA256SUMS
+          sha256sum install.sh >> SHA256SUMS
+
+      - name: Attest the release assets
+        if: needs.plan.outputs.release == 'true'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            release/telmoni-*.tar.gz
+            release/install.sh
+
+      - name: Tag the commit
+        if: needs.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          state="$(node xtask/release-state.mjs "$VERSION" --include-drafts)"
+          if [ "$state" = untagged ]; then
+            object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$tag" -f message="telmoni $VERSION" -f object="$SHA" -f type=commit --jq .sha)"
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$object" --silent
+            echo "$tag tags ${SHA:0:12}"
+          fi
+
+      - name: Publish the release, its notes the commits since the last
+        if: needs.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          state="$(node xtask/release-state.mjs "$VERSION" --include-drafts)"
+          if [ "$state" = tagged ]; then
+            previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$SHA^" 2>/dev/null || true)"
+            if [ -n "$previous" ]; then
+              notes="$(git log --format='- %s' "$previous..$SHA")"
+            else
+              notes="The first release."
+            fi
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$tag" --notes "$notes"
+          fi
+          missing="$(node xtask/release-state.mjs "$VERSION" --include-drafts --missing-from release)"
+          while IFS= read -r name; do
+            [ -z "$name" ] || gh release upload "$tag" "release/$name" --repo "$GITHUB_REPOSITORY"
+          done <<< "$missing"
+          # Re-read the digests before making a draft public, including after a retry.
+          remaining="$(node xtask/release-state.mjs "$VERSION" --include-drafts --missing-from release)"
+          [ -z "$remaining" ] || { echo "::error::release assets still missing"; exit 1; }
+          state="$(node xtask/release-state.mjs "$VERSION" --include-drafts)"
+          if [ "$state" = draft ]; then
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
+          state="$(node xtask/release-state.mjs "$VERSION")"
+          [ "$state" = published ] || { echo "::error::release did not become public"; exit 1; }
+
       # A re-run after a publish that went through finds the version there.
       - name: Has crates.io the version?
+        if: needs.plan.outputs.crates == 'true'
         id: has
         run: |
           set -euo pipefail
@@ -239,10 +295,14 @@ jobs:
           esac
           echo "has=$has" >> "$GITHUB_OUTPUT"
 
-      - if: steps.has.outputs.has == 'false'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - name: Verify the public release before minting the crates.io token
+        if: steps.has.outputs.has == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state="$(node xtask/release-state.mjs "$VERSION" --verify-assets)"
+          [ "$state" = published ] || { echo "::error::GitHub release v$VERSION is incomplete"; exit 1; }
 
       - if: steps.has.outputs.has == 'false'
         id: auth
@@ -255,81 +315,3 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: cargo publish -p telmoni --locked --no-verify
-
-  release:
-    name: GitHub release v${{ needs.plan.outputs.version }}
-    needs: [plan, dist]
-    if: needs.plan.outputs.release == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment:
-      name: release
-      url: https://github.com/${{ github.repository }}/releases/tag/v${{ needs.plan.outputs.version }}
-    permissions:
-      contents: write # the tag and the release
-      # Build provenance, signed for this workflow's identity, so a download is
-      # checked against this repository rather than a checksum beside it.
-      id-token: write # Sigstore's certificate for the provenance
-      attestations: write # the provenance, kept with the repository
-    env:
-      GH_TOKEN: ${{ github.token }}
-      VERSION: ${{ needs.plan.outputs.version }}
-      SHA: ${{ github.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: built
-          pattern: dist-*
-
-      - name: Assemble the release directory
-        run: |
-          set -euo pipefail
-          mkdir release
-          find built -name "telmoni-*.tar.gz" -exec cp {} release/ \;
-          find built -name "SHA256SUMS" -exec cat {} + | sort -u > release/SHA256SUMS
-          cp install.sh release/
-          (cd release && sha256sum install.sh >> SHA256SUMS)
-
-      - name: Attest the release assets
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: |
-            release/telmoni-*.tar.gz
-            release/install.sh
-
-      - name: Tag the commit
-        run: |
-          set -euo pipefail
-          tag="v$VERSION"
-          if object="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq '.object.type + " " + .object.sha' 2>/dev/null)"; then
-            named="${object##* }"
-            if [ "${object%% *}" = tag ]; then
-              named="$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$named" --jq .object.sha)"
-            fi
-            if [ "$named" != "$SHA" ]; then
-              echo "::error::$tag already names ${named:0:12}"
-              exit 1
-            fi
-            echo "$tag is in place"
-          else
-            object="$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="$tag" -f message="telmoni $VERSION" -f object="$SHA" -f type=commit --jq .sha)"
-            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$object" --silent
-            echo "$tag tags ${SHA:0:12}"
-          fi
-
-      - name: Publish the release, its notes the commits since the last
-        run: |
-          set -euo pipefail
-          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$SHA^" 2>/dev/null || true)"
-          if [ -n "$previous" ]; then
-            notes="$(git log --format='- %s' "$previous..$SHA")"
-          else
-            notes="The first release."
-          fi
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "v$VERSION" --notes "$notes" \
-            release/telmoni-*.tar.gz release/SHA256SUMS release/install.sh
