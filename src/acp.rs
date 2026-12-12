@@ -2,33 +2,51 @@
 //! child process, JSON-RPC over its input and output, a message a line.
 //!
 //! ⚠ What an agent sends can name the account it is signed in to, so nothing
-//! here logs a message's contents: a method's name, never its parameters.
+//! here logs incoming method names or payloads.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
-use agent_client_protocol::schema::ProtocolVersion;
 pub use agent_client_protocol::v1::schema as protocol;
 use agent_client_protocol::v1::schema::{ClientNotification, ClientRequest};
 use agent_client_protocol::v1::{ConnectionTo, Dispatch, Responder, SessionMessage};
-use agent_client_protocol::{Client, Handled, Lines};
-use anyhow::{Context, Result, anyhow, bail};
+use agent_client_protocol::{Client, Handled, Lines, RawJsonRpcMessage};
+use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::debug;
 
-use crate::transport::printable;
+mod asking;
+mod group;
+mod offers;
+mod requests;
 #[cfg(target_os = "linux")]
-#[path = "review.rs"]
 mod review;
+mod v2;
+pub(crate) use v2::{CHANGE_PATHS, TERMINAL_CHANGE};
+
+/// This extension reports a plan limit only when the worker measures it.
+pub(crate) const PLAN_LIMIT: &str = "_claude/rateLimit";
+
+pub(crate) use asking::unanswered;
+pub use asking::{PATIENCE, Patience, Said, SignIn, ask, ask_each};
+use group::{DONE, GroupSignal, LAST_WORDS, signal_group, spawned, watcher};
+pub use group::{WATCH_COMMAND, watch};
+pub(crate) use group::{end_group, own_group};
+pub use offers::{Choice, Offer, mode_option, models, modes};
+pub use requests::{
+    PERMISSION, PROTOCOL_VERSION, UPDATE, cancel, cancelled, initialize, new_session, opened,
+    prompt, selected, set_mode, set_option, started,
+};
+pub(crate) use requests::{called, new_session_with_servers, prompt_blocks, stopped, text, turn};
 
 /// What an agent sent, as the protocol's SDK read it.
 #[derive(Debug, Clone, PartialEq)]
@@ -40,11 +58,21 @@ pub enum Incoming {
     },
     /// What it says as its turn goes on.
     Update(Box<protocol::SessionUpdate>),
+    /// The agent cleared a context counter or has yet to report both.
+    IncompleteUsage(Option<protocol::Meta>),
     /// Its request for leave to do something, to be answered under `id`.
     Permission {
         id: Value,
         request: Box<protocol::RequestPermissionRequest>,
     },
+    /// The authoritative answer when a streamed message has been replaced.
+    Revised(Vec<protocol::ContentChunk>),
+    /// An unanswered request the agent has withdrawn.
+    Withdrawn(Value),
+    /// The second-version worker inserted this prompt in its conversation.
+    Inserted(u64),
+    /// The prompt outlived its deadline. Further prompts need a fresh connection.
+    Expired(u64),
     /// What it says of its sign-in, unasked.
     SignIn(protocol::AuthState),
     /// Its output ended: it exited, or closed the pipe.
@@ -57,6 +85,8 @@ pub enum Answer {
     Started(Box<protocol::InitializeResponse>),
     Opened(Box<protocol::NewSessionResponse>),
     Turn(protocol::PromptResponse),
+    /// The worker confirmed cancellation before it inserted the prompt.
+    NotInserted,
     /// A session's options after one was set.
     Options(Vec<protocol::SessionConfigOption>),
     ModeSet,
@@ -78,20 +108,35 @@ impl From<agent_client_protocol::Error> for RpcError {
             Some(Value::String(more)) => format!("{}: {more}", error.message),
             _ => error.message,
         };
-        Self {
-            code: i64::from(i32::from(error.code)),
-            message,
-        }
+        Self::reported(i32::from(error.code), &message)
     }
 }
 
 impl RpcError {
+    /// A worker's diagnostic can reach the terminal, the editor and a saved handover.
+    fn reported(code: i32, message: &str) -> Self {
+        let message = crate::transport::one_line(message);
+        let message = if crate::chat::memories::secret_like(&message).is_some() {
+            "the agent reported an error containing a possible credential".to_owned()
+        } else {
+            message
+        };
+        Self {
+            code: i64::from(code),
+            message,
+        }
+    }
+
     /// A failure of this client's own making.
     fn ours(message: &str) -> Self {
         Self {
             code: i64::from(i32::from(agent_client_protocol::ErrorCode::INTERNAL_ERROR)),
             message: message.to_owned(),
         }
+    }
+
+    pub(crate) fn stalled() -> Self {
+        Self::ours("the agent did not finish its turn before the deadline; the turn was given up")
     }
 
     /// Whether it is the protocol's refusal of a request that needs a
@@ -240,7 +285,7 @@ impl Agent {
             gone: Arc::clone(&gone),
         };
         std::thread::spawn(move || {
-            connection.hold();
+            connection.hold(v2::Limits::default());
             drop(read);
         });
         std::thread::spawn(move || {
@@ -405,117 +450,6 @@ pub(crate) fn tests_apart(
     Ok((start, Box::new(())))
 }
 
-/// How long an agent that has exited is given for its last lines to be read.
-const LAST_WORDS: Duration = Duration::from_millis(500);
-
-/// Starts `command`, trying again while its file is still open for
-/// writing, as one just installed or updated can be for a moment.
-fn spawned(command: &mut Command) -> std::io::Result<Child> {
-    let mut tries = 0;
-    loop {
-        match command.spawn() {
-            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 50 => {
-                tries += 1;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            started => return started,
-        }
-    }
-}
-
-/// What the watching process is sent when the agent was stopped in order.
-const DONE: &[u8] = b"q";
-
-/// Runs as the watching process: waits on `told`, this binary's input, and
-/// unless told the agent was stopped, ends the process group `group`. Its
-/// input closes when the process that started it dies, however it dies.
-pub fn watch(group: u32, mut told: impl Read) {
-    let mut byte = [0u8; 1];
-    if matches!(told.read(&mut byte), Ok(1)) && byte == *DONE {
-        return;
-    }
-    end_group(group);
-}
-
-/// Ends what is left of `group`: asked to, then after the grace made to.
-/// ⚠ Each signal goes only to a group that still has a process in it, since
-/// an id whose group has emptied can come to name another.
-pub(crate) fn end_group(group: u32) {
-    if !signal_group(group, GroupSignal::Probe) {
-        return;
-    }
-    signal_group(group, GroupSignal::Terminate);
-    let deadline = Instant::now() + GRACE;
-    while signal_group(group, GroupSignal::Probe) {
-        if Instant::now() >= deadline {
-            signal_group(group, GroupSignal::Kill);
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// The hidden command `main` gives the watching process.
-pub const WATCH_COMMAND: &str = "__watch";
-
-fn watcher(binary: &Path, group: u32) -> Option<Child> {
-    let mut start = Command::new(binary);
-    start
-        .arg(WATCH_COMMAND)
-        .arg(group.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // A group of its own, so what ends this process's group leaves it to act.
-    own_group(&mut start);
-    match start.spawn() {
-        Ok(child) => Some(child),
-        Err(err) => {
-            debug!("no watching process for the agent: {err}");
-            None
-        }
-    }
-}
-
-/// Starts what `command` starts in a process group of its own, which
-/// `end_group` can then end whole.
-#[cfg(unix)]
-pub(crate) fn own_group(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    command.process_group(0);
-}
-
-#[cfg(not(unix))]
-pub(crate) fn own_group(_command: &mut Command) {}
-
-enum GroupSignal {
-    Probe,
-    Terminate,
-    Kill,
-}
-
-/// A direct group signal avoids platform differences in how kill parses negative PIDs.
-#[cfg(unix)]
-fn signal_group(group: u32, signal: GroupSignal) -> bool {
-    use nix::sys::signal::{Signal, killpg};
-    use nix::unistd::Pid;
-
-    let Ok(pid) = i32::try_from(group) else {
-        return false;
-    };
-    let signal = match signal {
-        GroupSignal::Probe => None,
-        GroupSignal::Terminate => Some(Signal::SIGTERM),
-        GroupSignal::Kill => Some(Signal::SIGKILL),
-    };
-    pid > 1 && killpg(Pid::from_raw(pid), signal).is_ok()
-}
-
-#[cfg(not(unix))]
-fn signal_group(_group: u32, _signal: GroupSignal) -> bool {
-    false
-}
-
 /// Whether `line` from an agent is a message: an object with a method or an id.
 fn is_message(line: &str) -> bool {
     serde_json::from_str::<Value>(line).is_ok_and(|message| {
@@ -551,8 +485,9 @@ struct Connection {
 
 impl Connection {
     /// Holds the connection until the agent's output ends or nothing more
-    /// is to be sent, then says `Closed`.
-    fn hold(self) {
+    /// is to be sent, then says `Closed`. The agent is offered the
+    /// protocol's second version and spoken to in the one it selects.
+    fn hold(self, limits: v2::Limits) {
         let Self {
             stdin,
             heard,
@@ -561,30 +496,127 @@ impl Connection {
             closed,
             gone,
         } = self;
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().build() else {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+        else {
             return;
         };
-        let written = Arc::clone(&gone);
-        let writer = futures::sink::unfold(stdin, move |mut stdin, mut line: String| {
-            let written = Arc::clone(&written);
-            async move {
+        // Shared, so the first version's connection can take over the pipes
+        // of an agent that turned the second down.
+        let (write, pending) = channel::<(
+            String,
+            futures::channel::oneshot::Sender<std::io::Result<()>>,
+        )>();
+        let failed = Arc::clone(&gone);
+        std::thread::spawn(move || {
+            let mut stdin = stdin;
+            for (mut line, written) in pending {
                 line.push('\n');
-                let wrote = stdin
+                let result = stdin
                     .write_all(line.as_bytes())
                     .and_then(|()| stdin.flush());
-                if wrote.is_err() {
-                    written.store(true, Ordering::SeqCst);
+                if result.is_err() {
+                    failed.store(true, Ordering::SeqCst);
+                    let _ = written.send(result);
+                    break;
                 }
-                wrote.map(|()| stdin)
+                let _ = written.send(result);
             }
         });
-        let transport = Lines::new(Box::pin(writer), heard.map(Ok));
+        let heard = Arc::new(Mutex::new(heard));
+        let initialize = Arc::new(OnceLock::new());
+        let offer = Arc::clone(&initialize);
+        let transport = move |mut negotiated: Option<futures::channel::oneshot::Receiver<()>>| {
+            let initialize = Arc::clone(&offer);
+            // An agent that stops draining stdin must not block the SDK thread's deadlines.
+            let writer = futures::sink::unfold(write.clone(), |write, line: String| async move {
+                let (done, written) = futures::channel::oneshot::channel();
+                write
+                    .send((line, done))
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+                written
+                    .await
+                    .map_err(|_| std::io::ErrorKind::BrokenPipe)??;
+                Ok::<_, std::io::Error>(write)
+            });
+            let heard = Arc::clone(&heard);
+            let mut answered = false;
+            let lines = futures::stream::poll_fn(move |context| {
+                // Leave the very next frame on the pipes for the selected version.
+                if answered && let Some(wait) = &mut negotiated {
+                    if std::task::ready!(std::pin::Pin::new(wait).poll(context)).is_err() {
+                        return std::task::Poll::Ready(None);
+                    }
+                    negotiated = None;
+                }
+                let line = match heard.lock() {
+                    Ok(mut heard) => std::task::ready!(heard.poll_next_unpin(context)),
+                    Err(_) => None,
+                };
+                if negotiated.is_some()
+                    && let (Some(id), Some(line)) = (initialize.get(), &line)
+                    && let Ok(message) = serde_json::from_str::<RawJsonRpcMessage>(line)
+                {
+                    answered = message.response_id() == Some(id);
+                }
+                std::task::Poll::Ready(line)
+            });
+            Lines::new(Box::pin(writer), lines.map(Ok))
+        };
+        let held = async {
+            let first = match outgoing.next().await {
+                Some(Outgoing::Request(id, request))
+                    if matches!(*request, ClientRequest::InitializeRequest(_)) =>
+                {
+                    let (selected, wait) = futures::channel::oneshot::channel();
+                    match v2::hold(
+                        transport(Some(wait)),
+                        id,
+                        outgoing,
+                        Arc::clone(&sink),
+                        initialize,
+                        selected,
+                        limits,
+                    )
+                    .await?
+                    {
+                        v2::Ended::Over => return Ok(()),
+                        v2::Ended::First(started, rest) => {
+                            outgoing = rest;
+                            let result = Ok(Answer::Started(started));
+                            sink(Incoming::Response { id, result });
+                            None
+                        }
+                    }
+                }
+                Some(other) => Some(other),
+                None => return Ok(()),
+            };
+            let outgoing = futures::stream::iter(first).chain(outgoing);
+            Self::first(transport(None), outgoing, Arc::clone(&sink)).await
+        };
+        if let Err(why) = runtime.block_on(held) {
+            debug!(code = i32::from(why.code), "the agent's connection ended");
+        }
+        gone.store(true, Ordering::SeqCst);
+        if !closed.swap(true, Ordering::SeqCst) {
+            sink(Incoming::Closed);
+        }
+    }
+
+    /// The connection in the protocol's first version.
+    async fn first(
+        transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
+        mut outgoing: impl futures::Stream<Item = Outgoing> + Unpin,
+        sink: Sink,
+    ) -> Result<(), agent_client_protocol::Error> {
         let asks = Asks::default();
         let (unasked, asked) = (Arc::clone(&sink), Arc::clone(&asks));
         let open = Arc::new(AtomicBool::new(false));
         let opened = Arc::clone(&open);
         let answers = Arc::clone(&sink);
-        let held = Client
+        Client
             .v1()
             .on_receive_dispatch(
                 async move |dispatch: Dispatch, _connection| {
@@ -644,14 +676,8 @@ impl Connection {
                         }
                     }
                 }
-            });
-        if let Err(why) = runtime.block_on(held) {
-            debug!(code = i32::from(why.code), "the agent's connection ended");
-        }
-        gone.store(true, Ordering::SeqCst);
-        if !closed.swap(true, Ordering::SeqCst) {
-            sink(Incoming::Closed);
-        }
+            })
+            .await
     }
 }
 
@@ -733,15 +759,12 @@ fn outside(
             {
                 sink(Incoming::SignIn(said.state));
             } else {
-                debug!(method, "a notification this client does not read, skipped");
+                debug!("a notification this client does not read, skipped");
             }
             Ok(Handled::Yes)
         }
-        Dispatch::Request(message, responder) => {
-            debug!(
-                method = message.method(),
-                "a request this client does not serve"
-            );
+        Dispatch::Request(_, responder) => {
+            debug!("a request this client does not serve");
             responder.respond_with_error(agent_client_protocol::Error::method_not_found())?;
             Ok(Handled::Yes)
         }
@@ -846,7 +869,7 @@ impl Session {
                 let id = serde_json::to_value(responder.raw_id())?;
                 let (method, params) = message.into_parts();
                 if method != PERMISSION {
-                    debug!(method, "a request this client does not serve");
+                    debug!("a request this client does not serve");
                     return responder
                         .respond_with_error(agent_client_protocol::Error::method_not_found());
                 }
@@ -876,7 +899,7 @@ fn update(message: agent_client_protocol::UntypedMessage, sink: &Sink) {
         Ok(notification) if method == UPDATE => {
             sink(Incoming::Update(Box::new(notification.update)));
         }
-        _ => debug!(method, "a notification this client does not read, skipped"),
+        _ => debug!("a notification this client does not read, skipped"),
     }
 }
 
@@ -885,422 +908,6 @@ fn update(message: agent_client_protocol::UntypedMessage, sink: &Sink) {
 fn lost_with_the_agent(error: &agent_client_protocol::Error) -> bool {
     agent_client_protocol::is_incoming_transport_closed(error)
         || agent_client_protocol::is_connection_terminated(error)
-}
-
-/// The version of the protocol this client speaks.
-pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
-
-/// The notification an agent sends as its turn goes on.
-pub const UPDATE: &str = protocol::CLIENT_METHOD_NAMES.session_update;
-
-/// An agent's request for leave to do something.
-pub const PERMISSION: &str = protocol::CLIENT_METHOD_NAMES.session_request_permission;
-
-/// `initialize`, which claims no capability: an agent reads and writes its
-/// files and runs its commands itself.
-pub fn initialize() -> ClientRequest {
-    let client = protocol::Implementation::new("telmoni", env!("CARGO_PKG_VERSION"));
-    ClientRequest::InitializeRequest(
-        protocol::InitializeRequest::new(PROTOCOL_VERSION).client_info(client),
-    )
-}
-
-/// An agent's answer to `initialize`, which the SDK takes only on this
-/// client's version of the protocol.
-pub fn started(answer: Answer) -> Result<Box<protocol::InitializeResponse>> {
-    match answer {
-        Answer::Started(started) => Ok(started),
-        _ => bail!("the agent did not answer initialize"),
-    }
-}
-
-/// An agent's answer to `session/new`.
-pub fn opened(answer: Answer) -> Result<Box<protocol::NewSessionResponse>> {
-    match answer {
-        Answer::Opened(opened) => Ok(opened),
-        _ => bail!("the agent opened no session"),
-    }
-}
-
-/// `session/new` in `cwd`, with no tool server of this client's.
-pub fn new_session(cwd: &Path) -> ClientRequest {
-    new_session_with_servers(cwd, Vec::new())
-}
-
-/// Passes the editor's configured tool servers to each agent working in its thread.
-pub(crate) fn new_session_with_servers(
-    cwd: &Path,
-    servers: Vec<protocol::McpServer>,
-) -> ClientRequest {
-    ClientRequest::NewSessionRequest(protocol::NewSessionRequest::new(cwd).mcp_servers(servers))
-}
-
-/// `session/prompt`: `parts` to `session`, each a text of its own.
-pub fn prompt<'a>(session: &str, parts: impl IntoIterator<Item = &'a str>) -> ClientRequest {
-    prompt_blocks(
-        session,
-        parts
-            .into_iter()
-            .map(protocol::ContentBlock::from)
-            .collect(),
-    )
-}
-
-/// Keeps the content blocks supplied by an editor intact on the way to the agent.
-pub(crate) fn prompt_blocks(session: &str, parts: Vec<protocol::ContentBlock>) -> ClientRequest {
-    ClientRequest::PromptRequest(protocol::PromptRequest::new(
-        protocol::SessionId::new(session),
-        parts,
-    ))
-}
-
-/// `session/cancel`: the turn under way in `session` is to stop.
-pub fn cancel(session: &str) -> ClientNotification {
-    ClientNotification::CancelNotification(protocol::CancelNotification::new(
-        protocol::SessionId::new(session),
-    ))
-}
-
-/// `session/set_config_option`: `value` for `option` in `session`, its
-/// model among them.
-pub fn set_option(session: &str, option: &str, value: &str) -> ClientRequest {
-    ClientRequest::SetSessionConfigOptionRequest(protocol::SetSessionConfigOptionRequest::new(
-        protocol::SessionId::new(session),
-        protocol::SessionConfigId::new(option),
-        value,
-    ))
-}
-
-/// `session/set_mode`: how a session's mode is changed where no option
-/// holds its modes.
-pub fn set_mode(session: &str, mode: &str) -> ClientRequest {
-    ClientRequest::SetSessionModeRequest(protocol::SetSessionModeRequest::new(
-        protocol::SessionId::new(session),
-        protocol::SessionModeId::new(mode),
-    ))
-}
-
-/// The answer to a permission request that picks its option `option`.
-pub fn selected(option: &str) -> protocol::RequestPermissionResponse {
-    let picked =
-        protocol::SelectedPermissionOutcome::new(protocol::PermissionOptionId::new(option));
-    protocol::RequestPermissionResponse::new(protocol::RequestPermissionOutcome::Selected(picked))
-}
-
-/// The answer to a permission request nobody will answer.
-pub fn cancelled() -> protocol::RequestPermissionResponse {
-    protocol::RequestPermissionResponse::new(protocol::RequestPermissionOutcome::Cancelled)
-}
-
-/// A turn's end, from the answer to its prompt.
-pub(crate) fn turn(result: Result<Answer, RpcError>) -> Result<protocol::PromptResponse, RpcError> {
-    match result? {
-        Answer::Turn(turn) => Ok(turn),
-        _ => Err(RpcError::ours(
-            "the agent answered something else than its turn",
-        )),
-    }
-}
-
-/// Why a turn ended, as the protocol names it.
-pub(crate) fn stopped(reason: protocol::StopReason) -> &'static str {
-    match reason {
-        protocol::StopReason::EndTurn => "end_turn",
-        protocol::StopReason::MaxTokens => "max_tokens",
-        protocol::StopReason::MaxTurnRequests => "max_turn_requests",
-        protocol::StopReason::Refusal => "refusal",
-        protocol::StopReason::Cancelled => "cancelled",
-        _ => "other",
-    }
-}
-
-pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
-}
-
-/// What an agent calls itself in `started`, its answer to `initialize`.
-pub(crate) fn called(started: &protocol::InitializeResponse) -> String {
-    let named = started
-        .agent_info
-        .as_ref()
-        .map(|info| info.title.as_deref().unwrap_or(&info.name));
-    printable(named.unwrap_or("Agent"))
-}
-
-/// Whether an agent is signed in, as the agent says. ⚠ Only its state is
-/// kept: the accounts beside it name the person.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SignIn {
-    SignedIn,
-    SignedOut,
-    /// It needs none: a local model, say.
-    NotNeeded,
-    /// It did not say, or cannot tell: never taken as signed in.
-    Unknown,
-}
-
-impl SignIn {
-    /// What `state` says, of an `auth/status` answer or update, else what
-    /// was known.
-    fn or_said(self, state: Option<protocol::AuthState>) -> Self {
-        match state {
-            Some(protocol::AuthState::Authenticated) => Self::SignedIn,
-            Some(protocol::AuthState::Unauthenticated) => Self::SignedOut,
-            Some(protocol::AuthState::NotRequired) => Self::NotNeeded,
-            _ => self,
-        }
-    }
-
-    /// Whether a chat with the agent can start.
-    pub fn ready(self) -> bool {
-        matches!(self, Self::SignedIn | Self::NotNeeded)
-    }
-}
-
-/// One of the things an agent offers a choice among: a model, or a mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Choice {
-    pub id: String,
-    pub name: String,
-    /// What the agent says it is, when it says.
-    pub about: Option<String>,
-}
-
-/// What an agent offers one choice among, and which is chosen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Offer {
-    pub current: String,
-    pub choices: Vec<Choice>,
-}
-
-impl Offer {
-    /// The name of the choice `id`, else the id itself.
-    pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
-        self.choices
-            .iter()
-            .find(|choice| choice.id == id)
-            .map_or(id, |choice| choice.name.as_str())
-    }
-
-    /// The name of the current choice.
-    pub fn current_name(&self) -> &str {
-        self.name(&self.current)
-    }
-}
-
-/// The models among a session's `options`: the selector in the category
-/// `model`, with its id, which a change of model names.
-pub fn models(options: &[protocol::SessionConfigOption]) -> Option<(String, Offer)> {
-    selector(options, &protocol::SessionConfigOptionCategory::Model)
-}
-
-/// The modes among a session's `options`, where it offers them as an
-/// option: the selector in the category `mode`, with its id.
-pub fn mode_option(options: &[protocol::SessionConfigOption]) -> Option<(String, Offer)> {
-    selector(options, &protocol::SessionConfigOptionCategory::Mode)
-}
-
-/// The selector in `category` among `options`, with its id.
-fn selector(
-    options: &[protocol::SessionConfigOption],
-    category: &protocol::SessionConfigOptionCategory,
-) -> Option<(String, Offer)> {
-    let (option, select) = options.iter().find_map(|option| match &option.kind {
-        protocol::SessionConfigKind::Select(select)
-            if option.category.as_ref() == Some(category) =>
-        {
-            Some((option, select))
-        }
-        _ => None,
-    })?;
-    let choice = |one: &protocol::SessionConfigSelectOption| Choice {
-        id: one.value.to_string(),
-        name: one.name.clone(),
-        about: one.description.clone(),
-    };
-    let choices = match &select.options {
-        protocol::SessionConfigSelectOptions::Ungrouped(all) => all.iter().map(choice).collect(),
-        protocol::SessionConfigSelectOptions::Grouped(groups) => groups
-            .iter()
-            .flat_map(|group| group.options.iter().map(choice))
-            .collect(),
-        _ => Vec::new(),
-    };
-    let offer = Offer {
-        current: select.current_value.to_string(),
-        choices,
-    };
-    Some((option.id.to_string(), offer))
-}
-
-/// The modes in `state`, a session's `modes`.
-pub fn modes(state: &protocol::SessionModeState) -> Offer {
-    let choices = state
-        .available_modes
-        .iter()
-        .map(|mode| Choice {
-            id: mode.id.to_string(),
-            name: mode.name.clone(),
-            about: mode.description.clone(),
-        })
-        .collect();
-    Offer {
-        current: state.current_mode_id.to_string(),
-        choices,
-    }
-}
-
-/// What an agent said of itself when asked, with no session opened.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Said {
-    pub version: Option<String>,
-    pub sign_in: SignIn,
-    /// None when it does not say outside a session.
-    pub models: Option<Offer>,
-    pub modes: Option<Offer>,
-}
-
-/// How long an agent that is asked what it can do is given.
-#[derive(Debug, Clone, Copy)]
-pub struct Patience {
-    /// For all its answers together.
-    pub answers: Duration,
-    /// For its sign-in state to follow an answer of "unknown": an agent
-    /// still finding out says so in a notification a moment later.
-    pub sign_in: Duration,
-}
-
-/// The patience of the commands: the slowest agent tried took nine seconds
-/// to begin.
-pub const PATIENCE: Patience = Patience {
-    answers: Duration::from_secs(30),
-    sign_in: Duration::from_secs(3),
-};
-
-/// Starts the agent `command` in `cwd`, asks what it can do, and stops it:
-/// its version, whether it is signed in, and the models and modes a session
-/// there would start with. No session is opened and nothing reaches a model.
-/// It is asked only what it says it answers; the rest stays unknown.
-pub fn ask(
-    command: &Path,
-    args: &[String],
-    cwd: &Path,
-    watch: Option<&Path>,
-    patience: Patience,
-) -> Result<Said> {
-    let (sender, heard) = channel();
-    let mut agent = Agent::start(command, args, cwd, watch, move |message| {
-        let _ = sender.send(message);
-    })?;
-    let said = asked(&mut agent, &heard, cwd, patience);
-    agent.stop();
-    said
-}
-
-/// [`ask`] for each of `agents`, a command and its arguments, all at once:
-/// what each said, in their order.
-pub fn ask_each<'a>(
-    agents: impl IntoIterator<Item = (&'a Path, &'a [String])>,
-    cwd: &Path,
-    watch: Option<&Path>,
-    patience: Patience,
-) -> Vec<Result<Said>> {
-    std::thread::scope(|scope| {
-        let asking: Vec<_> = agents
-            .into_iter()
-            .map(|(command, args)| scope.spawn(move || ask(command, args, cwd, watch, patience)))
-            .collect();
-        asking
-            .into_iter()
-            .map(|asked| asked.join().unwrap_or_else(|_| Err(anyhow!(STOPPED))))
-            .collect()
-    })
-}
-
-/// Why an agent that kept quiet for `limit` gave no answer to `method`.
-pub(crate) fn unanswered(method: &str, limit: Duration) -> anyhow::Error {
-    anyhow!(
-        "the agent did not answer {method} in {} seconds",
-        limit.as_secs()
-    )
-}
-
-/// Why an agent that went away could not be asked.
-const STOPPED: &str = "the agent stopped before it answered";
-
-fn asked(
-    agent: &mut Agent,
-    heard: &Receiver<Incoming>,
-    cwd: &Path,
-    patience: Patience,
-) -> Result<Said> {
-    let deadline = Instant::now() + patience.answers;
-    let mut sign_in = SignIn::Unknown;
-    let answer = |agent: &mut Agent, request: ClientRequest, sign_in: &mut SignIn| {
-        let method = request.method().to_owned();
-        let Ok(sent) = agent.request(request) else {
-            bail!(STOPPED);
-        };
-        loop {
-            match heard.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(Incoming::Response { id, result }) if id == sent => return Ok(result),
-                Ok(Incoming::SignIn(state)) => *sign_in = sign_in.or_said(Some(state)),
-                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => bail!(STOPPED),
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    return Err(unanswered(&method, patience.answers));
-                }
-            }
-        }
-    };
-    let started = answer(agent, initialize(), &mut sign_in)?.map_err(|refusal| {
-        anyhow!(
-            "the agent refused initialize: {}",
-            printable(&refusal.message)
-        )
-    })?;
-    let started = self::started(started)?;
-    let capabilities = &started.agent_capabilities;
-    let says_sign_in = capabilities.auth.status.is_some();
-    let auth_status = ClientRequest::AuthStatusRequest(protocol::AuthStatusRequest::new());
-    if says_sign_in && let Ok(Answer::SignIn(state)) = answer(agent, auth_status, &mut sign_in)? {
-        sign_in = sign_in.or_said(Some(state));
-    }
-    let (mut models_said, mut modes_said) = (None, None);
-    // A folder whose name is no text cannot be named to an agent.
-    if cwd.to_str().is_some() && capabilities.session_capabilities.options.is_some() {
-        let options =
-            ClientRequest::SessionOptionsRequest(protocol::SessionOptionsRequest::new(cwd));
-        match answer(agent, options, &mut sign_in)? {
-            Ok(Answer::Offers(offers)) => {
-                models_said = offers
-                    .config_options
-                    .as_deref()
-                    .and_then(models)
-                    .map(|(_, offer)| offer);
-                modes_said = offers.modes.as_ref().map(modes);
-            }
-            Ok(_) => {}
-            Err(refusal) if refusal.wants_sign_in() => sign_in = SignIn::SignedOut,
-            Err(refusal) => debug!(code = refusal.code, "session/options refused"),
-        }
-    }
-    if says_sign_in && sign_in == SignIn::Unknown {
-        let until = (Instant::now() + patience.sign_in).min(deadline);
-        while sign_in == SignIn::Unknown {
-            match heard.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(Incoming::SignIn(state)) => sign_in = sign_in.or_said(Some(state)),
-                Ok(Incoming::Closed) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
-    }
-    Ok(Said {
-        version: started.agent_info.map(|info| info.version),
-        sign_in,
-        models: models_said,
-        modes: modes_said,
-    })
 }
 
 #[cfg(test)]
