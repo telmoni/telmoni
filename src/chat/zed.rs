@@ -240,6 +240,7 @@ impl Editor<'_> {
         let key = self.next_permission;
         let input = self.input.clone();
         (self.output)(Output::Permission(
+            key,
             request,
             Box::new(move |answer| {
                 let _ = input.send(Event::EditorPermission(key, answer));
@@ -372,7 +373,7 @@ impl Editor<'_> {
             );
         }
         self.chat.select(slot);
-        self.discard_stopped();
+        self.chat.discard_stopped();
         catalog(&self.chat)
     }
 
@@ -497,7 +498,8 @@ impl Editor<'_> {
                 let _ = self.input.send(Event::Agent(slot, Incoming::Closed));
             }
             let agent = self.chat.agent(slot)?;
-            for (_, id) in active.permissions.drain() {
+            for (key, id) in active.permissions.drain() {
+                (self.output)(Output::Withdrawn(key));
                 let _ = agent.respond(&id, acp::cancelled());
             }
         }
@@ -510,11 +512,33 @@ impl Editor<'_> {
         slot: usize,
         incoming: Incoming,
     ) -> Result<()> {
-        if !self.chat.seat(slot).is_ok_and(|seat| !seat.stopped) {
+        if !matches!(incoming, Incoming::Inserted(_))
+            && !self.chat.seat(slot).is_ok_and(|seat| !seat.stopped)
+        {
             return Ok(());
         }
         match incoming {
             Incoming::Update(update) => self.update(slot, *update)?,
+            Incoming::Revised(chunks) => {
+                if let Some(active) = self.active.as_mut().filter(|a| a.turn.slot == slot) {
+                    active.turn.said = super::screen::revised_text(&chunks);
+                    self.note("\n(the agent revised its answer)\n".to_owned());
+                    for chunk in chunks {
+                        (self.output)(Output::Update(p::SessionUpdate::AgentMessageChunk(chunk)));
+                    }
+                }
+            }
+            Incoming::Withdrawn(id) => {
+                if let Some(active) = self.active.as_mut().filter(|a| a.turn.slot == slot)
+                    && let Some(key) = active
+                        .permissions
+                        .iter()
+                        .find_map(|(key, value)| (*value == id).then_some(*key))
+                {
+                    active.permissions.remove(&key);
+                    (self.output)(Output::Withdrawn(key));
+                }
+            }
             Incoming::Permission { id, mut request } => {
                 if self
                     .active
@@ -531,50 +555,54 @@ impl Editor<'_> {
                     let _ = agent.respond(&id, acp::cancelled());
                 }
             }
-            Incoming::Response { id, result } => {
+            Incoming::Inserted(id) => {
+                if self
+                    .chat
+                    .inserted(self.active.as_ref().map(|a| &a.turn), slot, id)
+                    .is_err()
+                {
+                    self.note("(the handover receipt could not be saved)\n".to_owned());
+                }
+            }
+            Incoming::Expired(id) => {
                 if let Some(active) = self
                     .active
                     .take_if(|a| a.turn.slot == slot && a.turn.request == id)
                 {
+                    self.chat.gave_up(&active.turn);
+                    self.finish(screen, active, Err(acp::RpcError::stalled()), false)?;
+                    if self.chat.current == slot {
+                        self.note("(the worker stopped; select an agent to continue)\n".to_owned());
+                        self.report_models()?;
+                    }
+                }
+            }
+            Incoming::Response { id, result } => {
+                if let Some(mut active) = self
+                    .active
+                    .take_if(|a| a.turn.slot == slot && a.turn.request == id)
+                {
+                    active.turn.not_inserted = matches!(result, Ok(acp::Answer::NotInserted));
                     self.finish(screen, active, acp::turn(result), true)?;
                 }
             }
             Incoming::Closed => self.stopped(screen, slot)?,
-            Incoming::SignIn(_) => {}
+            // The editor's protocol requires both context counters.
+            Incoming::SignIn(_) | Incoming::IncompleteUsage(_) => {}
         }
         Ok(())
     }
 
     fn stopped(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<()> {
-        let Ok(seat) = self.chat.seat_mut(slot) else {
+        let Some(id) = self.chat.stop_seat(slot) else {
             return Ok(());
         };
-        if seat.stopped {
-            return Ok(());
-        }
-        seat.agent.stop();
-        seat.stopped = true;
-        // Keep the last live model list, including the first agent which was never probed.
-        let other = super::Other {
-            id: seat.id.clone(),
-            name: seat.title.clone(),
-            said: Ok(acp::Said {
-                version: Some(seat.version.clone()),
-                sign_in: acp::SignIn::Unknown,
-                models: seat.models.as_ref().map(|(_, offer)| offer.clone()),
-                modes: None,
-            }),
-            sign_in_with: None,
-        };
-        if let Some(selection) = self.selection.take_if(|one| one.target.id == other.id) {
+        if let Some(selection) = self.selection.take_if(|one| one.target.id == id) {
             self.selection_ended(selection.key, false);
             let _ = selection.reply.send(Err(anyhow!(
                 "the target agent stopped; select it again for a fresh handover"
             )));
         }
-        let known = self.chat.looked.get_or_insert_default();
-        known.retain(|old| old.id != other.id);
-        known.push(other);
         if let Some(active) = self.active.take_if(|a| a.turn.slot == slot) {
             self.finish(
                 screen,
@@ -603,15 +631,8 @@ impl Editor<'_> {
                 ));
             }
         }
-        self.discard_stopped();
+        self.chat.discard_stopped();
         self.report_models()
-    }
-
-    /// Keep the source session's identity until its handover finishes.
-    fn discard_stopped(&mut self) {
-        self.chat.seats.retain(|seat| {
-            !seat.stopped || seat.slot == self.chat.current || Some(seat.slot) == self.chat.before
-        });
     }
 
     fn finish(
@@ -623,23 +644,18 @@ impl Editor<'_> {
     ) -> Result<()> {
         let slot = active.turn.slot;
         if let Ok(agent) = self.chat.agent(slot) {
-            for (_, id) in active.permissions {
+            for (key, id) in active.permissions {
+                (self.output)(Output::Withdrawn(key));
                 let _ = agent.respond(&id, acp::cancelled());
             }
         }
-        if active.turn.handoff && replied {
-            let stage = if result.is_ok() {
-                Stage::Received
-            } else {
-                Stage::Rejected
-            };
-            if self.chat.record.mark(stage).is_err() {
-                self.note("(the handover result could not be saved)\n".to_owned());
-            }
+        let delivered = result.is_ok() && !active.turn.not_inserted;
+        if active.turn.handoff && replied && self.chat.record.finish_handoff(delivered).is_err() {
+            self.note("(the handover result could not be saved)\n".to_owned());
         }
         let after = self.chat.snapshot(screen)?;
         self.chat.ended(&active.turn, &result, after.as_deref());
-        if let Some(notice) = self.chat.back_after(&result) {
+        if let Some(notice) = self.chat.back_after(delivered) {
             if self.chat.seat(self.chat.current)?.stopped {
                 self.note(
                     "(the previous agent also stopped; select an agent to continue)\n".to_owned(),
@@ -649,7 +665,7 @@ impl Editor<'_> {
             }
             self.report_models()?;
         }
-        self.discard_stopped();
+        self.chat.discard_stopped();
         let _ = active
             .reply
             .send(result.map_err(|error| anyhow!("{}", printable(&error.message))));
