@@ -546,7 +546,9 @@ impl Chat<'_> {
             } else {
                 seat.signed()
             },
-            state: if writing {
+            state: if seat.stopped {
+                "stopped".to_owned()
+            } else if writing {
                 self.writer_state(own).to_owned()
             } else {
                 "idle".to_owned()

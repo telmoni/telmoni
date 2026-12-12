@@ -12,6 +12,7 @@ pub(super) enum Stage {
     Prepared,
     Approved,
     Sending,
+    Inserted,
     Received,
     Rejected,
     Declined,
@@ -65,6 +66,9 @@ impl Change {
             Stage::Sending => {
                 "delivery unknown. /retry previews a possible duplicate and asks before sending"
             }
+            Stage::Inserted => {
+                "the receiving agent accepted the prompt; the message will not be repeated"
+            }
             Stage::Received => "the receiving agent answered; the message will not be repeated",
             Stage::Rejected => {
                 "the receiving agent returned an error; the previous agent kept the chat"
@@ -80,6 +84,28 @@ impl Change {
 }
 
 impl Record {
+    pub(super) fn sending(&self) -> Option<u64> {
+        self.change
+            .as_ref()
+            .filter(|c| c.stage == Stage::Sending)
+            .map(|c| c.id)
+    }
+
+    pub(super) fn finish_handoff(&mut self, success: bool) -> Result<()> {
+        let stage = if success {
+            Stage::Received
+        } else if self
+            .change
+            .as_ref()
+            .is_some_and(|c| c.stage == Stage::Inserted)
+        {
+            return Ok(());
+        } else {
+            Stage::Rejected
+        };
+        self.mark(stage)
+    }
+
     pub(super) fn mark(&mut self, stage: Stage) -> Result<()> {
         let Some(change) = self.change.as_ref() else {
             anyhow::bail!("the handoff has no journal entry");
