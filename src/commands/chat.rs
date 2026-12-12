@@ -380,72 +380,22 @@ fn hold(
     if edge.cwd.to_str().is_none() {
         bail!("this folder's name is not UTF-8, so it cannot be named to an agent");
     }
-    let id = match wanted.or(config.agents.first().map(String::as_str)) {
-        Some(id) if config.agents.iter().any(|added| added == id) => id,
-        Some(id) => bail!(
-            "`{}` is not one of your agents: telmoni agent add {} adds it",
-            printable(id),
-            printable(id)
-        ),
-        None => bail!("no agent to chat with: {ADD_ONE}"),
-    };
+    let id = chosen(wanted, config)?;
     let all = scan(roots, &config.agent_commands);
     let here = |added: &str| all.iter().find(|agent| agent.id == added);
     if here(id).is_none() {
         return Err(no_longer_found(id));
     }
-    // The person's other agents, asked here, where a chat with one would be.
     let rest: Vec<String> = config
         .agents
         .iter()
         .filter(|added| *added != id)
         .cloned()
         .collect();
-    let others = || {
-        asked(&rest, &all, edge.cwd, edge.binary)
-            .into_iter()
-            .map(|listed| match listed.agent {
-                Some((agent, said)) => Other {
-                    id: agent.id.clone(),
-                    name: agent.name.clone(),
-                    said,
-                    sign_in_with: sign_in_with(&agent.id),
-                },
-                None => Other {
-                    id: listed.id.to_owned(),
-                    name: listed.id.to_owned(),
-                    said: Err(GONE.to_owned()),
-                    sign_in_with: None,
-                },
-            })
-            .collect()
-    };
-    let sender = edge.sender;
-    let start = |wanted: &str, slot: usize| -> Result<Agent> {
-        let Some(found) = here(wanted) else {
-            bail!(GONE);
-        };
-        let sender = sender.clone();
-        Agent::start(
-            &found.command,
-            &found.args,
-            edge.cwd,
-            edge.binary,
-            move |message| {
-                // The chat has ended when nothing receives.
-                let _ = sender.send(Event::Agent(slot, message));
-            },
-        )
-    };
-    let _lock = if let Some(path) = record.as_deref().filter(|_| !reopened) {
-        let lock = lock_chat(path)?;
-        if path.exists() {
-            bail!("a chat with that name already exists; start the chat again");
-        }
-        Some(lock)
-    } else {
-        None
-    };
+    let others = || others_asked(&rest, &all, &edge);
+    let sender = &edge.sender;
+    let start = |wanted: &str, slot: usize| started(here(wanted), slot, &edge);
+    let _lock = locked(record.as_deref(), reopened)?;
     let review = |id: &str, number: usize, question: String| {
         let found = here(id).ok_or_else(|| anyhow::anyhow!(GONE))?;
         Ok(reviewer(
@@ -459,17 +409,7 @@ fn hold(
     };
     let begin = |start: crate::chat::runs::Start| {
         let found = here(&start.agent).ok_or_else(|| anyhow::anyhow!(GONE))?;
-        let command = found.command.clone();
-        let args = found.args.clone();
-        let watch = edge.binary.map(Path::to_owned);
-        Ok(crate::chat::runs::Worker::start(
-            start,
-            sender.clone(),
-            move |tree, within, _cancelled, sink| {
-                Agent::apart(&command, &args, (tree, within), watch.as_deref(), sink)
-            },
-            crate::acp::checkout_view,
-        ))
+        Ok(run_begun(found, start, &edge))
     };
     let test = |start: crate::chat::testing::Start| {
         Ok(crate::chat::testing::Worker::start(
@@ -517,14 +457,105 @@ fn hold(
             editor.request,
         );
     }
+    ended(at_the_terminal(first, &edge, place), id, &all)
+}
+
+/// The agent a chat starts with: the one asked for, or the first added.
+fn chosen<'a>(wanted: Option<&'a str>, config: &'a Config) -> Result<&'a str> {
+    match wanted.or(config.agents.first().map(String::as_str)) {
+        Some(id) if config.agents.iter().any(|added| added == id) => Ok(id),
+        Some(id) => bail!(
+            "`{}` is not one of your agents: telmoni agent add {} adds it",
+            printable(id),
+            printable(id)
+        ),
+        None => bail!("no agent to chat with: {ADD_ONE}"),
+    }
+}
+
+/// The person's other agents, asked here, where a chat with one would be.
+fn others_asked(rest: &[String], all: &[crate::agents::Agent], edge: &Edge<'_>) -> Vec<Other> {
+    asked(rest, all, edge.cwd, edge.binary)
+        .into_iter()
+        .map(|listed| match listed.agent {
+            Some((agent, said)) => Other {
+                id: agent.id.clone(),
+                name: agent.name.clone(),
+                said,
+                sign_in_with: sign_in_with(&agent.id),
+            },
+            None => Other {
+                id: listed.id.to_owned(),
+                name: listed.id.to_owned(),
+                said: Err(GONE.to_owned()),
+                sign_in_with: None,
+            },
+        })
+        .collect()
+}
+
+/// Starts `found` as the chat's agent at `slot`, if it is still on this machine.
+fn started(found: Option<&crate::agents::Agent>, slot: usize, edge: &Edge<'_>) -> Result<Agent> {
+    let Some(found) = found else {
+        bail!(GONE);
+    };
+    let sender = edge.sender.clone();
+    Agent::start(
+        &found.command,
+        &found.args,
+        edge.cwd,
+        edge.binary,
+        move |message| {
+            // The chat has ended when nothing receives.
+            let _ = sender.send(Event::Agent(slot, message));
+        },
+    )
+}
+
+/// A new chat's lock, taken before its record is made: none for a chat
+/// reopened or not recorded.
+fn locked(record: Option<&Path>, reopened: bool) -> Result<Option<std::fs::File>> {
+    let Some(path) = record.filter(|_| !reopened) else {
+        return Ok(None);
+    };
+    let lock = lock_chat(path)?;
+    if path.exists() {
+        bail!("a chat with that name already exists; start the chat again");
+    }
+    Ok(Some(lock))
+}
+
+/// A run by `found`, started on a thread of its own.
+fn run_begun(
+    found: &crate::agents::Agent,
+    start: crate::chat::runs::Start,
+    edge: &Edge<'_>,
+) -> crate::chat::runs::Worker {
+    let command = found.command.clone();
+    let args = found.args.clone();
+    let watch = edge.binary.map(Path::to_owned);
+    crate::chat::runs::Worker::start(
+        start,
+        edge.sender.clone(),
+        move |tree, within, _cancelled, sink| {
+            Agent::apart(&command, &args, (tree, within), watch.as_deref(), sink)
+        },
+        crate::acp::checkout_view,
+    )
+}
+
+/// Holds the chat at the terminal, through the line editor where a person
+/// is at one.
+fn at_the_terminal(first: Agent, edge: &Edge<'_>, place: Place<'_>) -> Result<()> {
     #[cfg(unix)]
     let mut editor = edge
         .editor_active
-        .map(|active| crate::editor::Input::start(sender.clone(), active, edge.colour))
+        .clone()
+        .map(|active| crate::editor::Input::start(edge.sender.clone(), active, edge.colour))
         .transpose()?;
     #[cfg(not(unix))]
     let editor: Option<()> = None;
-    let held = match editor {
+    match editor {
         #[cfg(unix)]
         Some((ref input, ref mut out, ref mut hint)) => run(
             first,
@@ -554,7 +585,11 @@ fn hold(
             }),
             place,
         ),
-    };
+    }
+}
+
+/// How the chat that started with `id` ended, as the person is told it.
+fn ended(held: Result<()>, id: &str, all: &[crate::agents::Agent]) -> Result<()> {
     match held {
         // A reader that has gone, as `head` does, ends the chat quietly.
         Err(err)
@@ -569,7 +604,7 @@ fn hold(
             let stopped = err
                 .downcast_ref::<Stopped>()
                 .map_or(id, |stopped| stopped.id.as_str());
-            let Some(found) = here(stopped) else {
+            let Some(found) = all.iter().find(|agent| agent.id == stopped) else {
                 return Err(err);
             };
             bail!(

@@ -184,6 +184,25 @@ pub fn run(place: Place<'_>, out: &mut dyn Write, hint: &mut dyn Write) -> Resul
         }
     };
     let sent = Block::before(opening.as_ref(), seen.brief()?);
+    show(hint, &agent, &sent)?;
+    if !agreed(&place, hint)? {
+        return declined(hint);
+    }
+    // ⚠ Its checker reads a copy of the files as they are when it starts.
+    if !seen.unchanged()? {
+        put(
+            hint,
+            "(the check did not start: the files changed after you were shown what would \
+             be sent; telmoni check shows them as they are now)",
+        )?;
+        return Ok(Outcome::NotChecked);
+    }
+    let looked = look(&place, hint, agent, sent)?;
+    report(out, &seen, &looked)
+}
+
+/// Shows what `agent` would be sent, and asks whether to start.
+fn show(hint: &mut dyn Write, agent: &str, sent: &str) -> Result<()> {
     put(
         hint,
         &format!(
@@ -200,19 +219,21 @@ pub fn run(place: Place<'_>, out: &mut dyn Write, hint: &mut dyn Write) -> Resul
             "? Start this check? yes starts it: what {agent} finds is printed here, for \
              you; no starts nothing"
         ),
-    )?;
+    )
+}
+
+/// Whether the person says yes to the check just shown.
+fn agreed(place: &Place<'_>, hint: &mut dyn Write) -> Result<bool> {
     let shown = Instant::now();
-    let next = || place.events.recv().map_err(|_| anyhow!(INPUT_LOST));
     loop {
-        match next()? {
+        match next(place)? {
             Event::Line(_) if shown.elapsed() < place.settle => put(hint, TOO_SOON)?,
             Event::Line(line) => match yes_or_no(&line) {
-                Some(true) => break,
-                Some(false) => return declined(hint),
+                Some(answer) => return Ok(answer),
                 None => put(hint, YES_OR_NO)?,
             },
             Event::InputClosed | Event::InputError(_) | Event::Interrupt => {
-                return declined(hint);
+                return Ok(false);
             }
             Event::Agent(..)
             | Event::Editor(_)
@@ -225,27 +246,36 @@ pub fn run(place: Place<'_>, out: &mut dyn Write, hint: &mut dyn Write) -> Resul
             | Event::Board(..) => {}
         }
     }
-    // ⚠ Its checker reads a copy of the files as they are when it starts.
-    if !seen.unchanged()? {
-        put(
-            hint,
-            "(the check did not start: the files changed after you were shown what would \
-             be sent; telmoni check shows them as they are now)",
-        )?;
-        return Ok(Outcome::NotChecked);
-    }
+}
+
+fn next(place: &Place<'_>) -> Result<Event> {
+    place.events.recv().map_err(|_| anyhow!(INPUT_LOST))
+}
+
+/// What a checker's look came to.
+struct Looked {
+    /// The checker, and its model once it says it.
+    by: String,
+    answer: String,
+    state: String,
+    stopped: bool,
+}
+
+/// Starts the checker on `sent` and waits for its look to end.
+fn look(place: &Place<'_>, hint: &mut dyn Write, agent: String, sent: String) -> Result<Looked> {
     put(hint, &format!("(check · {agent} · starting)"))?;
     let worker = (place.start)(sent);
     let mut by = agent;
     let mut answer = String::new();
     let mut stopped = false;
     let state = loop {
-        match next()? {
+        match next(place)? {
             Event::Review(LOOK, Update::Working(model)) => {
                 by = format!("{by} · {model}");
                 put(hint, &format!("(check · {by} · working)"))?;
             }
             Event::Review(LOOK, Update::Text(text)) => answer.push_str(&text),
+            Event::Review(LOOK, Update::Revised(text)) => answer = text,
             Event::Review(LOOK, Update::End(state)) => break state,
             // Its end follows, and is waited for: a second one adds nothing.
             Event::Interrupt if !stopped => {
@@ -269,18 +299,34 @@ pub fn run(place: Place<'_>, out: &mut dyn Write, hint: &mut dyn Write) -> Resul
         }
     };
     drop(worker);
+    Ok(Looked {
+        by,
+        answer,
+        state,
+        stopped,
+    })
+}
+
+/// Writes what the checker answered and found, and how the check went.
+fn report(out: &mut dyn Write, seen: &Outside, looked: &Looked) -> Result<Outcome> {
+    let Looked {
+        by,
+        answer,
+        state,
+        stopped,
+    } = looked;
     put(out, &format!("[{by} · check · {state}]"))?;
     for line in lines(answer.trim_end()).lines() {
         put(out, &format!("  | {line}"))?;
     }
-    if let Some(how) = unfinished(&state, stopped) {
+    if let Some(how) = unfinished(state, *stopped) {
         put(
             out,
             &format!("Check by {by}: the change was not checked: its review {how}"),
         )?;
         return Ok(Outcome::NotChecked);
     }
-    let Some(found) = findings(&answer) else {
+    let Some(found) = findings(answer) else {
         put(
             out,
             &format!(

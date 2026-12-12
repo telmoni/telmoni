@@ -103,72 +103,12 @@ async fn main() {
         return;
     }
 
-    // The protocol's SDK is kept out of the log: its lines would cross a chat.
-    let filter = if cli.verbose {
-        EnvFilter::new("telmoni=debug,agent_client_protocol=off,info")
-    } else {
-        EnvFilter::new("telmoni=info,agent_client_protocol=off,warn")
-    };
-
-    // Colour only on a terminal, and not under NO_COLOR, as clap's help: -v
-    // is for CI logs as much as for people.
-    let colour = std::io::stderr().is_terminal()
-        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
-    let _ = fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .without_time()
-        .with_ansi(colour)
-        .with_writer(std::io::stderr)
-        .try_init();
-
-    // ⚠ Never a path resolved against the working directory, so
-    // TELMONI_CONFIG_DIR takes an absolute path alone: the configuration file
-    // names the endpoint a session is sent to, so a checkout the CLI runs in
-    // could send it to a host of its choosing, and a login there would leave
-    // the session in that checkout.
-    let named = match std::env::var_os("TELMONI_CONFIG_DIR") {
-        // Not UTF-8 is a path all the same, never passed over for the default.
-        Some(dir) if dir.to_str().is_none() => Some(PathBuf::from(dir)),
-        _ => env_var("TELMONI_CONFIG_DIR").map(|dir| PathBuf::from(dir.trim())),
-    };
-    let telmoni_dir = match named {
-        Some(dir) if dir.is_absolute() => dir,
-        Some(_) => {
-            eprintln!("TELMONI_CONFIG_DIR must be an absolute path");
-            std::process::exit(1);
-        }
-        // A relative HOME gives a relative directory here.
-        None => match dirs::config_dir().filter(|dir| dir.is_absolute()) {
-            Some(config_dir) => config_dir.join("telmoni"),
-            None => {
-                eprintln!(
-                    "no configuration directory for Telmoni settings and chat records. \
-                     Set HOME or TELMONI_CONFIG_DIR to an absolute path."
-                );
-                std::process::exit(1);
-            }
-        },
-    };
+    let colour = logging(cli.verbose);
+    let telmoni_dir = config_dir();
     let config_path = telmoni_dir.join("config.json");
 
     if matches!(cmd, Cmd::Acp) {
-        let served = match load_config(&config_path) {
-            Ok(config) => {
-                chat::acp(
-                    std::io::stdin(),
-                    std::io::stdout(),
-                    agent_roots(),
-                    config,
-                    std::env::current_exe().ok(),
-                    (telmoni_dir.join(CHATS), telmoni_dir.join(MEMORIES)),
-                    git_environment(),
-                )
-                .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(error) = served {
+        if let Err(error) = editor_served(&config_path, &telmoni_dir).await {
             eprintln!("{error}");
             std::process::exit(1);
         }
@@ -204,67 +144,169 @@ async fn main() {
     // Somebody to ask: a person types on one and reads the other.
     let at_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
-    // What a command that succeeded still ends with, when not zero.
+    let here = Here {
+        config: &config,
+        config_path: &config_path,
+        telmoni_dir: &telmoni_dir,
+        at_terminal,
+        colour,
+    };
+    match command(cmd, &transport, &store, endpoint_env, &here).await {
+        Err(e) => {
+            eprintln!("{e}");
+            // No session to act with: a script signs in rather than retrying.
+            let code = if e.is::<NotSignedIn>() || e.is::<SessionEnded>() {
+                4
+            } else {
+                1
+            };
+            std::process::exit(code);
+        }
+        Ok(0) => {}
+        Ok(status) => std::process::exit(status),
+    }
+}
+
+/// Starts the log on stderr: whether it, and a chat, take colour.
+fn logging(verbose: bool) -> bool {
+    // The protocol's SDK is kept out of the log: its lines would cross a chat.
+    let filter = if verbose {
+        EnvFilter::new("telmoni=debug,agent_client_protocol=off,info")
+    } else {
+        EnvFilter::new("telmoni=info,agent_client_protocol=off,warn")
+    };
+
+    // Colour only on a terminal, and not under NO_COLOR, as clap's help: -v
+    // is for CI logs as much as for people.
+    let colour = std::io::stderr().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty());
+    let _ = fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .without_time()
+        .with_ansi(colour)
+        .with_writer(std::io::stderr)
+        .try_init();
+    colour
+}
+
+/// The directory the settings, the saved login and the chats are kept in,
+/// or the process ends saying why there is none.
+fn config_dir() -> PathBuf {
+    // ⚠ Never a path resolved against the working directory, so
+    // TELMONI_CONFIG_DIR takes an absolute path alone: the configuration file
+    // names the endpoint a session is sent to, so a checkout the CLI runs in
+    // could send it to a host of its choosing, and a login there would leave
+    // the session in that checkout.
+    let named = match std::env::var_os("TELMONI_CONFIG_DIR") {
+        // Not UTF-8 is a path all the same, never passed over for the default.
+        Some(dir) if dir.to_str().is_none() => Some(PathBuf::from(dir)),
+        _ => env_var("TELMONI_CONFIG_DIR").map(|dir| PathBuf::from(dir.trim())),
+    };
+    match named {
+        Some(dir) if dir.is_absolute() => dir,
+        Some(_) => {
+            eprintln!("TELMONI_CONFIG_DIR must be an absolute path");
+            std::process::exit(1);
+        }
+        // A relative HOME gives a relative directory here.
+        None => match dirs::config_dir().filter(|dir| dir.is_absolute()) {
+            Some(config_dir) => config_dir.join("telmoni"),
+            None => {
+                eprintln!(
+                    "no configuration directory for Telmoni settings and chat records. \
+                     Set HOME or TELMONI_CONFIG_DIR to an absolute path."
+                );
+                std::process::exit(1);
+            }
+        },
+    }
+}
+
+/// Serves the chat to an editor over the protocol, on standard input and output.
+async fn editor_served(
+    config_path: &std::path::Path,
+    telmoni_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let config = load_config(config_path)?;
+    chat::acp(
+        std::io::stdin(),
+        std::io::stdout(),
+        agent_roots(),
+        config,
+        std::env::current_exe().ok(),
+        (telmoni_dir.join(CHATS), telmoni_dir.join(MEMORIES)),
+        git_environment(),
+    )
+    .await
+}
+
+/// What a command is run with, read at the edge.
+struct Here<'a> {
+    config: &'a Config,
+    config_path: &'a std::path::Path,
+    telmoni_dir: &'a std::path::Path,
+    at_terminal: bool,
+    colour: bool,
+}
+
+/// Runs `cmd`: what a command that succeeded still ends with, when not zero.
+async fn command(
+    cmd: Cmd,
+    transport: &ReqwestTransport,
+    store: &CredentialsStore,
+    endpoint_env: Option<String>,
+    here: &Here<'_>,
+) -> anyhow::Result<i32> {
+    let Here {
+        config,
+        config_path,
+        telmoni_dir,
+        at_terminal,
+        colour,
+    } = *here;
     let mut status = 0;
-    let res = match cmd {
+    match cmd {
         Cmd::Login(args) => {
             login::execute(
                 args,
-                &transport,
-                &store,
-                &config,
+                transport,
+                store,
+                config,
                 endpoint_env,
                 tokio::time::sleep,
                 |address| offer_browser(address, at_terminal),
             )
             .await
         }
-        Cmd::Logout => logout::execute(&transport, &store).await,
+        Cmd::Logout => logout::execute(transport, store).await,
         Cmd::Status(args) | Cmd::Whoami(args) => {
-            status::execute(args, &transport, &store, &config, endpoint_env).await
+            status::execute(args, transport, store, config, endpoint_env).await
         }
-        Cmd::Workspaces => workspaces::execute(&transport, &store, &config).await,
-        Cmd::Config(args) => config_cmd::execute(args, &config_path),
+        Cmd::Workspaces => workspaces::execute(transport, store, config).await,
+        Cmd::Config(args) => config_cmd::execute(args, config_path),
         Cmd::Agent(args) => agent::execute(
             args,
             &agent_roots(),
-            &config_path,
+            config_path,
             std::env::current_exe().ok().as_deref(),
         ),
-        Cmd::Chat(args) => chat_here(
-            Opened::New(args),
-            &config,
-            &telmoni_dir,
-            at_terminal,
-            colour,
-        ),
+        Cmd::Chat(args) => chat_here(Opened::New(args), config, telmoni_dir, at_terminal, colour),
         Cmd::Resume(args) => chat_here(
             Opened::Again(args),
-            &config,
-            &telmoni_dir,
+            config,
+            telmoni_dir,
             at_terminal,
             colour,
         ),
         Cmd::Forget { chat } => chat::forget(&chat, &telmoni_dir.join(CHATS)),
-        Cmd::Check(args) => check_here(args, &config, &telmoni_dir, at_terminal)
-            .map(|ended| status = ended.status()),
-        Cmd::Eval(args) => eval_here(args, &config, &telmoni_dir, at_terminal, colour),
+        Cmd::Check(args) => {
+            check_here(args, config, telmoni_dir, at_terminal).map(|ended| status = ended.status())
+        }
+        Cmd::Eval(args) => eval_here(args, config, telmoni_dir, at_terminal, colour),
         Cmd::Watch { .. } | Cmd::Acp => Ok(()),
-    };
-
-    if let Err(e) = res {
-        eprintln!("{e}");
-        // No session to act with: a script signs in rather than retrying.
-        let code = if e.is::<NotSignedIn>() || e.is::<SessionEnded>() {
-            4
-        } else {
-            1
-        };
-        std::process::exit(code);
-    }
-    if status != 0 {
-        std::process::exit(status);
-    }
+    }?;
+    Ok(status)
 }
 
 /// A chat in the working directory, its lines read from standard input on a
