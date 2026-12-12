@@ -76,8 +76,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 rustyline = { version = "19", default-features = false }
 # The Agent Client Protocol's own SDK (`src/acp.rs`). One exact version:
-# `session/options` is behind a feature its semver does not cover.
-agent-client-protocol = { version = "=5.8.0", features = ["unstable_session_options", "unstable_end_turn_token_usage"] }
+# `session/options` and the protocol's second version, a preview, are behind
+# features its semver does not cover.
+agent-client-protocol = { version = "=5.8.0", features = ["unstable_session_options", "unstable_end_turn_token_usage", "unstable_protocol_v2"] }
 # The channels between the chat's threads and the SDK's connection.
 futures = { version = "0.3", default-features = false, features = ["std"] }
 
