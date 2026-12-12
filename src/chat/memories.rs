@@ -191,7 +191,10 @@ pub(crate) fn told_of(row: &Value) -> bool {
 
 /// Why `fact` looks as if it holds a secret, where it does: it would go to
 /// every agent.
-fn secret_like(fact: &str) -> Option<&'static str> {
+pub(crate) fn secret_like(fact: &str) -> Option<&'static str> {
+    if crate::transport::has_token(fact) {
+        return Some("a Telmoni token");
+    }
     if fact.contains("-----BEGIN") {
         return Some("a private key");
     }

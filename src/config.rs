@@ -8,7 +8,7 @@ use tracing::debug;
 
 use crate::agents::ByHand;
 use crate::auth::storage::{io_step, write_replacing};
-use crate::transport::{is_loopback_host, loggable_url};
+use crate::transport::{has_token, is_loopback_host, loggable_url};
 
 /// CLI configuration file structure (`config.json` in the configuration directory).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -132,6 +132,11 @@ pub(crate) fn saved_endpoint(value: &str) -> Result<String, &'static str> {
     }
     if url.query().is_some() || url.fragment().is_some() {
         return Err("has a query or fragment: name the deployment's base URL without them");
+    }
+    if has_token(url.as_str()) {
+        return Err(
+            "appears to contain a token: name the deployment's base URL without credentials",
+        );
     }
     Ok(url.as_str().trim_end_matches('/').to_owned())
 }

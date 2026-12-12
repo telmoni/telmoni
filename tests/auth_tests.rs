@@ -602,6 +602,7 @@ fn test_no_secret_in_an_address_a_log_line_shows() {
             "https://api.telmoni.example.com/api/v1/…",
         ),
         ("not a url/tm_4p1k3y/x", "<invalid URL>"),
+        ("https://tmc_private_fixture.test/base", "https://…/base"),
         (
             "https://api.telmoni.example.com/cli/v1/tmc_s3ss10n/me",
             "https://api.telmoni.example.com/cli/v1/…/me",
@@ -609,6 +610,29 @@ fn test_no_secret_in_an_address_a_log_line_shows() {
     ] {
         assert_eq!(loggable_url(url), shown, "{url}");
     }
+}
+
+/// A token pasted as an endpoint cannot be logged, persisted or echoed by config commands.
+#[test]
+fn an_endpoint_containing_a_platform_token_is_refused() {
+    use telmoni::config::{Config, ConfigKey, resolve_endpoint, set_config_value};
+    let path = temp_folder().join("config.json");
+    let marker = "tmc_local_test_marker";
+    for url in [
+        format!("https://{marker}.test"),
+        format!("demo.test/site/{marker}"),
+    ] {
+        let error = resolve_endpoint(Some(&url), None, &Config::default()).unwrap_err();
+        assert!(!error.to_string().contains(marker));
+        assert!(set_config_value(&path, ConfigKey::Endpoint, &url).is_err());
+        assert!(!path.exists());
+    }
+    assert!(
+        !telmoni::transport::refuse_cleartext(&format!("http://{marker}.test"))
+            .unwrap_err()
+            .to_string()
+            .contains(marker)
+    );
 }
 
 /// A fresh folder under the system temp directory, canonical.

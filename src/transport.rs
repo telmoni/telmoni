@@ -181,6 +181,14 @@ pub(crate) fn clipped(line: &str) -> String {
 /// What starts every CLI session's token, as the platform names it.
 const CLI_TOKEN: &str = "tmc_";
 
+/// Recognize Telmoni credentials even in a quoted URL or diagnostic.
+pub(crate) fn has_token(text: &str) -> bool {
+    text.contains(CLI_TOKEN)
+        || text
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word.starts_with("tm_"))
+}
+
 /// A refusal told by its status alone.
 fn failed(status: u16) -> String {
     format!("request failed ({status})")
@@ -267,7 +275,8 @@ pub fn loggable_url(url: &str) -> String {
         return "<invalid URL>".to_owned();
     };
     let mut shown = format!("{}://", parsed.scheme());
-    shown.push_str(parsed.host_str().unwrap_or_default());
+    let host = parsed.host_str().unwrap_or_default();
+    shown.push_str(if has_token(host) { "…" } else { host });
     if let Some(port) = parsed.port() {
         shown.push(':');
         shown.push_str(&port.to_string());
@@ -313,6 +322,7 @@ pub fn refuse_cleartext(url: &str) -> anyhow::Result<()> {
     {
         let host = parsed.host_str().unwrap_or_default();
         if !is_loopback_host(host) {
+            let host = if has_token(host) { "…" } else { host };
             anyhow::bail!(
                 "refusing to send credentials over unencrypted HTTP to '{host}'; use HTTPS"
             );
