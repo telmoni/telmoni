@@ -29,8 +29,8 @@ use serde_json::Value;
 use tracing::debug;
 
 use super::{
-    Answer, ClientNotification, Incoming, Outgoing, PERMISSION, RpcError, Sink, UPDATE,
-    lost_with_the_agent, protocol,
+    Answer, ClientNotification, Incoming, Outgoing, PERMISSION, Sink, UPDATE, protocol,
+    send_response,
 };
 
 use asking::{asked, cancelled_permission};
@@ -69,6 +69,7 @@ struct Heard {
     next_permission: u64,
     cwd: PathBuf,
     tools: HashMap<schema::ToolCallId, schema::ToolCallUpdate>,
+    command_tools: HashSet<schema::ToolCallId>,
     terminals: HashMap<schema::TerminalId, Output>,
     message_turns: HashMap<schema::MessageId, Option<u64>>,
     thought_turns: HashMap<schema::MessageId, Option<u64>>,
@@ -119,8 +120,22 @@ impl Heard {
 
     fn retire_tools(&mut self) {
         self.old_tools.extend(self.tools.drain().map(|(id, _)| id));
+        self.old_tools.extend(self.command_tools.drain());
         self.old_terminals
             .extend(self.terminals.drain().map(|(id, _)| id));
+    }
+
+    /// Only an outstanding permission can extend the active turn's deadline.
+    fn take_permission(
+        &mut self,
+        id: &Value,
+        now: Instant,
+    ) -> Option<oneshot::Sender<schema::RequestPermissionResponse>> {
+        let sender = self.asks.remove(id)?;
+        if let Some(turn) = &mut self.turn {
+            turn.progress = now;
+        }
+        Some(sender)
     }
 
     fn old_permission(&self, request: &schema::RequestPermissionRequest) -> bool {
@@ -208,10 +223,8 @@ pub(super) async fn hold(
                     };
                     return Ok(Ended::First(started, outgoing));
                 }
-                Err(lost) if lost_with_the_agent(&lost) => return Ok(Ended::Over),
-                Err(refusal) => {
-                    let result = Err(RpcError::from(refusal));
-                    sink(Incoming::Response { id, result });
+                Err(error) => {
+                    send_response(&sink, id, Err(error));
                     return Ok(Ended::Over);
                 }
                 // An outcome the SDK has since learnt of is not one to speak in.
@@ -322,6 +335,10 @@ mod tests {
             turn: Some(open()),
             ..Heard::default()
         };
+        assert!(
+            held.take_permission(&Value::from(8), start + QUIET_LIMIT)
+                .is_none()
+        );
         assert!(!held.expire(start + QUIET_LIMIT - Duration::from_secs(1), &sink));
         assert!(held.expire(start + QUIET_LIMIT, &sink));
         let mut held = Heard {

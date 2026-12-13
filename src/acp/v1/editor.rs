@@ -1,4 +1,4 @@
-//! The editor's ACP connection. Each session owns a separate Telmoni chat.
+//! Each editor session on the ACP v1 connection owns a separate chat.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -13,41 +13,8 @@ use futures::TryStreamExt;
 use futures::channel::oneshot;
 
 use crate::acp::{cancelled, protocol};
+use crate::acp_editor::{Command, Notify, Output};
 use crate::chat::Event;
-
-/// Work delivered in the order the editor sent it.
-pub enum Command {
-    Prompt(
-        Vec<protocol::ContentBlock>,
-        oneshot::Sender<Result<protocol::PromptResponse>>,
-    ),
-    SetOption(
-        protocol::SetSessionConfigOptionRequest,
-        oneshot::Sender<Result<Vec<protocol::SessionConfigOption>>>,
-    ),
-    Cancel,
-}
-
-impl std::fmt::Debug for Command {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Prompt(..) => "Prompt",
-            Self::SetOption(..) => "SetOption",
-            Self::Cancel => "Cancel",
-        })
-    }
-}
-
-/// What the editor sees while its request is still pending.
-pub enum Output {
-    Update(protocol::SessionUpdate),
-    Withdrawn(u64),
-    Permission(
-        u64,
-        protocol::RequestPermissionRequest,
-        Box<dyn FnOnce(protocol::RequestPermissionResponse) + Send>,
-    ),
-}
 
 /// An editor that disappears while a permission is in flight declines it.
 struct PermissionAnswer(Option<Box<dyn FnOnce(protocol::RequestPermissionResponse) + Send>>);
@@ -66,7 +33,6 @@ impl Drop for PermissionAnswer {
     }
 }
 
-pub type Notify = Arc<dyn Fn(Output) + Send + Sync>;
 type Opened = (
     mpsc::Sender<Event>,
     oneshot::Receiver<Result<Vec<protocol::SessionConfigOption>>>,

@@ -52,10 +52,13 @@ pub(super) fn asked_as_first(
         }
         Some(schema::RequestPermissionSubject::Command(subject)) => {
             details.push(format!("in {}", subject.cwd.0.display()));
-            let id = subject
-                .tool_call_id
-                .as_ref()
-                .map_or_else(anonymous, tool_id);
+            let id = if let Some(id) = &subject.tool_call_id {
+                // A command permission can be the only time the worker names this tool.
+                heard.lock().ok()?.command_tools.insert(id.clone());
+                tool_id(id)
+            } else {
+                anonymous()
+            };
             let mut fields = protocol::ToolCallUpdateFields::new();
             fields.kind = Some(protocol::ToolKind::Execute);
             fields.raw_input = serde_json::to_value(&subject).ok();
@@ -145,10 +148,7 @@ pub(super) fn asked(
             let mut held = kept
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if held.asks.remove(&id).is_some() {
-                if let Some(turn) = &mut held.turn {
-                    turn.progress = Instant::now();
-                }
+            if held.take_permission(&id, Instant::now()).is_some() {
                 output(Incoming::Withdrawn(id));
             }
             responder.respond(cancelled_permission())

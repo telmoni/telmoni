@@ -4,10 +4,9 @@
 use anyhow::Result;
 
 use super::{
-    Chat, Gone, Modes, Screen, Stopped, Target, Turn, Wanted, by_number, in_a_line, named,
-    nickname, short,
+    Chat, Gone, Screen, Stopped, Target, Turn, Wanted, by_number, in_a_line, named, nickname, short,
 };
-use crate::acp::{self, Answer, Choice, Offer, RpcError, mode_option, models, protocol};
+use crate::acp::{self, Answer, Choice, Modes, Offer, RpcError, models, protocol};
 use crate::transport::printable;
 
 /// `offer`'s choices as a list shows them, numbered, the one in use marked.
@@ -258,14 +257,11 @@ impl Chat<'_> {
         options: &[protocol::SessionConfigOption],
     ) -> Result<()> {
         self.models_said(screen, slot, options)?;
-        let (Some((option, offer)), Ok(seat)) = (mode_option(options), self.seat_mut(slot)) else {
+        let (Some(held), Ok(seat)) = (Modes::offered(Some(options), None), self.seat_mut(slot))
+        else {
             return Ok(());
         };
-        let now = offer.current.clone();
-        let held = Modes {
-            option: Some(option),
-            offer,
-        };
+        let now = held.offer.current.clone();
         let before = seat.modes.replace(held).map(|modes| modes.offer.current);
         if before.as_deref() != Some(now.as_str()) {
             self.mode_noted(screen, slot)?;

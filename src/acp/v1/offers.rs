@@ -1,6 +1,6 @@
 //! What an agent offers to choose among: its models and its modes.
 
-use agent_client_protocol::v1::schema as protocol;
+use super::protocol;
 
 /// One of the things an agent offers a choice among: a model, or a mode.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,30 @@ impl Offer {
     /// The name of the current choice.
     pub fn current_name(&self) -> &str {
         self.name(&self.current)
+    }
+}
+
+/// The available modes and the option used to change them, when one is offered.
+pub(crate) struct Modes {
+    pub(crate) option: Option<String>,
+    pub(crate) offer: Offer,
+}
+
+impl Modes {
+    pub(crate) fn offered(
+        options: Option<&[protocol::SessionConfigOption]>,
+        legacy: Option<&protocol::SessionModeState>,
+    ) -> Option<Self> {
+        if let Some((id, offer)) = options.and_then(mode_option) {
+            return Some(Self {
+                option: Some(id),
+                offer,
+            });
+        }
+        legacy.map(|state| Self {
+            option: None,
+            offer: modes(state),
+        })
     }
 }
 

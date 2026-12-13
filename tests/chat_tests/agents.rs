@@ -100,6 +100,31 @@ fn an_agent_that_dies_is_noticed_though_its_child_holds_its_output() {
     assert_eq!(drawn, "Fake 1.0\nhalf\n");
 }
 
+/// A child that exits before negotiation closes once and refuses the first request.
+#[test]
+fn an_agent_that_exits_before_initialize_refuses_further_sends() {
+    let dir = scratch();
+    let script = dir.join("agent");
+    plant_agent(&script, &[Step::Exit(0)]);
+    let (sender, events) = channel();
+    let mut agent = Agent::start(&script, &[], &dir, None, move |event| {
+        let _ = sender.send(event);
+    })
+    .unwrap();
+    let wait = Duration::from_secs(5);
+    assert_eq!(events.recv_timeout(wait).unwrap(), Incoming::Closed);
+    assert_eq!(
+        agent.request(acp::initialize()).unwrap_err().to_string(),
+        "the agent has stopped"
+    );
+    agent.stop();
+    assert_eq!(
+        events.recv_timeout(wait),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 // An agent whose output ends while it runs on can say no more, and the chat
 // ends as it does when the agent dies.
 #[test]

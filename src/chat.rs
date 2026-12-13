@@ -1,6 +1,7 @@
 //! A conversation shared by coding agents in the terminal or an editor. Each agent keeps its
 //! own session. When the working agent changes, the chat record supplies what it missed.
 
+pub mod acp_editor;
 mod asks;
 pub mod board;
 mod changes;
@@ -24,7 +25,6 @@ pub(crate) mod snapshots;
 pub mod testing;
 mod turn;
 mod usage;
-pub mod zed;
 
 use asks::Ask;
 pub(crate) use changes::some;
@@ -36,7 +36,7 @@ pub(crate) use record::record_lines;
 use record::{Entry, Record};
 pub(crate) use screen::lines;
 use screen::{Drawing, Screen, Tool, command, diff, said_in};
-use seats::{Modes, Seat, Seen};
+use seats::{Seat, Seen};
 use sending::{Asked, Pending, Recipient};
 use turn::Turn;
 use usage::{Role, Use};
@@ -60,7 +60,7 @@ use crate::transport::{one_line, printable};
 #[derive(Debug)]
 pub enum Event {
     Agent(usize, Incoming),
-    Editor(crate::zed::Command),
+    Editor(crate::acp_editor::Command),
     EditorPermission(u64, protocol::RequestPermissionResponse),
     EditorClosed,
     Review(usize, reviews::Update),
@@ -1135,7 +1135,7 @@ impl Chat<'_> {
                     self.deferred_updates.push_back(Event::EditorClosed);
                     bail!("the editor disconnected");
                 }
-                Ok(Event::Editor(command)) => zed::busy(command),
+                Ok(Event::Editor(command)) => acp_editor::busy(command),
                 Ok(Event::EditorPermission(..) | Event::Agent(..)) => {}
                 Ok(Event::InputError(why)) => bail!("terminal input: {why}"),
                 Ok(Event::Line(line)) if !line.trim().is_empty() => {

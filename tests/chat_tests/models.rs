@@ -389,11 +389,17 @@ fn an_agent_is_asked_what_it_can_do() {
     );
     assert!(!format!("{said:?}").contains("example.com"), "{said:?}");
 
-    let local = ask_stand_in(
-        &asked("not_required", offering("x", &[("x", "X")])),
-        PATIENT,
+    let mode = json!([{"id": "workflow", "name": "Workflow", "category": "mode", "type": "select",
+        "currentValue": "plan", "options": [{"value": "plan", "name": "Plan"}]}]);
+    let local = ask_stand_in(&asked("not_required", mode), PATIENT).unwrap();
+    assert_eq!(local.sign_in, SignIn::NotNeeded);
+    assert_eq!(
+        local.modes,
+        Some(Offer {
+            current: "plan".to_owned(),
+            choices: vec![choice("plan", "Plan")],
+        })
     );
-    assert_eq!(local.unwrap().sign_in, SignIn::NotNeeded);
 }
 
 // An agent still finding out answers "unknown" and says a moment later: its

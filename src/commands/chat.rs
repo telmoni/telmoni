@@ -76,7 +76,7 @@ pub async fn acp(
 
     let next = AtomicU64::new(1);
     let (alive, stopped) = mpsc::channel::<()>();
-    let served = crate::zed::serve(input, output, move |request, notify| {
+    let served = crate::acp_editor::serve(input, output, move |request, notify| {
         let roots = roots.clone();
         let config = config.clone();
         let binary = binary.clone();
@@ -138,7 +138,7 @@ pub async fn acp(
 struct EditorSession {
     request: protocol::NewSessionRequest,
     ready: futures::channel::oneshot::Sender<Result<Vec<protocol::SessionConfigOption>>>,
-    notify: crate::zed::Notify,
+    notify: crate::acp_editor::Notify,
 }
 
 /// Arguments for `telmoni resume`.
@@ -447,7 +447,7 @@ fn hold(
         record,
     };
     if let Some(editor) = editor_session.take() {
-        return crate::chat::zed::run(
+        return crate::chat::acp_editor::run(
             first,
             &edge.events,
             place,

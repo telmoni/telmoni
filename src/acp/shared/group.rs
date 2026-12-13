@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 
 use tracing::debug;
 
-use super::GRACE;
+use crate::acp::GRACE;
 
 /// How long an agent that has exited is given for its last lines to be read.
-pub(super) const LAST_WORDS: Duration = Duration::from_millis(500);
+pub(in crate::acp) const LAST_WORDS: Duration = Duration::from_millis(500);
 
 /// Starts `command`, trying again while its file is still open for
 /// writing, as one just installed or updated can be for a moment.
-pub(super) fn spawned(command: &mut Command) -> std::io::Result<Child> {
+pub(in crate::acp) fn spawned(command: &mut Command) -> std::io::Result<Child> {
     let mut tries = 0;
     loop {
         match command.spawn() {
@@ -28,7 +28,7 @@ pub(super) fn spawned(command: &mut Command) -> std::io::Result<Child> {
 }
 
 /// What the watching process is sent when the agent was stopped in order.
-pub(super) const DONE: &[u8] = b"q";
+pub(in crate::acp) const DONE: &[u8] = b"q";
 
 /// Runs as the watching process: waits on `told`, this binary's input, and
 /// unless told the agent was stopped, ends the process group `group`. Its
@@ -62,7 +62,7 @@ pub(crate) fn end_group(group: u32) {
 /// The hidden command `main` gives the watching process.
 pub const WATCH_COMMAND: &str = "__watch";
 
-pub(super) fn watcher(binary: &Path, group: u32) -> Option<Child> {
+pub(in crate::acp) fn watcher(binary: &Path, group: u32) -> Option<Child> {
     let mut start = Command::new(binary);
     start
         .arg(WATCH_COMMAND)
@@ -92,7 +92,7 @@ pub(crate) fn own_group(command: &mut Command) {
 #[cfg(not(unix))]
 pub(crate) fn own_group(_command: &mut Command) {}
 
-pub(super) enum GroupSignal {
+pub(in crate::acp) enum GroupSignal {
     Probe,
     Terminate,
     Kill,
@@ -100,7 +100,7 @@ pub(super) enum GroupSignal {
 
 /// A direct group signal avoids platform differences in how kill parses negative PIDs.
 #[cfg(unix)]
-pub(super) fn signal_group(group: u32, signal: GroupSignal) -> bool {
+pub(in crate::acp) fn signal_group(group: u32, signal: GroupSignal) -> bool {
     use nix::sys::signal::{Signal, killpg};
     use nix::unistd::Pid;
 
@@ -116,6 +116,6 @@ pub(super) fn signal_group(group: u32, signal: GroupSignal) -> bool {
 }
 
 #[cfg(not(unix))]
-pub(super) fn signal_group(_group: u32, _signal: GroupSignal) -> bool {
+pub(in crate::acp) fn signal_group(_group: u32, _signal: GroupSignal) -> bool {
     false
 }

@@ -11,7 +11,7 @@ use super::opening::{new_session_as_second, opened_as_first, options_as_first};
 use super::transcript::Transcript;
 use super::updates::{ended, session_update};
 use super::{Foreground, Heard, same};
-use crate::acp::{Answer, ClientRequest, Incoming, RpcError, Sink, lost_with_the_agent, protocol};
+use crate::acp::{Answer, ClientRequest, Incoming, RpcError, Sink, protocol, send_response};
 
 /// The agent's answer to the chat's request `id`, said once.
 struct Reply {
@@ -20,15 +20,8 @@ struct Reply {
 }
 
 impl Reply {
-    /// One lost with the agent is not said: the chat hears that it closed.
     fn say(self, result: Result<Answer, Error>) {
-        match result {
-            Err(lost) if lost_with_the_agent(&lost) => {}
-            result => (self.sink)(Incoming::Response {
-                id: self.id,
-                result: result.map_err(RpcError::from),
-            }),
-        }
+        send_response(&self.sink, self.id, result);
     }
 
     fn unknown(self) {
@@ -266,12 +259,11 @@ impl Speaking<'_> {
 
     /// Gives the person's answer to the request it was asked under.
     pub(super) fn answered(&self, id: &Value, answer: &protocol::RequestPermissionResponse) {
-        let asked = self.heard.lock().ok().and_then(|mut heard| {
-            if let Some(turn) = &mut heard.turn {
-                turn.progress = Instant::now();
-            }
-            heard.asks.remove(id)
-        });
+        let asked = self
+            .heard
+            .lock()
+            .ok()
+            .and_then(|mut heard| heard.take_permission(id, Instant::now()));
         if let (Some(responder), Some(answer)) = (asked, same(answer)) {
             let _ = responder.send(answer);
         }

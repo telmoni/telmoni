@@ -210,6 +210,55 @@ fn a_permission_request_in_the_second_version_waits_for_an_answer() {
     );
 }
 
+/// A command can ask twice in its turn; detached work cannot ask again in the next turn.
+#[test]
+fn command_permission_ids_belong_to_the_turn_that_first_used_them() {
+    let ask = |id, title| {
+        Step::Send(
+            json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
+            "params":{"sessionId":"s1","title":title,
+                "subject":{"type":"command","toolCallId":"build","command":"make","cwd":"/w"},
+                "options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}),
+        )
+    };
+    let mut steps = opening_second(&json!([]));
+    steps.extend([
+        prompt("first"),
+        taken(3),
+        state("running", json!({})),
+        ask("a", "Build"),
+        answered("a", "selected", Some("yes")),
+        ask("b", "Build again"),
+        answered("b", "selected", Some("yes")),
+        chunk_second("first done\n"),
+        state("idle", json!({})),
+        prompt("second"),
+        taken(4),
+        state("running", json!({})),
+        ask("late", "Detached build"),
+        chunk_for("second-answer", "second done\n"),
+        state("idle", json!({})),
+        answered("late", "cancelled", None),
+        Step::UntilInputCloses,
+    ]);
+    let (result, shown) = chat(
+        steps,
+        vec![line("first")],
+        vec![
+            ("? Build · in /w · $ make\n  1) Yes\n", vec![line("1")]),
+            (
+                "? Build again · in /w · $ make\n  1) Yes\n",
+                vec![line("1")],
+            ),
+            ("first done", vec![line("second")]),
+            ("second done", vec![Event::InputClosed]),
+        ],
+    );
+    result.unwrap();
+    assert!(shown.contains("second done"), "{shown}");
+    assert!(!shown.contains("Detached build"), "{shown}");
+}
+
 /// Both worker processes start on their own default until asked for the other model.
 fn opening_on_second_model() -> Vec<Step> {
     let offering = |current: &str| {

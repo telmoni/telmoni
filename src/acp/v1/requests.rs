@@ -4,16 +4,14 @@
 use std::path::Path;
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::schema as protocol;
-use agent_client_protocol::v1::schema::{ClientNotification, ClientRequest};
 use anyhow::{Result, bail};
-use serde_json::Value;
 
-use super::{Answer, RpcError};
+use super::protocol::{self, ClientNotification, ClientRequest};
+use crate::acp::{Answer, RpcError};
 use crate::transport::printable;
 
 /// The version of the protocol the chat reads an agent in: one that
-/// selects the second is handed to it as this one (`v2.rs`).
+/// selects the second is handed to it as this one (`acp::v2`).
 pub const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V1;
 
 /// The notification an agent sends as its turn goes on.
@@ -142,10 +140,6 @@ pub(crate) fn stopped(reason: protocol::StopReason) -> &'static str {
     }
 }
 
-pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
-}
-
 /// What an agent calls itself in `started`, its answer to `initialize`.
 pub(crate) fn called(started: &protocol::InitializeResponse) -> String {
     let named = started
@@ -153,4 +147,40 @@ pub(crate) fn called(started: &protocol::InitializeResponse) -> String {
         .as_ref()
         .map(|info| info.title.as_deref().unwrap_or(&info.name));
     printable(named.unwrap_or("Agent"))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde::Deserialize;
+    use serde_json::{Value, json};
+
+    use super::{called, protocol};
+
+    /// An answer to `initialize` is read with all it leaves out or gets wrong but the version.
+    #[test]
+    fn an_answer_to_initialize_needs_only_its_version() {
+        let read = |said: Value| protocol::InitializeResponse::deserialize(said);
+        let bare = read(json!({ "protocolVersion": 1 })).unwrap();
+        assert_eq!(called(&bare), "Agent");
+        assert!(bare.agent_capabilities.auth.status.is_none());
+
+        let odd = read(json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "fake" },
+            "agentCapabilities": { "auth": { "status": true },
+                "sessionCapabilities": { "options": {} } },
+            "authMethods": "none",
+        }))
+        .unwrap();
+        // An agent that names itself with no version has not named itself.
+        assert_eq!(called(&odd), "Agent");
+        assert!(odd.agent_capabilities.auth.status.is_none());
+        let offers = &odd.agent_capabilities.session_capabilities.options;
+        assert!(offers.is_some());
+
+        let named = json!({ "name": "fake", "title": "Fake", "version": "2" });
+        let named = read(json!({ "protocolVersion": 1, "agentInfo": named })).unwrap();
+        assert_eq!(called(&named), "Fake");
+        assert!(read(json!({})).is_err());
+    }
 }

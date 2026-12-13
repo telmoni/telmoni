@@ -20,7 +20,7 @@ const PREFIX: &str = "telmoni-review";
 const TREE: &str = "tree";
 
 #[derive(Debug)]
-pub(super) struct Review(PathBuf);
+pub(in crate::acp) struct Review(PathBuf);
 
 impl Drop for Review {
     fn drop(&mut self) {
@@ -29,7 +29,7 @@ impl Drop for Review {
 }
 
 impl Review {
-    pub(super) fn new() -> Result<Self> {
+    pub(in crate::acp) fn new() -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let review = Self(fresh_dir(Path::new("/tmp"), PREFIX, &NEXT)?);
         fs::create_dir(review.0.join(TREE))?;
@@ -37,11 +37,11 @@ impl Review {
     }
 
     /// The copy, where the reviewer is started.
-    pub(super) fn tree(&self) -> PathBuf {
+    pub(in crate::acp) fn tree(&self) -> PathBuf {
         self.0.join(TREE)
     }
 
-    pub(super) fn copy_working_files(
+    pub(in crate::acp) fn copy_working_files(
         &self,
         cwd: &Path,
         git_environment: &[(&str, OsString)],
@@ -69,7 +69,7 @@ impl Review {
 }
 
 /// The file a reviewer names by its place in a copy, as the folder has it.
-pub(super) fn copied(path: &Path) -> Option<&Path> {
+pub(in crate::acp) fn copied(path: &Path) -> Option<&Path> {
     let mut parts = path.strip_prefix("/tmp").ok()?.components();
     let folder = parts.next()?.as_os_str().to_str()?;
     (folder.starts_with(PREFIX) && parts.next()?.as_os_str() == TREE).then_some(parts.as_path())
@@ -83,7 +83,7 @@ fn shareable(component: Component<'_>) -> bool {
         && !matches!(name.as_bytes(), b".git" | b"scratch" | b"target")
 }
 
-pub(super) fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
+pub(in crate::acp) fn check_cancelled(cancelled: &AtomicBool) -> io::Result<()> {
     if cancelled.load(Ordering::Acquire) {
         return Err(io::Error::other("review stopped"));
     }

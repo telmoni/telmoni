@@ -2,8 +2,8 @@
 
 use super::{Chat, Event, Gone, Place, Screen, Seen, Stage, Stopped, Target, Turn, memories};
 use crate::acp::{self, Agent, Incoming, Offer, RpcError, protocol as p};
+use crate::acp_editor::{Command, Notify, Output};
 use crate::transport::printable;
-use crate::zed::{Command, Notify, Output};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures::channel::oneshot;
 use std::collections::HashMap;

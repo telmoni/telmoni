@@ -4,7 +4,6 @@
 //! ⚠ What an agent sends can name the account it is signed in to, so nothing
 //! here logs incoming method names or payloads.
 
-use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -13,40 +12,37 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-pub use agent_client_protocol::v1::schema as protocol;
-use agent_client_protocol::v1::schema::{ClientNotification, ClientRequest};
-use agent_client_protocol::v1::{ConnectionTo, Dispatch, Responder, SessionMessage};
-use agent_client_protocol::{Client, Handled, Lines, RawJsonRpcMessage};
+use agent_client_protocol::{Lines, RawJsonRpcMessage};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use serde::Deserialize;
 use serde_json::Value;
 use tracing::debug;
 
-mod asking;
-mod group;
-mod offers;
-mod requests;
-#[cfg(target_os = "linux")]
-mod review;
+mod shared;
+pub(crate) mod v1;
 mod v2;
 pub(crate) use v2::{CHANGE_PATHS, TERMINAL_CHANGE};
 
 /// This extension reports a plan limit only when the worker measures it.
 pub(crate) const PLAN_LIMIT: &str = "_claude/rateLimit";
 
-pub(crate) use asking::unanswered;
-pub use asking::{PATIENCE, Patience, Said, SignIn, ask, ask_each};
-use group::{DONE, GroupSignal, LAST_WORDS, signal_group, spawned, watcher};
-pub use group::{WATCH_COMMAND, watch};
-pub(crate) use group::{end_group, own_group};
-pub use offers::{Choice, Offer, mode_option, models, modes};
-pub use requests::{
+use protocol::{ClientNotification, ClientRequest};
+pub use shared::asking::{PATIENCE, Patience, Said, SignIn, ask, ask_each};
+pub(crate) use shared::asking::unanswered;
+use shared::group::{DONE, GroupSignal, LAST_WORDS, signal_group, spawned, watcher};
+pub use shared::group::{WATCH_COMMAND, watch};
+pub(crate) use shared::group::{end_group, own_group};
+#[cfg(target_os = "linux")]
+use shared::review;
+pub(crate) use v1::offers::Modes;
+pub use v1::offers::{Choice, Offer, mode_option, models, modes};
+pub use v1::protocol;
+pub use v1::requests::{
     PERMISSION, PROTOCOL_VERSION, UPDATE, cancel, cancelled, initialize, new_session, opened,
     prompt, selected, set_mode, set_option, started,
 };
-pub(crate) use requests::{called, new_session_with_servers, prompt_blocks, stopped, text, turn};
+pub(crate) use v1::requests::{called, new_session_with_servers, prompt_blocks, stopped, turn};
 
 /// What an agent sent, as the protocol's SDK read it.
 #[derive(Debug, Clone, PartialEq)]
@@ -169,6 +165,12 @@ pub struct Agent {
     review: Option<review::Review>,
 }
 
+fn program(command: &Path, args: &[String]) -> Command {
+    let mut program = Command::new(command);
+    program.args(args);
+    program
+}
+
 impl Agent {
     /// Starts `command` in `cwd`, in a process group of its own, and hands
     /// `sink` each message it sends and then [`Incoming::Closed`], from
@@ -183,9 +185,7 @@ impl Agent {
         watch: Option<&Path>,
         sink: impl Fn(Incoming) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let mut start = Command::new(command);
-        start.args(args).current_dir(cwd).env("NO_BROWSER", "1");
-        Self::launch(start, watch, sink)
+        Self::launch(program(command, args), cwd, watch, sink)
     }
 
     /// Starts the adapter in a copy of the working files in `cwd`, made
@@ -201,6 +201,24 @@ impl Agent {
         cancelled: &AtomicBool,
         sink: impl Fn(Incoming) + Send + Sync + 'static,
     ) -> Result<(Self, PathBuf)> {
+        Self::review_program(
+            program(command, args),
+            cwd,
+            watch,
+            git_environment,
+            cancelled,
+            sink,
+        )
+    }
+
+    pub(crate) fn review_program(
+        command: Command,
+        cwd: &Path,
+        watch: Option<&Path>,
+        git_environment: &[(&str, std::ffi::OsString)],
+        cancelled: &AtomicBool,
+        sink: impl Fn(Incoming) + Send + Sync + 'static,
+    ) -> Result<(Self, PathBuf)> {
         #[cfg(target_os = "linux")]
         {
             review::check_cancelled(cancelled)?;
@@ -208,13 +226,13 @@ impl Agent {
             review.copy_working_files(cwd, git_environment, cancelled)?;
             review::check_cancelled(cancelled)?;
             let tree = review.tree();
-            let mut agent = Self::start(command, args, &tree, watch, sink)?;
+            let mut agent = Self::launch(command, &tree, watch, sink)?;
             agent.review = Some(review);
             Ok((agent, tree))
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (command, args, cwd, watch, git_environment, cancelled, sink);
+            let _ = (command, cwd, watch, git_environment, cancelled, sink);
             bail!("a review's copy of the files is made on Linux alone")
         }
     }
@@ -225,20 +243,54 @@ impl Agent {
     pub fn apart(
         command: &Path,
         args: &[String],
+        checkout: (&Path, &Path),
+        watch: Option<&Path>,
+        sink: impl Fn(Incoming) + Send + Sync + 'static,
+    ) -> Result<(Self, PathBuf)> {
+        Self::apart_program(program(command, args), checkout, watch, sink)
+    }
+
+    pub(crate) fn apart_program(
+        command: Command,
         (tree, within): (&Path, &Path),
         watch: Option<&Path>,
         sink: impl Fn(Incoming) + Send + Sync + 'static,
     ) -> Result<(Self, PathBuf)> {
         let folder = checkout_folder(tree, within)?;
-        Ok((Self::start(command, args, &folder, watch, sink)?, folder))
+        Ok((Self::launch(command, &folder, watch, sink)?, folder))
     }
 
-    fn launch(
+    pub(crate) fn launch(
         mut start: Command,
+        cwd: &Path,
         watch: Option<&Path>,
         sink: impl Fn(Incoming) + Send + Sync + 'static,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        if Path::new(start.get_program())
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                ["cmd", "bat"]
+                    .iter()
+                    .any(|kind| ext.eq_ignore_ascii_case(kind))
+            })
+            && (start
+                .get_program()
+                .to_string_lossy()
+                .contains(['%', '!', '^', '"', '\r', '\n'])
+                || start.get_args().any(|arg| {
+                    !arg.to_str().is_some_and(|s| {
+                        s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_=.:/@+".contains(&b))
+                    })
+                }))
+        {
+            bail!("this agent's Windows command shim needs a native program for these arguments");
+        }
         start
+            .current_dir(cwd)
+            .env("NO_BROWSER", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -288,15 +340,14 @@ impl Agent {
             connection.hold(v2::Limits::default());
             drop(read);
         });
+        let child_gone = Arc::clone(&gone);
         std::thread::spawn(move || {
             let _ = child.wait();
             let _ = exit.send(());
             // Its last lines first; but something it started may hold its
             // output open long after it, and the chat must not wait on that.
             let _ = all_read.recv_timeout(LAST_WORDS);
-            if !closed.swap(true, Ordering::SeqCst) {
-                sink(Incoming::Closed);
-            }
+            close(&sink, &closed, &child_gone);
         });
         Ok(Self {
             group,
@@ -459,7 +510,19 @@ fn is_message(line: &str) -> bool {
     })
 }
 
+pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
 type Sink = Arc<dyn Fn(Incoming) + Send + Sync>;
+
+/// Once either the child or its connection closes, later sends must fail.
+fn close(sink: &Sink, closed: &AtomicBool, gone: &AtomicBool) {
+    gone.store(true, Ordering::SeqCst);
+    if !closed.swap(true, Ordering::SeqCst) {
+        sink(Incoming::Closed);
+    }
+}
 
 /// What the chat's threads hand the connection to send.
 #[derive(Debug)]
@@ -469,9 +532,6 @@ enum Outgoing {
     /// The answer to the agent's permission request of that id.
     Answer(Value, protocol::RequestPermissionResponse),
 }
-
-/// The agent's permission requests still to be answered, by their ids.
-type Asks = Arc<Mutex<HashMap<String, Responder<protocol::RequestPermissionResponse>>>>;
 
 /// One agent's connection, the SDK's, held on a thread of its own.
 struct Connection {
@@ -488,6 +548,15 @@ impl Connection {
     /// is to be sent, then says `Closed`. The agent is offered the
     /// protocol's second version and spoken to in the one it selects.
     fn hold(self, limits: v2::Limits) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build();
+        self.hold_on(runtime, limits);
+    }
+
+    /// As `hold`, on `runtime`: one that could not be built ends the agent's
+    /// connection as its exit does.
+    fn hold_on(self, runtime: std::io::Result<tokio::runtime::Runtime>, limits: v2::Limits) {
         let Self {
             stdin,
             heard,
@@ -496,10 +565,8 @@ impl Connection {
             closed,
             gone,
         } = self;
-        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .build()
-        else {
+        let Ok(runtime) = runtime else {
+            close(&sink, &closed, &gone);
             return;
         };
         // Shared, so the first version's connection can take over the pipes
@@ -594,312 +661,12 @@ impl Connection {
                 None => return Ok(()),
             };
             let outgoing = futures::stream::iter(first).chain(outgoing);
-            Self::first(transport(None), outgoing, Arc::clone(&sink)).await
+            v1::hold(transport(None), outgoing, Arc::clone(&sink)).await
         };
         if let Err(why) = runtime.block_on(held) {
             debug!(code = i32::from(why.code), "the agent's connection ended");
         }
-        gone.store(true, Ordering::SeqCst);
-        if !closed.swap(true, Ordering::SeqCst) {
-            sink(Incoming::Closed);
-        }
-    }
-
-    /// The connection in the protocol's first version.
-    async fn first(
-        transport: impl agent_client_protocol::ConnectTo<Client> + 'static,
-        mut outgoing: impl futures::Stream<Item = Outgoing> + Unpin,
-        sink: Sink,
-    ) -> Result<(), agent_client_protocol::Error> {
-        let asks = Asks::default();
-        let (unasked, asked) = (Arc::clone(&sink), Arc::clone(&asks));
-        let open = Arc::new(AtomicBool::new(false));
-        let opened = Arc::clone(&open);
-        let answers = Arc::clone(&sink);
-        Client
-            .v1()
-            .on_receive_dispatch(
-                async move |dispatch: Dispatch, _connection| {
-                    outside(dispatch, &unasked, opened.load(Ordering::SeqCst))
-                },
-                agent_client_protocol::on_receive_dispatch!(),
-            )
-            .connect_with(transport, async move |connection| {
-                // The one session this agent holds, and the prompts sent it.
-                let mut prompts: Option<UnboundedSender<ToSession>> = None;
-                loop {
-                    let next = futures::future::select(
-                        outgoing.next(),
-                        Box::pin(connection.incoming_closed()),
-                    );
-                    let futures::future::Either::Left((Some(message), _)) = next.await else {
-                        return Ok(());
-                    };
-                    match message {
-                        Outgoing::Request(id, request) => match *request {
-                            ClientRequest::NewSessionRequest(request) => {
-                                let (sender, sent) = unbounded();
-                                prompts = Some(sender);
-                                let session = Session {
-                                    sink: Arc::clone(&answers),
-                                    asks: Arc::clone(&asked),
-                                    open: Arc::clone(&open),
-                                };
-                                let opening = connection.build_session_from(request);
-                                connection.spawn(session.hold(id, opening, sent))?;
-                            }
-                            ClientRequest::PromptRequest(request) => {
-                                let sent = prompts.as_ref().is_some_and(|prompts| {
-                                    prompts
-                                        .unbounded_send(ToSession::Prompt(id, request))
-                                        .is_ok()
-                                });
-                                if !sent {
-                                    let result = Err(RpcError::ours("no session to prompt"));
-                                    answers(Incoming::Response { id, result });
-                                }
-                            }
-                            request => put(&connection, id, request, &answers)?,
-                        },
-                        // Through its session, so it follows the prompt it stops.
-                        Outgoing::Notify(ClientNotification::CancelNotification(cancel)) => {
-                            if let Some(prompts) = &prompts {
-                                let _ = prompts.unbounded_send(ToSession::Cancel(cancel));
-                            }
-                        }
-                        Outgoing::Notify(_) => {}
-                        // As a cancel goes: in the order the chat sent them.
-                        Outgoing::Answer(id, answer) => {
-                            if let Some(prompts) = &prompts {
-                                let _ = prompts.unbounded_send(ToSession::Answer(id, answer));
-                            }
-                        }
-                    }
-                }
-            })
-            .await
-    }
-}
-
-/// Sends `request`, one that opens no session and is no prompt, and has its
-/// answer said as the response to `id`.
-fn put(
-    connection: &ConnectionTo<agent_client_protocol::Agent>,
-    id: u64,
-    request: ClientRequest,
-    sink: &Sink,
-) -> Result<(), agent_client_protocol::Error> {
-    let sink = Arc::clone(sink);
-    let said = move |result: Result<Answer, agent_client_protocol::Error>| {
-        match result {
-            Err(lost) if lost_with_the_agent(&lost) => {}
-            result => sink(Incoming::Response {
-                id,
-                result: result.map_err(RpcError::from),
-            }),
-        }
-        Ok(())
-    };
-    match request {
-        ClientRequest::InitializeRequest(request) => connection
-            .send_request(request)
-            .on_receiving_result(async move |result| {
-                said(result.map(|started| Answer::Started(Box::new(started))))
-            }),
-        ClientRequest::SetSessionConfigOptionRequest(request) => connection
-            .send_request(request)
-            .on_receiving_result(async move |result| {
-                said(result.map(|set| Answer::Options(set.config_options)))
-            }),
-        ClientRequest::SetSessionModeRequest(request) => connection
-            .send_request(request)
-            .on_receiving_result(async move |result| said(result.map(|_| Answer::ModeSet))),
-        ClientRequest::AuthStatusRequest(request) => connection
-            .send_request(request)
-            .on_receiving_result(async move |result| {
-                said(result.map(|status| Answer::SignIn(status.state)))
-            }),
-        ClientRequest::SessionOptionsRequest(request) => connection
-            .send_request(request)
-            .on_receiving_result(async move |result| {
-                said(result.map(|offers| Answer::Offers(Box::new(offers))))
-            }),
-        _ => said(Err(agent_client_protocol::Error::method_not_found())),
-    }
-}
-
-/// What reaches the connection outside a session: the agent's word on its
-/// sign-in is kept, and a message for a session waits for that session.
-fn outside(
-    dispatch: Dispatch,
-    sink: &Sink,
-    open: bool,
-) -> Result<Handled<Dispatch>, agent_client_protocol::Error> {
-    let sessions = |message: &agent_client_protocol::UntypedMessage| {
-        message.params().get("sessionId").is_some()
-    };
-    match dispatch {
-        Dispatch::Notification(message) if sessions(&message) && open => Ok(Handled::No {
-            message: Dispatch::Notification(message),
-            retry: true,
-        }),
-        // What an agent says of a session before it has opened it is kept.
-        Dispatch::Notification(message) if sessions(&message) => {
-            update(message, sink);
-            Ok(Handled::Yes)
-        }
-        Dispatch::Request(message, responder) if sessions(&message) => Ok(Handled::No {
-            message: Dispatch::Request(message, responder),
-            retry: true,
-        }),
-        Dispatch::Notification(message) => {
-            let (method, params) = message.into_parts();
-            if method == protocol::CLIENT_METHOD_NAMES.auth_status_update
-                && let Ok(said) = protocol::AuthStatusUpdateNotification::deserialize(params)
-            {
-                sink(Incoming::SignIn(said.state));
-            } else {
-                debug!("a notification this client does not read, skipped");
-            }
-            Ok(Handled::Yes)
-        }
-        Dispatch::Request(_, responder) => {
-            debug!("a request this client does not serve");
-            responder.respond_with_error(agent_client_protocol::Error::method_not_found())?;
-            Ok(Handled::Yes)
-        }
-        Dispatch::Response(result, router) => {
-            router.route_with_result(result)?;
-            Ok(Handled::Yes)
-        }
-    }
-}
-
-/// What the connection hands the session to send, in order.
-enum ToSession {
-    Prompt(u64, protocol::PromptRequest),
-    Cancel(protocol::CancelNotification),
-    /// The answer to the agent's permission request of that id.
-    Answer(Value, protocol::RequestPermissionResponse),
-}
-
-/// The agent's session, the SDK's, and where what it says goes.
-struct Session {
-    sink: Sink,
-    asks: Asks,
-    /// Set once the session is open, and what it says comes through it.
-    open: Arc<AtomicBool>,
-}
-
-impl Session {
-    /// Opens the session, says its opening as the response to `id`, then
-    /// passes on what the agent says in it and sends it each prompt.
-    async fn hold(
-        self,
-        id: u64,
-        opening: agent_client_protocol::v1::SessionBuilder<agent_client_protocol::Agent>,
-        mut prompts: UnboundedReceiver<ToSession>,
-    ) -> Result<(), agent_client_protocol::Error> {
-        let mut session = match opening.block_task().start_session().await {
-            Ok(setup) => {
-                self.open.store(true, Ordering::SeqCst);
-                let result = Ok(Answer::Opened(Box::new(setup.response)));
-                (self.sink)(Incoming::Response { id, result });
-                setup.session
-            }
-            Err(lost) if lost_with_the_agent(&lost) => return Ok(()),
-            Err(refusal) => {
-                let result = Err(RpcError::from(refusal));
-                (self.sink)(Incoming::Response { id, result });
-                return Ok(());
-            }
-        };
-        // The prompts sent and not yet answered, oldest first.
-        let mut turns = std::collections::VecDeque::new();
-        loop {
-            let next = {
-                let said = Box::pin(session.read_update());
-                match futures::future::select(prompts.next(), said).await {
-                    futures::future::Either::Left((prompt, _)) => Err(prompt),
-                    futures::future::Either::Right((said, _)) => Ok(said),
-                }
-            };
-            match next {
-                Err(Some(ToSession::Prompt(id, prompt))) => {
-                    turns.push_back(id);
-                    session.send_prompt_blocks(prompt.prompt)?;
-                }
-                Err(Some(ToSession::Cancel(cancel))) => {
-                    session.connection().send_notification(cancel)?;
-                }
-                Err(Some(ToSession::Answer(id, answer))) => {
-                    let asked = self.asks.lock().ok();
-                    if let Some(responder) = asked.and_then(|mut asks| asks.remove(&id.to_string()))
-                    {
-                        responder.respond(answer)?;
-                    }
-                }
-                Ok(Ok(SessionMessage::Message(said))) => self.said(said)?,
-                Ok(Ok(SessionMessage::PromptResponse(turn))) => {
-                    let Some(id) = turns.pop_front() else {
-                        continue;
-                    };
-                    match turn {
-                        Err(lost) if lost_with_the_agent(&lost) => {}
-                        turn => (self.sink)(Incoming::Response {
-                            id,
-                            result: turn.map(Answer::Turn).map_err(RpcError::from),
-                        }),
-                    }
-                }
-                Err(None) | Ok(_) => return Ok(()),
-            }
-        }
-    }
-
-    /// One thing the agent said in the session, read as the protocol types
-    /// it: what the types do not take is skipped, or refused if it asks.
-    fn said(
-        &self,
-        said: agent_client_protocol::v1::Dispatch,
-    ) -> Result<(), agent_client_protocol::Error> {
-        match said {
-            Dispatch::Notification(message) => update(message, &self.sink),
-            Dispatch::Request(message, responder) => {
-                let id = serde_json::to_value(responder.raw_id())?;
-                let (method, params) = message.into_parts();
-                if method != PERMISSION {
-                    debug!("a request this client does not serve");
-                    return responder
-                        .respond_with_error(agent_client_protocol::Error::method_not_found());
-                }
-                match protocol::RequestPermissionRequest::deserialize(params) {
-                    Ok(request) => {
-                        if let Ok(mut asks) = self.asks.lock() {
-                            asks.insert(id.to_string(), responder.cast());
-                        }
-                        let request = Box::new(request);
-                        (self.sink)(Incoming::Permission { id, request });
-                    }
-                    Err(_) => responder
-                        .respond_with_error(agent_client_protocol::Error::invalid_params())?,
-                }
-            }
-            Dispatch::Response(result, router) => router.route_with_result(result)?,
-        }
-        Ok(())
-    }
-}
-
-/// A session's notification, read as the protocol types it: what the types
-/// do not take is skipped.
-fn update(message: agent_client_protocol::UntypedMessage, sink: &Sink) {
-    let (method, params) = message.into_parts();
-    match protocol::SessionNotification::deserialize(params) {
-        Ok(notification) if method == UPDATE => {
-            sink(Incoming::Update(Box::new(notification.update)));
-        }
-        _ => debug!("a notification this client does not read, skipped"),
+        close(&sink, &closed, &gone);
     }
 }
 
@@ -910,11 +677,60 @@ fn lost_with_the_agent(error: &agent_client_protocol::Error) -> bool {
         || agent_client_protocol::is_connection_terminated(error)
 }
 
+/// A single `Closed` event accounts for all replies lost when the agent disconnects.
+fn send_response(sink: &Sink, id: u64, result: Result<Answer, agent_client_protocol::Error>) {
+    if result.as_ref().is_err_and(lost_with_the_agent) {
+        return;
+    }
+    sink(Incoming::Response {
+        id,
+        result: result.map_err(RpcError::from),
+    });
+}
+
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use super::{Connection, Incoming, is_message, v2};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::*;
+    /// A runtime that cannot be built says `Closed` once, marks the agent gone and closes its input.
+    #[cfg(unix)]
+    #[test]
+    fn a_connection_without_its_runtime_closes_once() {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (_lines, heard) = futures::channel::mpsc::unbounded();
+        let (_send, outgoing) = futures::channel::mpsc::unbounded();
+        let (said, events) = std::sync::mpsc::channel();
+        let (closed, gone) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let connection = Connection {
+            stdin: child.stdin.take().unwrap(),
+            heard,
+            outgoing,
+            sink: Arc::new(move |event| {
+                let _ = said.send(event);
+            }),
+            closed: Arc::clone(&closed),
+            gone: Arc::clone(&gone),
+        };
+        let failed = Err(std::io::Error::other("no runtime"));
+        connection.hold_on(failed, v2::Limits::default());
+        assert_eq!(events.try_recv().unwrap(), Incoming::Closed);
+        assert!(events.try_recv().is_err());
+        assert!(gone.load(Ordering::SeqCst) && closed.load(Ordering::SeqCst));
+        // `cat` sees its input end, so nothing holds the agent open.
+        let mut rest = Vec::new();
+        child.stdout.take().unwrap().read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        assert!(child.wait().unwrap().success());
+    }
 
     /// A line is a message when it is an object with a method or an id.
     #[test]
@@ -929,33 +745,5 @@ mod tests {
         for line in ["", "not json", "{}", r#"{"id":null}"#, "[]"] {
             assert!(!is_message(line), "{line}");
         }
-    }
-
-    /// An answer to `initialize` is read with all it leaves out or gets wrong but the version.
-    #[test]
-    fn an_answer_to_initialize_needs_only_its_version() {
-        let read = |said: Value| protocol::InitializeResponse::deserialize(said);
-        let bare = read(json!({ "protocolVersion": 1 })).unwrap();
-        assert_eq!(called(&bare), "Agent");
-        assert!(bare.agent_capabilities.auth.status.is_none());
-
-        let odd = read(json!({
-            "protocolVersion": 1,
-            "agentInfo": { "name": "fake" },
-            "agentCapabilities": { "auth": { "status": true },
-                "sessionCapabilities": { "options": {} } },
-            "authMethods": "none",
-        }))
-        .unwrap();
-        // An agent that names itself with no version has not named itself.
-        assert_eq!(called(&odd), "Agent");
-        assert!(odd.agent_capabilities.auth.status.is_none());
-        let offers = &odd.agent_capabilities.session_capabilities.options;
-        assert!(offers.is_some());
-
-        let named = json!({ "name": "fake", "title": "Fake", "version": "2" });
-        let named = read(json!({ "protocolVersion": 1, "agentInfo": named })).unwrap();
-        assert_eq!(called(&named), "Fake");
-        assert!(read(json!({})).is_err());
     }
 }

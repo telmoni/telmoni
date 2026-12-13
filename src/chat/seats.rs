@@ -6,7 +6,7 @@ use serde_json::json;
 use super::screen::Screen;
 use super::{Asked, Chat, Recipient, Target, board};
 use crate::acp;
-use crate::acp::{Agent, Offer, SignIn, called, mode_option, models, modes, protocol};
+use crate::acp::{Agent, Modes, Offer, SignIn, called, models};
 use crate::transport::{printable, printable_error};
 
 /// An agent the chat has started, and its session.
@@ -35,31 +35,6 @@ pub(super) struct Seat {
     pub(super) opened: bool,
     /// Its plan, as it last reported it.
     pub(super) plan: Vec<board::Step>,
-}
-
-/// An agent's modes, and how a change of mode is asked for.
-pub(super) struct Modes {
-    /// The id of the session option that holds them; none when they are the
-    /// session's own, changed as its mode.
-    pub(super) option: Option<String>,
-    pub(super) offer: Offer,
-}
-
-impl Modes {
-    /// The modes a session `opened` says it has: as an option, the
-    /// protocol's later way, where it says them both ways.
-    fn said(opened: &protocol::NewSessionResponse) -> Option<Self> {
-        if let Some((option, offer)) = opened.config_options.as_deref().and_then(mode_option) {
-            return Some(Self {
-                option: Some(option),
-                offer,
-            });
-        }
-        Some(Self {
-            option: None,
-            offer: modes(opened.modes.as_ref()?),
-        })
-    }
 }
 
 #[derive(Default)]
@@ -233,7 +208,7 @@ impl Chat<'_> {
             session: opened.session_id.to_string(),
             stopped: false,
             models: opened.config_options.as_deref().and_then(models),
-            modes: Modes::said(&opened),
+            modes: Modes::offered(opened.config_options.as_deref(), opened.modes.as_ref()),
             commands: Vec::new(),
             seen: Seen::default(),
             // Sending a reopened chat's past is shown first, as any hand-over is.

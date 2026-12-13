@@ -2,15 +2,15 @@
 //! and whether it is signed in, and stopped.
 
 use std::path::Path;
+use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::v1::schema as protocol;
-use agent_client_protocol::v1::schema::ClientRequest;
 use anyhow::{Result, anyhow, bail};
 use tracing::debug;
 
-use super::{Agent, Answer, Incoming, Offer, initialize, mode_option, models, modes, started};
+use crate::acp::protocol::{self, ClientRequest};
+use crate::acp::{Agent, Answer, Incoming, Modes, Offer, initialize, models, program, started};
 use crate::transport::printable;
 
 /// Whether an agent is signed in, as the agent says. ⚠ Only its state is
@@ -81,8 +81,17 @@ pub fn ask(
     watch: Option<&Path>,
     patience: Patience,
 ) -> Result<Said> {
+    ask_program(program(command, args), cwd, watch, patience)
+}
+
+fn ask_program(
+    command: Command,
+    cwd: &Path,
+    watch: Option<&Path>,
+    patience: Patience,
+) -> Result<Said> {
     let (sender, heard) = channel();
-    let mut agent = Agent::start(command, args, cwd, watch, move |message| {
+    let mut agent = Agent::launch(command, cwd, watch, move |message| {
         let _ = sender.send(message);
     })?;
     let said = asked(&mut agent, &heard, cwd, patience);
@@ -98,10 +107,26 @@ pub fn ask_each<'a>(
     watch: Option<&Path>,
     patience: Patience,
 ) -> Vec<Result<Said>> {
+    ask_programs(
+        agents
+            .into_iter()
+            .map(|(command, args)| program(command, args)),
+        cwd,
+        watch,
+        patience,
+    )
+}
+
+pub(crate) fn ask_programs(
+    agents: impl IntoIterator<Item = Command>,
+    cwd: &Path,
+    watch: Option<&Path>,
+    patience: Patience,
+) -> Vec<Result<Said>> {
     std::thread::scope(|scope| {
         let asking: Vec<_> = agents
             .into_iter()
-            .map(|(command, args)| scope.spawn(move || ask(command, args, cwd, watch, patience)))
+            .map(|command| scope.spawn(move || ask_program(command, cwd, watch, patience)))
             .collect();
         asking
             .into_iter()
@@ -171,11 +196,9 @@ fn asked(
                     .as_deref()
                     .and_then(models)
                     .map(|(_, offer)| offer);
-                // Its modes are an option where it has one for them, as in a chat.
-                let option = offers.config_options.as_deref().and_then(mode_option);
-                modes_said = option
-                    .map(|(_, offer)| offer)
-                    .or_else(|| offers.modes.as_ref().map(modes));
+                modes_said =
+                    Modes::offered(offers.config_options.as_deref(), offers.modes.as_ref())
+                        .map(|modes| modes.offer);
             }
             Ok(_) => {}
             Err(refusal) if refusal.wants_sign_in() => sign_in = SignIn::SignedOut,
