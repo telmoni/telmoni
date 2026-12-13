@@ -1310,6 +1310,25 @@ async fn workspaces_lists_them_and_marks_the_chosen_one() {
     assert_eq!(requests[0].bearer.as_deref(), Some("tmc_saved"));
 }
 
+/// Concurrent commands preserve each addition to the same config file.
+#[test]
+fn concurrent_additions_share_the_configuration() {
+    let dir = temp_folder();
+    let path = dir.join("config.json");
+    let barrier = std::sync::Barrier::new(8);
+    std::thread::scope(|scope| {
+        for i in 0..8 {
+            let (path, barrier) = (&path, &barrier);
+            scope.spawn(move || {
+                barrier.wait();
+                assert!(telmoni::config::add_agent(path, &format!("worker-{i}")).unwrap());
+            });
+        }
+    });
+    assert_eq!(telmoni::config::load_config(&path).unwrap().agents.len(), 8);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // Unknown settings survive a read, and a refused choice preserves the previous ID.
 #[test]
 fn test_configuration_file() {

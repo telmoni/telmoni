@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::agents::ByHand;
-use crate::auth::storage::{io_step, write_replacing};
+use crate::auth::storage::{io_step, lock_for, write_replacing};
 use crate::transport::{has_token, is_loopback_host, loggable_url};
 
 /// CLI configuration file structure (`config.json` in the configuration directory).
@@ -190,6 +190,7 @@ pub fn get_config_value(path: &Path, key: ConfigKey) -> Result<Option<String>> {
 
 /// Sets a specific config key's value in the file at `path`.
 pub fn set_config_value(path: &Path, key: ConfigKey, value: &str) -> Result<()> {
+    let _lock = lock_for(path)?;
     let mut config = load_config(path)?;
     match key {
         ConfigKey::Endpoint => {
@@ -218,6 +219,7 @@ fn is_workspace_id(value: &str) -> bool {
 
 /// Adds `id` to the agents in the file at `path`; false if it was there.
 pub fn add_agent(path: &Path, id: &str) -> Result<bool> {
+    let _lock = lock_for(path)?;
     let mut config = load_config(path)?;
     if config.agents.iter().any(|added| added == id) {
         return Ok(false);
@@ -229,6 +231,7 @@ pub fn add_agent(path: &Path, id: &str) -> Result<bool> {
 
 /// Removes `id` from the agents in the file at `path`; false if it was not there.
 pub fn remove_agent(path: &Path, id: &str) -> Result<bool> {
+    let _lock = lock_for(path)?;
     let mut config = load_config(path)?;
     let before = config.agents.len();
     config.agents.retain(|added| added != id);
@@ -243,6 +246,7 @@ pub fn remove_agent(path: &Path, id: &str) -> Result<bool> {
 /// Adds `named` to the agents in the file at `path`, in place of any with
 /// its id that was named before.
 pub fn add_agent_by_hand(path: &Path, named: ByHand) -> Result<()> {
+    let _lock = lock_for(path)?;
     let mut config = load_config(path)?;
     config.agent_commands.retain(|known| known.id != named.id);
     if !config.agents.contains(&named.id) {

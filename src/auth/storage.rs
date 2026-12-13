@@ -164,21 +164,6 @@ impl CredentialsStore {
         }
     }
 
-    /// A separate inode survives replacement or removal of the credentials file.
-    fn lock(&self) -> Result<std::fs::File> {
-        private_parent(&self.path)?;
-        let path = self.path.with_added_extension("lock");
-        let file = private_file()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|err| io_step("opening", &path, err))?;
-        file.lock().map_err(|err| io_step("locking", &path, err))?;
-        Ok(file)
-    }
-
     /// Loads the saved credentials, if any. Nothing saved reads as not
     /// signed in; a copy that is there but cannot be read says so on stderr
     /// first, since the person did sign in once and has to again. With a
@@ -253,7 +238,7 @@ impl CredentialsStore {
 
     /// The previous session must be read under the same lock as its replacement.
     pub(crate) fn replace(&self, session: &SavedSession) -> Result<Option<SavedSession>> {
-        let _lock = self.lock()?;
+        let _lock = lock_for(&self.path)?;
         remove_stale_siblings(&self.path);
         let previous = self.read(false).latest();
         // The two backends can both hold a login when the Keychain refuses a write.
@@ -300,7 +285,7 @@ impl CredentialsStore {
     /// One already gone is fine; one that cannot be deleted is an error,
     /// since the token it holds still signs in.
     pub fn clear(&self) -> Result<()> {
-        let _lock = self.lock()?;
+        let _lock = lock_for(&self.path)?;
         self.clear_locked()
     }
 
@@ -312,7 +297,7 @@ impl CredentialsStore {
         if expected.is_none() && self.holds_nothing() {
             return Ok(false);
         }
-        let _lock = self.lock()?;
+        let _lock = lock_for(&self.path)?;
         let clear = self.read(false).should_clear(expected)?;
         if clear {
             self.clear_locked()?;
@@ -401,6 +386,21 @@ fn parse(content: &str, origin: &str, notes: bool) -> Option<SavedSession> {
 /// outermost message, and an `io::Error` names no secret.
 pub(crate) fn io_step(step: &str, path: &Path, err: std::io::Error) -> anyhow::Error {
     anyhow::anyhow!("{step} {}: {err}", path.display())
+}
+
+/// Lock a stable sibling while the data file itself can be replaced.
+pub(crate) fn lock_for(path: &Path) -> Result<std::fs::File> {
+    private_parent(path)?;
+    let lock = path.with_added_extension("lock");
+    let file = private_file()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)
+        .map_err(|err| io_step("opening", &lock, err))?;
+    file.lock().map_err(|err| io_step("locking", &lock, err))?;
+    Ok(file)
 }
 
 /// Keep a newly created configuration directory private from its first use.
