@@ -6,11 +6,12 @@ use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use crate::acp::{Offer, PATIENCE, Said, SignIn, ask_each};
+use crate::acp::{Offer, PATIENCE, Said, SignIn, ask_programs};
+use crate::agents::install::{Offered, Way, install, registry};
 use crate::agents::{Agent, ByHand, Roots, is_executable, scan, sign_in_with};
 use crate::client::{SLUG_MAX, is_slug};
 use crate::config::{add_agent, add_agent_by_hand, load_config, remove_agent};
-use crate::transport::printable;
+use crate::transport::{clipped, printable};
 
 /// Arguments for `telmoni agent`.
 #[derive(Debug, Args)]
@@ -21,8 +22,11 @@ pub struct AgentArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
-    /// Look for agents on this machine: on PATH and among those Zed installed.
+    /// Look for agents on this machine: on PATH and among those `agent install` put here.
     Scan,
+    /// Install an agent from the ACP registry, and add it; with no ID, list
+    /// what the registry offers this machine.
+    Install(Installed),
     /// Show the agents you have added, and what each says it can do.
     List(Listing),
     /// Add an agent a scan found, or with --command one it did not.
@@ -45,6 +49,12 @@ pub struct Id {
 }
 
 #[derive(Debug, Args)]
+pub struct Installed {
+    /// The agent's id, as `telmoni agent install` lists it.
+    pub id: Option<String>,
+}
+
+#[derive(Debug, Args)]
 pub struct Added {
     /// The agent's id, as `telmoni agent scan` shows it; with --command, a
     /// name of your own in lowercase letters, digits and single hyphens.
@@ -59,19 +69,27 @@ pub struct Added {
 }
 
 /// How a person with no agent added finds and adds one.
-pub(crate) const ADD_ONE: &str =
-    "telmoni agent scan shows what is on this machine, and telmoni agent add <ID> adds one";
+pub(crate) const ADD_ONE: &str = "telmoni agent scan shows what is on this machine, and \
+     telmoni agent add <ID> adds one; telmoni agent install lists what the ACP registry offers";
 
 /// Executes `telmoni agent` over what `roots` holds and the configuration
 /// file at `path`. `binary` is this program, for the process that watches
 /// an agent `list` starts.
-pub fn execute(args: AgentArgs, roots: &Roots, path: &Path, binary: Option<&Path>) -> Result<()> {
+pub async fn execute(
+    args: AgentArgs,
+    roots: &Roots,
+    path: &Path,
+    binary: Option<&Path>,
+) -> Result<()> {
     match args.command {
         AgentCommand::Scan => {
             let config = load_config(path)?;
             let found = scan(roots, &config.agent_commands);
             if found.is_empty() {
-                say!("No agents found on this machine, on PATH or among those Zed installed.");
+                say!(
+                    "No agents found on this machine, on PATH or among those telmoni agent install put here. \
+                     telmoni agent install lists what the ACP registry offers."
+                );
                 return Ok(());
             }
             let added = config.agents;
@@ -88,6 +106,7 @@ pub fn execute(args: AgentArgs, roots: &Roots, path: &Path, binary: Option<&Path
             }
             say!("Add one with: telmoni agent add <ID>");
         }
+        AgentCommand::Install(Installed { id }) => installed(id, roots, path).await?,
         AgentCommand::List(Listing { json }) => {
             let config = load_config(path)?;
             if config.agents.is_empty() && !json {
@@ -109,7 +128,7 @@ pub fn execute(args: AgentArgs, roots: &Roots, path: &Path, binary: Option<&Path
                 return Ok(());
             }
             say!("Your agents");
-            for (line, listed) in table(listed.iter().map(Listed::row)).iter().zip(&listed) {
+            for (line, listed) in table(listed.iter().map(Listed::row)).zip(&listed) {
                 say!("{line}");
                 for detail in listed.details() {
                     say!("      {detail}");
@@ -174,6 +193,82 @@ pub fn execute(args: AgentArgs, roots: &Roots, path: &Path, binary: Option<&Path
     Ok(())
 }
 
+/// `agent install`: with `id`, that agent installed from the registry and
+/// added; without, what the registry offers this machine.
+async fn installed(id: Option<String>, roots: &Roots, path: &Path) -> Result<()> {
+    let offered = registry(&roots.registry).await?;
+    let Some(id) = id else {
+        let added = load_config(path)?.agents;
+        say!("Agents in the ACP registry");
+        for line in table(offered.iter().map(|agent| {
+            let state = if added.contains(&agent.id) {
+                "added"
+            } else {
+                "-"
+            };
+            vec![
+                agent.id.clone(),
+                clipped(&printable(&agent.name)),
+                clipped(&printable(&agent.version)),
+                state.to_owned(),
+                agent.way.label().to_owned(),
+            ]
+        })) {
+            say!("{line}");
+        }
+        say!("Install one with: telmoni agent install <ID>");
+        return Ok(());
+    };
+    for line in install_listed(&offered, &id, roots, path).await? {
+        say!("{line}");
+    }
+    Ok(())
+}
+
+/// Installs `id` from the registry's `offered` and adds it, and says what
+/// `agent install <ID>` prints, so a test reads it rather than stdout.
+pub async fn install_listed(
+    offered: &[Offered],
+    id: &str,
+    roots: &Roots,
+    path: &Path,
+) -> Result<Vec<String>> {
+    let Some(agent) = offered.iter().find(|agent| agent.id == id) else {
+        bail!(
+            "no agent `{}` in the ACP registry: telmoni agent install lists them",
+            printable(id)
+        );
+    };
+    let Some(home) = &roots.installed else {
+        bail!("no folder to install agents in");
+    };
+    if matches!(agent.way, Way::Build { .. } | Way::Npm { .. }) {
+        eprintln!("Installing {} {} ...", agent.id, printable(&agent.version));
+    }
+    let (placed, added) = install(agent, home, npm(&roots.path).as_deref(), path).await?;
+    let added = if added {
+        "and added it"
+    } else {
+        "already added"
+    };
+    let mut lines = vec![format!(
+        "✓ Installed {} {} ({}), {added}",
+        placed.id,
+        printable(&agent.version),
+        printable(&placed.name)
+    )];
+    if let Some(command) = sign_in_with(&placed.id) {
+        lines.push(format!("If it needs a sign-in, sign in with: {command}"));
+    }
+    Ok(lines)
+}
+
+/// npm, where it is on `PATH`.
+fn npm(path: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    path.iter()
+        .find_map(|dir| crate::agents::executable_in(dir, "npm"))
+}
+
 /// One of the person's agents as `list` shows it.
 /// Each of `ids` with the agent `found` holds for it, if any, and what that
 /// agent said when asked in `cwd`, all at once, or why it could not be.
@@ -184,10 +279,8 @@ pub(crate) fn asked<'a>(
     binary: Option<&Path>,
 ) -> Vec<Listed<'a>> {
     let here = |id: &String| found.iter().find(|agent| &agent.id == id);
-    let mut said = ask_each(
-        ids.iter()
-            .filter_map(here)
-            .map(|agent| (agent.command.as_path(), agent.args.as_slice())),
+    let mut said = ask_programs(
+        ids.iter().filter_map(here).map(Agent::program),
         cwd,
         binary,
         PATIENCE,
@@ -347,7 +440,7 @@ fn row(agent: &Agent, version: Option<&str>, state: &str) -> Vec<String> {
 }
 
 /// `rows` as indented lines, each column as wide as its longest cell.
-fn table(rows: impl Iterator<Item = Vec<String>>) -> Vec<String> {
+fn table(rows: impl Iterator<Item = Vec<String>>) -> impl Iterator<Item = String> {
     let rows: Vec<_> = rows.collect();
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
@@ -359,15 +452,13 @@ fn table(rows: impl Iterator<Item = Vec<String>>) -> Vec<String> {
                 .unwrap_or(0)
         })
         .collect();
-    rows.iter()
-        .map(|row| {
-            let mut line = String::from(" ");
-            for (cell, width) in row.iter().zip(&widths) {
-                line.push(' ');
-                line.push_str(cell);
-                line.extend(std::iter::repeat_n(' ', width - cell.chars().count() + 1));
-            }
-            line.trim_end().to_owned()
-        })
-        .collect()
+    rows.into_iter().map(move |row| {
+        let mut line = String::from(" ");
+        for (cell, width) in row.iter().zip(&widths) {
+            line.push(' ');
+            line.push_str(cell);
+            line.extend(std::iter::repeat_n(' ', width - cell.chars().count() + 1));
+        }
+        line.trim_end().to_owned()
+    })
 }

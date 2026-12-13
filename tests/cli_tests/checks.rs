@@ -110,8 +110,8 @@ fn check_at_a_terminal_starts_the_agent_in_a_copy_on_a_yes() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let path = added_agent(&sandbox, &steps);
-    let mut terminal = OnATerminal::running(&sandbox, &["check"], &path);
+    install_stand_in(&sandbox, steps);
+    let mut terminal = OnATerminal::running(&sandbox, &["check"], "");
     terminal.until(b"Check with opencode");
     terminal.until(b"  | +two");
     terminal.until(b"? Start this check?");

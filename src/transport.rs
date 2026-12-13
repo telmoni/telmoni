@@ -1,4 +1,5 @@
-//! HTTP transport and error handling for requests to the user's Telmoni server.
+//! HTTP transport and error handling for requests to the user's Telmoni
+//! server, and the downloads `agent install` makes.
 
 use hyper_rustls::ConfigBuilderExt as _;
 use std::future::Future;
@@ -359,6 +360,14 @@ impl ReqwestTransport {
         let direct = build(client_builder().no_proxy())?;
         Ok(Self { client, direct })
     }
+
+    fn client_for(&self, url: &str) -> &reqwest::Client {
+        if bypasses_proxy(url) {
+            &self.direct
+        } else {
+            &self.client
+        }
+    }
 }
 
 /// One builder for both clients, so they cannot drift apart on anything but
@@ -371,13 +380,106 @@ fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
         .user_agent(build_user_agent())
-        // No lane answers a redirect, and following one would resend the
-        // bearer to any same-host, same-port target whatever its scheme:
-        // reqwest strips `Authorization` only when the host or the known
-        // default port changes. A 3xx is answered as the error it is.
+        // Platform lanes never redirect. Downloads validate each new destination.
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(REQUEST_TIMEOUT)
+}
+
+/// The longest a download for `agent install` may take: a build is large.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Reads the registry into memory within its smaller byte limit.
+pub async fn download(url: &str, most: usize) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    download_into(url, most, &mut body).await?;
+    Ok(body)
+}
+
+/// Use the same address policy when listing builds and when following their redirects.
+pub(crate) fn check_download_url(url: &reqwest::Url) -> anyhow::Result<()> {
+    if !url.username().is_empty() || url.password().is_some() {
+        anyhow::bail!("refusing credentials in a download address");
+    }
+    if !(url.scheme() == "https"
+        || url.scheme() == "http" && url.host_str().is_some_and(is_loopback_host))
+    {
+        anyhow::bail!("downloads require HTTPS or loopback HTTP");
+    }
+    Ok(())
+}
+
+/// ⚠ An address elsewhere cannot send a download, or name a build, on this
+/// machine, where a service the person runs could answer it.
+pub(crate) fn check_reached_from(origin: &reqwest::Url, url: &reqwest::Url) -> anyhow::Result<()> {
+    check_download_url(url)?;
+    let local = |url: &reqwest::Url| url.host_str().is_some_and(is_loopback_host);
+    if local(url) && !local(origin) {
+        anyhow::bail!("refusing a download address on this machine named from elsewhere");
+    }
+    Ok(())
+}
+
+/// Recheck the URL and its proxy on each hop, sharing one deadline across the download.
+pub(crate) async fn download_into(
+    url: &str,
+    most: usize,
+    output: &mut impl std::io::Write,
+) -> anyhow::Result<()> {
+    let clients = ReqwestTransport::new()?;
+    let origin = reqwest::Url::parse(url).context("reading a download's address")?;
+    let mut url = origin.clone();
+    let deadline = std::time::Instant::now() + DOWNLOAD_TIMEOUT;
+    let mut redirects = 0;
+    loop {
+        check_reached_from(&origin, &url)?;
+        let shown = loggable_url(url.as_str());
+        let remaining = deadline
+            .checked_duration_since(std::time::Instant::now())
+            .with_context(|| format!("timed out waiting for {shown}"))?;
+        debug!(url = %shown, "download");
+        let mut answer = clients
+            .client_for(url.as_str())
+            .get(url.clone())
+            .timeout(remaining)
+            .send()
+            .await
+            .map_err(|err| request_failed(url.as_str(), &err))?;
+        if matches!(answer.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            anyhow::ensure!(
+                redirects < 10,
+                "too many redirects downloading from {shown}"
+            );
+            let location = answer
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .context("download redirect missing its location")?
+                .to_str()
+                .context("invalid download redirect location")?;
+            url = url
+                .join(location)
+                .context("invalid download redirect location")?;
+            redirects += 1;
+            continue;
+        }
+        anyhow::ensure!(
+            answer.status().is_success(),
+            "{shown} answered {}",
+            answer.status()
+        );
+        let mut left = most;
+        while let Some(chunk) = answer
+            .chunk()
+            .await
+            .map_err(|err| request_failed(url.as_str(), &err))?
+        {
+            left = left
+                .checked_sub(chunk.len())
+                .with_context(|| format!("{shown} sent more than {most} bytes"))?;
+            output.write_all(&chunk).context("writing the download")?;
+        }
+        return Ok(());
+    }
 }
 
 /// The one line `main` prints for a request that got no answer. The cause at
@@ -412,12 +514,7 @@ impl Transport for ReqwestTransport {
             "request"
         );
 
-        let client = if bypasses_proxy(&req.url) {
-            &self.direct
-        } else {
-            &self.client
-        };
-        let mut builder = client.request(req.method, &req.url);
+        let mut builder = self.client_for(&req.url).request(req.method, &req.url);
         if let Some(token) = req.bearer {
             // Marked sensitive, so no `Debug` of the request shows it.
             builder = builder.bearer_auth(token);
@@ -455,6 +552,80 @@ impl Transport for ReqwestTransport {
 mod tests {
     use super::*;
     use std::io::ErrorKind;
+
+    /// Follow redirects without forwarding request metadata and stop at the byte or hop limit.
+    #[tokio::test]
+    async fn download_limits_apply_through_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for (redirects, location, most, failure) in [
+            (10, "/next", 4, None),
+            (11, "/next", 4, Some("too many redirects")),
+            (1, "http://remote.invalid/file", 4, Some("require HTTPS")),
+            (
+                1,
+                "http://user@localhost/file",
+                4,
+                Some("refusing credentials"),
+            ),
+            (0, "", 3, Some("sent more than 3 bytes")),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/start?ticket=test",
+                listener.local_addr().unwrap()
+            );
+            let server = async {
+                let requests = redirects + usize::from(failure.is_none() || redirects == 0);
+                for hop in 0..requests {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut headers = Vec::new();
+                    while !headers.ends_with(b"\r\n\r\n") {
+                        headers.push(stream.read_u8().await.unwrap());
+                    }
+                    let headers = String::from_utf8(headers).unwrap().to_ascii_lowercase();
+                    assert!(!headers.contains("referer:") && !headers.contains("authorization:"));
+                    let response = if hop < redirects {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: {location}\r\nConnection: close\r\n\r\n"
+                        )
+                    } else {
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ndone".to_owned()
+                    };
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                }
+            };
+            let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(server, download(&url, most))
+            })
+            .await
+            .unwrap();
+            if let Some(message) = failure {
+                assert!(result.unwrap_err().to_string().contains(message));
+            } else {
+                assert_eq!(result.unwrap(), b"done");
+            }
+        }
+    }
+
+    /// Only an address on this machine can lead a download back to it.
+    #[test]
+    fn a_remote_address_cannot_lead_to_this_machine() {
+        let url = |text: &str| reqwest::Url::parse(text).unwrap();
+        let remote = url("https://cdn.example.com/registry.json");
+        let local = url("http://127.0.0.1:8080/registry.json");
+        for (origin, next, allowed) in [
+            (&remote, "https://objects.example.com/build.tar.gz", true),
+            (&remote, "http://127.0.0.1:9000/build.tar.gz", false),
+            (&remote, "https://localhost/build.tar.gz", false),
+            (&remote, "https://[::1]/build.tar.gz", false),
+            (&local, "http://localhost:9000/build.tar.gz", true),
+            (&local, "https://objects.example.com/build.tar.gz", true),
+        ] {
+            let checked = check_reached_from(origin, &url(next));
+            assert_eq!(checked.is_ok(), allowed, "{origin} -> {next}");
+        }
+    }
 
     /// A cut-short 401 still classifies as an ended session, while other statuses keep the read error.
     #[test]

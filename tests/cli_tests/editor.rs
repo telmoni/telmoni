@@ -229,9 +229,9 @@ fn offered_model<'a>(models: &'a telmoni::acp::Offer, name: &str) -> &'a str {
 fn a_second_version_worker_receives_editor_servers_and_returns_grouped_models() {
     use support::{Step, expect, expect_all};
     let sandbox = Sandbox::new();
-    let path = added_agent(
+    install_stand_in(
         &sandbox,
-        &[
+        vec![
             expect(r#""protocolVersion":2"#),
             Step::Send(serde_json::json!({"jsonrpc":"2.0","id":1,"result":{
                 "protocolVersion":2, "info":{"name":"Fixture","version":"1"},
@@ -255,7 +255,7 @@ fn a_second_version_worker_receives_editor_servers_and_returns_grouped_models() 
             Step::UntilInputCloses,
         ],
     );
-    let (_editor, _selector, models) = AcpEditor::open(&sandbox, &path);
+    let (_editor, _selector, models) = AcpEditor::open(&sandbox, "");
     assert_eq!(models.current, offered_model(&models, "Small"));
 }
 

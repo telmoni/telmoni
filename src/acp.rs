@@ -29,7 +29,7 @@ pub(crate) const PLAN_LIMIT: &str = "_claude/rateLimit";
 
 use protocol::{ClientNotification, ClientRequest};
 pub use shared::asking::{PATIENCE, Patience, Said, SignIn, ask, ask_each};
-pub(crate) use shared::asking::unanswered;
+pub(crate) use shared::asking::{ask_programs, unanswered};
 use shared::group::{DONE, GroupSignal, LAST_WORDS, signal_group, spawned, watcher};
 pub use shared::group::{WATCH_COMMAND, watch};
 pub(crate) use shared::group::{end_group, own_group};

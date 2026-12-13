@@ -18,3 +18,6 @@ workarounds = ["ring", "rustls"]
 # As deny.toml's exception has it.
 [foldhash]
 accepted = ["Zlib"]
+
+[libbz2-rs-sys]
+accepted = ["bzip2-1.0.6"]

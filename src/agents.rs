@@ -1,8 +1,11 @@
 //! The coding agents on this machine that speak the Agent Client Protocol.
 //!
 //! Finding one reads directories and nothing else: no agent is started, no
-//! credential is opened and nothing is fetched.
+//! credential is opened and nothing is fetched. `install` fetches one.
 
+pub mod install;
+
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,15 +21,21 @@ use crate::transport::printable;
 pub struct Roots {
     /// The directories of `PATH`, in order.
     pub path: Vec<PathBuf>,
-    /// The folder Zed keeps the agents it installed in.
-    pub zed: Option<PathBuf>,
+    /// The folder `agent install` puts agents in.
+    pub installed: Option<PathBuf>,
+    /// The registry `agent install` reads.
+    pub registry: String,
 }
+
+/// The file in an installed agent's folder that says how it is started.
+const MANIFEST: &str = "agent.json";
 
 /// Where an agent was found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
     Path,
-    Zed,
+    /// Put in this CLI's folder by `agent install`.
+    Installed,
     /// Named by the person, with `agent add --command`.
     ByHand,
 }
@@ -36,7 +45,7 @@ impl Source {
     pub fn label(self) -> &'static str {
         match self {
             Self::Path => "PATH",
-            Self::Zed => "Zed",
+            Self::Installed => "registry",
             Self::ByHand => "you",
         }
     }
@@ -50,10 +59,17 @@ pub struct Agent {
     pub version: Option<String>,
     pub command: PathBuf,
     pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
     pub source: Source,
 }
 
 impl Agent {
+    pub(crate) fn program(&self) -> std::process::Command {
+        let mut program = std::process::Command::new(&self.command);
+        program.args(&self.args).envs(&self.env);
+        program
+    }
+
     /// The command that starts it, as a person would type it. ⚠ Its path and
     /// arguments come from files on disk, so each passes through `printable`.
     pub fn command_line(&self) -> String {
@@ -208,7 +224,7 @@ pub struct ByHand {
 
 /// Every agent found under `roots` or named in `by_hand`, one per id,
 /// ordered by id. What the person named wins, then one on `PATH`, their own
-/// install, then Zed's copy. One named by hand whose command is gone, or
+/// install, then one `agent install` put here. One named by hand whose command is gone, or
 /// that `agent add` would refuse, is not found.
 pub fn scan(roots: &Roots, by_hand: &[ByHand]) -> Vec<Agent> {
     let mut found: Vec<Agent> = by_hand
@@ -222,11 +238,12 @@ pub fn scan(roots: &Roots, by_hand: &[ByHand]) -> Vec<Agent> {
             version: None,
             command: agent.command.clone(),
             args: agent.args.clone(),
+            env: BTreeMap::new(),
             source: Source::ByHand,
         })
         .collect();
-    let zed = roots.zed.as_deref().map_or_default(in_zed);
-    for agent in on_path(&roots.path).into_iter().chain(zed) {
+    let installed = roots.installed.as_deref().map_or_default(installed_in);
+    for agent in on_path(&roots.path).into_iter().chain(installed) {
         if !found.iter().any(|known| known.id == agent.id) {
             found.push(agent);
         }
@@ -241,91 +258,84 @@ fn on_path(dirs: &[PathBuf]) -> Vec<Agent> {
         .filter_map(|known| {
             let command = dirs
                 .iter()
-                .map(|dir| dir.join(known.command))
-                .find(|path| is_executable(path))?;
+                .find_map(|dir| executable_in(dir, known.command))?;
             Some(Agent {
                 id: known.id.to_owned(),
                 name: known.name.to_owned(),
                 version: None,
                 command,
                 args: known.args.iter().map(|arg| (*arg).to_owned()).collect(),
+                env: BTreeMap::new(),
                 source: Source::Path,
             })
         })
         .collect()
 }
 
-/// The agents Zed has installed under `dir`, as its copy of the protocol's
-/// registry describes them. A registry that is missing or unreadable means
-/// none.
-fn in_zed(dir: &Path) -> Vec<Agent> {
-    let registry = dir.join("registry");
-    let Some(listed) = json(&registry.join("registry.json")) else {
-        debug!(dir = %dir.display(), "no agent registry from Zed");
+/// The agents `agent install` put under `dir`, as each one's manifest says
+/// it is started. One whose manifest is missing or unreadable is not found.
+fn installed_in(dir: &Path) -> Vec<Agent> {
+    if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         return Vec::new();
-    };
-    listed
-        .get("agents")
-        .and_then(Value::as_array)
+    }
+    let mut found: Vec<Agent> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
-        .filter_map(|entry| installed(&registry, entry))
-        .collect()
-}
-
-/// `entry` as an agent, if Zed has it installed. ⚠ The registry is a file
-/// Zed downloaded: nothing it names may lead outside `registry`.
-fn installed(registry: &Path, entry: &Value) -> Option<Agent> {
-    let id = text(entry, "id").filter(|id| is_slug(id))?;
-    let distribution = entry.get("distribution")?;
-    let (command, version, args) = distribution
-        .get("binary")
-        .and_then(|binary| unpacked(&registry.join(id), binary))
-        .or_else(|| {
-            let npx = distribution.get("npx")?;
-            from_npm(&registry.join("npx").join(id), npx)
-        })?;
-    Some(Agent {
-        id: id.to_owned(),
-        name: text(entry, "name").unwrap_or(id).to_owned(),
-        version,
-        command,
-        args,
-        source: Source::Zed,
-    })
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry
+                .file_name()
+                .to_str()
+                .filter(|id| install::registry_id(id))?
+                .to_owned();
+            let folder = entry.path();
+            let manifest_path = folder.join(MANIFEST);
+            if !entry.file_type().ok()?.is_dir()
+                || !manifest_path.symlink_metadata().ok()?.is_file()
+            {
+                return None;
+            }
+            let manifest = json(&manifest_path)?;
+            let version = text(&manifest, "version").filter(|v| install::is_part(v))?;
+            let relative = inside(text(&manifest, "command")?)?;
+            let kept = folder.join(version);
+            if !relative.starts_with(version) || !kept.symlink_metadata().ok()?.is_dir() {
+                return None;
+            }
+            let command = folder.join(relative);
+            let env = environment(&manifest)?;
+            let args = strings(&manifest)?;
+            (confined(&kept, &command) && is_executable(&command)).then(|| Agent {
+                name: text(&manifest, "name").unwrap_or(&id).to_owned(),
+                version: text(&manifest, "version").map(str::to_owned),
+                command,
+                args,
+                env,
+                source: Source::Installed,
+                id,
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.id.cmp(&b.id));
+    if found.is_empty() {
+        debug!(dir = %dir.display(), "no agents installed");
+    }
+    found
 }
 
 /// How an installed agent is started: its command, version and arguments.
 type Start = (PathBuf, Option<String>, Vec<String>);
 
-/// An agent Zed unpacked from an archive: `home` holds a folder per version.
-fn unpacked(home: &Path, binary: &Value) -> Option<Start> {
-    let build = binary.get(platform())?;
-    let command = inside(text(build, "cmd")?)?;
-    let newest = std::fs::read_dir(home)
-        .ok()?
-        .flatten()
-        .filter(|version| is_executable(&version.path().join(&command)))
-        .max_by_key(|version| version.metadata().and_then(|m| m.modified()).ok())?;
-    let version = newest
-        .file_name()
-        .to_str()
-        .and_then(|name| name.strip_prefix("v_"))
-        .and_then(|rest| rest.split('_').next())
-        .map(str::to_owned);
-    Some((newest.path().join(command), version, strings(build)))
-}
-
-/// An agent Zed installed from npm into `home`.
+/// The agent npm installed from the package `npx` names into `home`.
 fn from_npm(home: &Path, npx: &Value) -> Option<Start> {
     let package = text(npx, "package")?;
-    // The version follows the last `@`; a scope's leads the name.
-    let name = match package.rsplit_once('@') {
-        Some((name, _version)) if !name.is_empty() => name,
-        _ => package,
-    };
+    let name = package_name(package)?;
     let modules = home.join("node_modules");
-    let manifest = json(&modules.join(inside(name)?).join("package.json"))?;
+    let manifest_path = modules.join(name).join("package.json");
+    if !confined(home, &manifest_path) || !manifest_path.is_file() {
+        return None;
+    }
+    let manifest = json(&manifest_path)?;
     let short = name.rsplit('/').next()?;
     let bin = match manifest.get("bin")? {
         Value::Object(bins) if bins.contains_key(short) => short,
@@ -334,36 +344,168 @@ fn from_npm(home: &Path, npx: &Value) -> Option<Start> {
         Value::String(_) => short,
         _ => return None,
     };
-    let command = modules.join(".bin").join(inside(bin)?);
-    is_executable(&command).then(|| {
-        let version = text(&manifest, "version").map(str::to_owned);
-        (command, version, strings(npx))
-    })
+    if inside(bin)?.components().count() != 1 {
+        return None;
+    }
+    let command = executable_in(&modules.join(".bin"), bin)?;
+    let version = text(&manifest, "version").map(str::to_owned);
+    Some((command, version, strings(npx)?))
+}
+
+/// npm accepts local files and remote URLs as install specs; the registry names a package.
+fn package_name(spec: &str) -> Option<&str> {
+    let scoped = spec.strip_prefix('@');
+    let body = scoped.unwrap_or(spec);
+    let (name, version) = body
+        .split_once('@')
+        .map_or((body, None), |(name, v)| (name, Some(v)));
+    let valid_part = |s: &str| {
+        s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    };
+    let archive = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        [".tgz", ".tar.gz", ".tar"]
+            .iter()
+            .any(|ext| s.ends_with(ext))
+    };
+    if version.is_none() && archive(name) {
+        return None;
+    }
+    if let Some(v) = version
+        && v != "*"
+        && (archive(v)
+            || !v
+                .trim_start_matches(['~', '^'])
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            || !v
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".+-_~^*".contains(&b)))
+    {
+        return None;
+    }
+    if scoped.is_some() {
+        let (scope, pkg) = name.split_once('/')?;
+        (valid_part(scope) && valid_part(pkg)).then_some(())?;
+        spec.get(..name.len() + 1)
+    } else {
+        valid_part(name).then_some(name)
+    }
+}
+
+fn environment(entry: &Value) -> Option<BTreeMap<String, String>> {
+    let Some(env) = entry.get("env") else {
+        return Some(BTreeMap::new());
+    };
+    env.as_object()?
+        .iter()
+        .map(|(k, v)| {
+            let v = v.as_str()?;
+            (!k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0'))
+                .then(|| (k.clone(), v.to_owned()))
+        })
+        .collect()
+}
+
+pub(crate) fn executable_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        ["exe", "com", "cmd", "bat"]
+            .iter()
+            .map(|ext| dir.join(format!("{name}.{ext}")))
+            .find(|path| is_executable(path))
+    }
+    #[cfg(not(windows))]
+    {
+        let path = dir.join(name);
+        is_executable(&path).then_some(path)
+    }
+}
+
+const MANIFEST_MOST: usize = 8 << 20;
+
+/// A file can grow after its size is checked.
+fn manifest_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    anyhow::ensure!(
+        meta.is_file() && meta.len() <= MANIFEST_MOST as u64,
+        "invalid installation record"
+    );
+    let mut bytes = Vec::new();
+    file.take(MANIFEST_MOST as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() <= MANIFEST_MOST,
+        "the installation record exceeds its size limit"
+    );
+    Ok(bytes)
 }
 
 /// The file at `path` as JSON, if it is there and parses.
 fn json(path: &Path) -> Option<Value> {
-    let contents = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&contents).ok()
+    serde_json::from_slice(&manifest_bytes(path).ok()?).ok()
+}
+
+/// Internal links are used by npm; their final targets must belong to this installation.
+fn confined(root: &Path, path: &Path) -> bool {
+    root.canonicalize()
+        .is_ok_and(|root| path.canonicalize().is_ok_and(|p| p.starts_with(root)))
 }
 
 /// `relative` as a path that stays inside the folder it is joined to.
 fn inside(relative: &str) -> Option<PathBuf> {
+    if relative.contains(['\0', ':']) || relative.chars().any(char::is_control) {
+        return None;
+    }
     let path = Path::new(relative.strip_prefix("./").unwrap_or(relative));
-    let stays = path
-        .components()
-        .all(|part| matches!(part, Component::Normal(_)));
+    let stays = path.components().all(|part| match part {
+        Component::Normal(name) => name.to_str().is_some_and(plain_name),
+        _ => false,
+    });
     (stays && !path.as_os_str().is_empty()).then(|| path.to_owned())
 }
 
-/// The `args` of a registry entry's build.
-fn strings(build: &Value) -> Vec<String> {
-    build
-        .get("args")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item.as_str().map(str::to_owned))
+/// Windows device names, streams and trailing dots can alias another file.
+fn plain_name(name: &str) -> bool {
+    if name.ends_with(['.', ' ']) || name.contains(['\\', '/', ':']) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !(stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        }))
+}
+
+/// The `args` of a registry entry's build, or of a manifest.
+fn strings(entry: &Value) -> Option<Vec<String>> {
+    let Some(args) = entry.get("args") else {
+        return Some(Vec::new());
+    };
+    args.as_array()?
+        .iter()
+        .map(|arg| {
+            arg.as_str()
+                .filter(|s| !s.contains('\0'))
+                .map(str::to_owned)
+        })
         .collect()
 }
 
@@ -385,7 +527,16 @@ pub(crate) fn is_executable(path: &Path) -> bool {
         use std::os::unix::fs::PermissionsExt;
         metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        metadata.is_file()
+            && path.extension().and_then(|s| s.to_str()).is_some_and(|s| {
+                ["exe", "com", "cmd", "bat"]
+                    .iter()
+                    .any(|ext| ext.eq_ignore_ascii_case(s))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         metadata.is_file()
     }
@@ -402,6 +553,34 @@ mod tests {
         assert_eq!(sign_in_with("codex-acp"), Some("codex login"));
         assert_eq!(sign_in_with("gemini"), None);
         assert_eq!(sign_in_with("mine"), None);
+    }
+
+    /// Registry npm specs select packages without reaching other source types.
+    #[test]
+    fn npm_specs_select_only_registry_packages() {
+        for (spec, name) in [
+            ("fixture", "fixture"),
+            ("@scope/fixture", "@scope/fixture"),
+            ("@scope/fixture@1.2.3", "@scope/fixture"),
+            ("fixture@next", "fixture"),
+            ("fixture@^1.2", "fixture"),
+        ] {
+            assert_eq!(package_name(spec), Some(name));
+        }
+        for spec in [
+            "file:thing",
+            "./fixture",
+            "owner/repo",
+            "https://example.com/a.tgz",
+            "pkg@git+https://example.com/pkg",
+            "pkg@..",
+            "--global",
+            "pkg@",
+            "pkg.tgz",
+            "pkg@some.tgz",
+        ] {
+            assert_eq!(package_name(spec), None);
+        }
     }
 
     /// Of a package's commands the first by name is started, however its file orders them.

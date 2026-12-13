@@ -500,16 +500,10 @@ fn started(found: Option<&crate::agents::Agent>, slot: usize, edge: &Edge<'_>) -
         bail!(GONE);
     };
     let sender = edge.sender.clone();
-    Agent::start(
-        &found.command,
-        &found.args,
-        edge.cwd,
-        edge.binary,
-        move |message| {
-            // The chat has ended when nothing receives.
-            let _ = sender.send(Event::Agent(slot, message));
-        },
-    )
+    Agent::launch(found.program(), edge.cwd, edge.binary, move |message| {
+        // The chat has ended when nothing receives.
+        let _ = sender.send(Event::Agent(slot, message));
+    })
 }
 
 /// A new chat's lock, taken before its record is made: none for a chat
@@ -531,14 +525,13 @@ fn run_begun(
     start: crate::chat::runs::Start,
     edge: &Edge<'_>,
 ) -> crate::chat::runs::Worker {
-    let command = found.command.clone();
-    let args = found.args.clone();
+    let command = found.program();
     let watch = edge.binary.map(Path::to_owned);
     crate::chat::runs::Worker::start(
         start,
         edge.sender.clone(),
         move |tree, within, _cancelled, sink| {
-            Agent::apart(&command, &args, (tree, within), watch.as_deref(), sink)
+            Agent::apart_program(command, (tree, within), watch.as_deref(), sink)
         },
         crate::acp::checkout_view,
     )
@@ -629,13 +622,12 @@ pub(crate) fn reviewer(
     question: String,
     sender: Sender<Event>,
 ) -> crate::chat::reviews::Worker {
-    let (command, args) = (found.command.clone(), found.args.clone());
+    let command = found.program();
     let (cwd, watch) = (cwd.to_owned(), binary.map(Path::to_owned));
     let git_environment = git_environment.to_vec();
     crate::chat::reviews::Worker::start(number, question, sender, move |cancelled, sink| {
-        Agent::review(
-            &command,
-            &args,
+        Agent::review_program(
+            command,
             &cwd,
             watch.as_deref(),
             &git_environment,

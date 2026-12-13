@@ -81,6 +81,14 @@ rustyline = { version = "19", default-features = false }
 agent-client-protocol = { version = "=5.8.0", features = ["unstable_session_options", "unstable_end_turn_token_usage", "unstable_protocol_v2"] }
 # The channels between the chat's threads and the SDK's connection.
 futures = { version = "0.3", default-features = false, features = ["std"] }
+# `agent install`: checks a download against the registry's SHA-256 and
+# unpacks it, a `.tar.gz`, `.tar.bz2` or `.zip` (`src/agents/install.rs`).
+# `ring` is rustls's already.
+ring = "0.17"
+flate2 = "1"
+bzip2 = "0.6"
+tar = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 # The macOS Keychain, where a Mac keeps the saved login (`src/auth/storage.rs`).
 [target.'cfg(target_os = "macos")'.dependencies]

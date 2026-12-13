@@ -126,11 +126,17 @@ fn stderr(out: &Output) -> String {
 
 /// A platform of the test's own on this machine: it answers one request a
 /// connection from `answers`, in order, and hands back what it was sent.
-fn platform(answers: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+fn platform(
+    answers: Vec<(u16, impl Into<String>)>,
+) -> (String, std::thread::JoinHandle<Vec<String>>) {
     use std::io::{BufRead, BufReader, Read, Write};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let answers: Vec<_> = answers
+        .into_iter()
+        .map(|(status, body)| (status, body.into()))
+        .collect();
     let served = std::thread::spawn(move || {
         let mut requests = Vec::new();
         for (status, body) in answers {
@@ -174,6 +180,61 @@ fn added_agent(sandbox: &Sandbox, steps: &[support::Step]) -> String {
     let added = sandbox.run(&["agent", "add", "opencode"], &[("PATH", &path)]);
     assert!(added.status.success(), "{}", stderr(&added));
     path
+}
+
+/// Install a real registry entry backed by the suite's stand-in and loopback listeners.
+#[cfg(unix)]
+fn install_stand_in(sandbox: &Sandbox, mut steps: Vec<support::Step>) {
+    use telmoni::agents::Roots;
+    use telmoni::agents::install::registry as read_registry;
+    use telmoni::commands::agent::install_listed;
+
+    let program = sandbox.root.join("fixture");
+    steps.insert(
+        0,
+        support::shell(r#"[ "$TELMONI_AGENT_TEST" = ready ] && [ "$NO_BROWSER" = 1 ] || exit 18"#),
+    );
+    support::plant_agent(&program, &steps);
+    let script = std::fs::read_to_string(program).unwrap();
+    let sum = ring::digest::digest(&ring::digest::SHA256, script.as_bytes())
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let (archive, build) = platform(vec![(200, script)]);
+    let target = format!(
+        "{}-{}",
+        if cfg!(target_os = "macos") {
+            "darwin"
+        } else {
+            std::env::consts::OS
+        },
+        std::env::consts::ARCH
+    );
+    let entry = serde_json::json!({"agents":[{
+        "id":"opencode", "name":"Fixture", "version":"1.0.0",
+        "distribution":{"binary":{target:{"archive":archive, "sha256":sum, "cmd":"worker", "env":{"TELMONI_AGENT_TEST":"ready","NO_BROWSER":"0"}}}}
+    }]});
+    let (registry, catalog) = platform(vec![(200, entry.to_string())]);
+    let roots = Roots {
+        installed: Some(sandbox.telmoni_dir().join("agents")),
+        registry,
+        ..Roots::default()
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let config = sandbox.telmoni_dir().join("config.json");
+    let said = runtime
+        .block_on(async {
+            let offered = read_registry(&roots.registry).await?;
+            install_listed(&offered, "opencode", &roots, &config).await
+        })
+        .unwrap();
+    assert_eq!(said, ["✓ Installed opencode 1.0.0 (Fixture), and added it"]);
+    assert_eq!(catalog.join().unwrap().len(), 1);
+    assert_eq!(build.join().unwrap().len(), 1);
 }
 
 /// A stand-in that answers `hello` with `hi there`, once.

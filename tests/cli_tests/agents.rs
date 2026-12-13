@@ -11,10 +11,7 @@ fn plant_executable(path: &std::path::Path) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-// `agent scan` finds an agent on PATH, one Zed unpacked and one Zed took from
-// npm, and nothing the registry lists but Zed never installed or that leads
-// outside its folder; add, list and remove keep the chosen ids in config.json
-// beside the other settings.
+/// Scan resolves valid fixtures and added IDs survive other config edits.
 #[cfg(unix)]
 #[test]
 fn agent_commands_find_add_list_and_remove() {
@@ -24,55 +21,34 @@ fn agent_commands_find_add_list_and_remove() {
     plant_executable(&bin.join("grok"));
     let path = bin.to_str().unwrap();
 
-    let data = if cfg!(target_os = "macos") {
-        sandbox
-            .home()
-            .join("Library")
-            .join("Application Support")
-            .join("Zed")
-    } else {
-        sandbox.home().join(".local").join("share").join("zed")
+    let installed = sandbox.telmoni_dir().join("agents");
+    let manifest = |id: &str, name: &str, version: &str, command: &str| {
+        std::fs::create_dir_all(installed.join(id)).unwrap();
+        let manifest = serde_json::json!({
+            "name": name, "version": version, "command": command, "args": [],
+        });
+        std::fs::write(installed.join(id).join("agent.json"), manifest.to_string()).unwrap();
     };
-    let registry = data.join("external_agents").join("registry");
-    let build = serde_json::json!({ "cmd": "./claude-agent-acp" });
-    let escape = serde_json::json!({ "cmd": "../../outside" });
-    let platforms = |build: &serde_json::Value| {
-        [
-            "darwin-aarch64",
-            "darwin-x86_64",
-            "linux-aarch64",
-            "linux-x86_64",
-        ]
-        .into_iter()
-        .map(|platform| (platform.to_owned(), build.clone()))
-        .collect::<serde_json::Map<_, _>>()
-    };
-    let listed = serde_json::json!({ "agents": [
-        { "id": "claude-acp", "name": "Claude Agent",
-          "distribution": { "binary": platforms(&build) } },
-        { "id": "codex-acp", "name": "Codex",
-          "distribution": { "npx": { "package": "@agentclientprotocol/codex-acp@2.13.0" } } },
-        { "id": "goose", "name": "goose",
-          "distribution": { "binary": platforms(&serde_json::json!({ "cmd": "./goose" })) } },
-        { "id": "escape", "name": "Escape",
-          "distribution": { "binary": platforms(&escape) } },
-        { "id": "../outside", "name": "Bad id",
-          "distribution": { "binary": platforms(&build) } },
-    ]});
-    std::fs::create_dir_all(&registry).unwrap();
-    std::fs::write(registry.join("registry.json"), listed.to_string()).unwrap();
-    plant_executable(&registry.join("claude-acp/v_0.114.0_aa_bb/claude-agent-acp"));
-    plant_executable(&registry.join("outside"));
-    plant_executable(&registry.join("escape/v_1.0.0_aa_bb/placeholder"));
-    let modules = registry.join("npx/codex-acp/node_modules");
+    manifest(
+        "claude-acp",
+        "Claude Agent",
+        "0.114.0",
+        "0.114.0/claude-agent-acp",
+    );
+    plant_executable(&installed.join("claude-acp/0.114.0/claude-agent-acp"));
+    manifest(
+        "codex-acp",
+        "Codex",
+        "2.13.0",
+        "2.13.0/node_modules/.bin/codex-acp",
+    );
+    let modules = installed.join("codex-acp/2.13.0/node_modules");
     plant_executable(&modules.join(".bin/codex-acp"));
-    let package = modules.join("@agentclientprotocol/codex-acp");
-    std::fs::create_dir_all(&package).unwrap();
-    std::fs::write(
-        package.join("package.json"),
-        r#"{"version":"2.13.0","bin":{"codex-acp":"dist/index.js"}}"#,
-    )
-    .unwrap();
+    manifest("escape", "Escape", "1.0.0", "../../outside");
+    plant_executable(&sandbox.telmoni_dir().join("outside"));
+    manifest("Bad_Id", "Bad id", "1.0.0", "1.0.0/bad");
+    plant_executable(&installed.join("Bad_Id/1.0.0/bad"));
+    plant_executable(&installed.join("goose/1.0.0/goose"));
 
     let scan = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
     assert!(scan.status.success(), "{}", stderr(&scan));
@@ -83,15 +59,15 @@ fn agent_commands_find_add_list_and_remove() {
         .collect();
     assert_eq!(rows.len(), 4, "{found}");
     assert!(
-        rows[0].starts_with("  claude-acp  Claude Agent  0.114.0  -  Zed  "),
+        rows[0].starts_with("  claude-acp  Claude Agent  0.114.0  -  registry  "),
         "{found}"
     );
     assert!(
-        rows[0].ends_with("/claude-acp/v_0.114.0_aa_bb/claude-agent-acp"),
+        rows[0].ends_with("/agents/claude-acp/0.114.0/claude-agent-acp"),
         "{found}"
     );
     assert!(
-        rows[1].starts_with("  codex-acp   Codex         2.13.0   -  Zed  "),
+        rows[1].starts_with("  codex-acp   Codex         2.13.0   -  registry  "),
         "{found}"
     );
     assert!(
@@ -136,14 +112,14 @@ fn agent_commands_find_add_list_and_remove() {
 
     let rescan = stdout(&sandbox.run(&["agent", "scan"], &[("PATH", path)]));
     assert!(
-        rescan.contains("  codex-acp   Codex         2.13.0   added  Zed  "),
+        rescan.contains("  codex-acp   Codex         2.13.0   added  registry  "),
         "{rescan}"
     );
 
     // Listed with nothing to find it by, the agent is named as gone.
     let list = stdout(&sandbox.run(&["agent", "list"], &[("PATH", path)]));
     assert!(
-        list.contains("  codex-acp  Codex  2.13.0  not usable  Zed  ")
+        list.contains("  codex-acp  Codex  2.13.0  not usable  registry  ")
             && list.contains("the agent stopped before it answered"),
         "{list}"
     );
@@ -164,6 +140,42 @@ fn agent_commands_find_add_list_and_remove() {
     assert!(saved.get("agents").is_none(), "{saved}");
     let empty = stdout(&sandbox.run(&["agent", "list"], &[]));
     assert!(empty.starts_with("No agents added."), "{empty}");
+}
+
+/// Chat uses the installed worker, and explicit and PATH choices override that copy in order.
+#[cfg(unix)]
+#[test]
+fn a_registry_install_is_added_and_respects_discovery_order() {
+    let sandbox = Sandbox::new();
+    install_stand_in(&sandbox, hello_agent());
+    let chat = typed(&sandbox, &["chat"], "", b"hello\n");
+    assert!(chat.status.success(), "{}", stderr(&chat));
+    assert_eq!(stdout(&chat), "Fake 1.0\nhi there\n");
+
+    let bin = sandbox.root.join("bin");
+    plant_executable(&bin.join("opencode"));
+    let path = bin.to_str().unwrap();
+    let from_path = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
+    assert!(stdout(&from_path).contains("added  PATH"));
+    let custom = sandbox.root.join("custom");
+    plant_executable(&custom);
+    let added = sandbox.run(
+        &[
+            "agent",
+            "add",
+            "opencode",
+            "--command",
+            custom.to_str().unwrap(),
+        ],
+        &[("PATH", path)],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let by_hand = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
+    assert!(stdout(&by_hand).contains("added  you"));
+    std::fs::remove_file(custom).unwrap();
+    std::fs::remove_file(bin.join("opencode")).unwrap();
+    let installed = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
+    assert!(stdout(&installed).contains("added  registry"));
 }
 
 // An agent no scan finds is added by naming its command: it is listed as

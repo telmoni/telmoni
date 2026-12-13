@@ -21,9 +21,9 @@ use telmoni::transport::ReqwestTransport;
     name = "telmoni",
     version,
     about = "Work with your coding agents in one conversation",
-    long_about = "Work with your installed coding agents in one conversation, in the terminal or in Zed.\n\n\
-                  Find agents with `telmoni agent scan`, choose one with `telmoni agent add <ID>`, \
-                  then run `telmoni` in your project folder to start chatting. Your agents use their \
+    long_about = "Work with your installed coding agents in one conversation, in the terminal or in an ACP editor.\n\n\
+                  Find agents with `telmoni agent scan`, choose one with `telmoni agent add <ID>` \
+                  or install one from the ACP registry with `telmoni agent install <ID>`, then run `telmoni` in your project folder to start chatting. Your agents use their \
                   existing sign-ins."
 )]
 struct Cli {
@@ -43,7 +43,7 @@ enum Cmd {
     /// Find the coding agents on this machine, and choose the ones to use.
     Agent(agent::AgentArgs),
 
-    /// Connect Zed or another ACP editor to your coding agents.
+    /// Connect an ACP editor to your coding agents.
     ///
     /// The editor starts this command over standard input and output. Each thread gets its own chat.
     Acp,
@@ -232,7 +232,7 @@ async fn editor_served(
     chat::acp(
         std::io::stdin(),
         std::io::stdout(),
-        agent_roots(),
+        agent_roots(telmoni_dir),
         config,
         std::env::current_exe().ok(),
         (telmoni_dir.join(CHATS), telmoni_dir.join(MEMORIES)),
@@ -285,12 +285,15 @@ async fn command(
         }
         Cmd::Workspaces => workspaces::execute(transport, store, config).await,
         Cmd::Config(args) => config_cmd::execute(args, config_path),
-        Cmd::Agent(args) => agent::execute(
-            args,
-            &agent_roots(),
-            config_path,
-            std::env::current_exe().ok().as_deref(),
-        ),
+        Cmd::Agent(args) => {
+            agent::execute(
+                args,
+                &agent_roots(telmoni_dir),
+                config_path,
+                std::env::current_exe().ok().as_deref(),
+            )
+            .await
+        }
         Cmd::Chat(args) => chat_here(Opened::New(args), config, telmoni_dir, at_terminal, colour),
         Cmd::Resume(args) => chat_here(
             Opened::Again(args),
@@ -357,9 +360,14 @@ fn chat_here(
         memories: Some(telmoni_dir.join(MEMORIES)),
     };
     match opened {
-        Opened::New(args) => chat::execute(args, &agent_roots(), config, edge),
-        Opened::Again(args) => chat::resume(args, &agent_roots(), config, edge),
-        Opened::Begun(_) => chat::execute(chat::ChatArgs::default(), &agent_roots(), config, edge),
+        Opened::New(args) => chat::execute(args, &agent_roots(telmoni_dir), config, edge),
+        Opened::Again(args) => chat::resume(args, &agent_roots(telmoni_dir), config, edge),
+        Opened::Begun(_) => chat::execute(
+            chat::ChatArgs::default(),
+            &agent_roots(telmoni_dir),
+            config,
+            edge,
+        ),
     }
 }
 
@@ -371,6 +379,9 @@ const EVALUATIONS: &str = "evaluations.jsonl";
 
 /// The file this machine's memories are recorded in, beside the chats.
 const MEMORIES: &str = "memories.jsonl";
+
+/// The folder `agent install` puts agents in, beside the chats.
+const AGENTS: &str = "agents";
 
 /// `telmoni eval`: an evaluation begun in a new chat in the working
 /// directory, or this folder's record of them.
@@ -425,7 +436,7 @@ fn check_here(
         git_environment: git_environment(),
         memories: Some(telmoni_dir.join(MEMORIES)),
     };
-    check::execute(args, &agent_roots(), config, edge)
+    check::execute(args, &agent_roots(telmoni_dir), config, edge)
 }
 
 /// Sends each line of standard input to `typed`, then that it ended, from
@@ -513,22 +524,17 @@ fn interrupts(
 }
 
 /// Where `agent` looks: the absolute directories of `PATH`, so a checkout
-/// the CLI runs in cannot plant an agent, and Zed's folder of installed ones.
-fn agent_roots() -> Roots {
-    let zed = if cfg!(target_os = "macos") {
-        "Zed"
-    } else {
-        "zed"
-    };
+/// the CLI runs in cannot plant an agent, and the folder `agent install`
+/// puts agents in.
+fn agent_roots(telmoni_dir: &std::path::Path) -> Roots {
     Roots {
         path: std::env::var_os("PATH").map_or_default(|path| {
             std::env::split_paths(&path)
                 .filter(|dir| dir.is_absolute())
                 .collect()
         }),
-        zed: dirs::data_dir()
-            .filter(|dir| dir.is_absolute())
-            .map(|dir| dir.join(zed).join("external_agents")),
+        installed: Some(telmoni_dir.join(AGENTS)),
+        registry: telmoni::agents::install::REGISTRY.to_owned(),
     }
 }
 
