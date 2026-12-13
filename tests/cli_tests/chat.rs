@@ -114,6 +114,17 @@ fn chat_ends_when_its_agent_dies() {
     );
 }
 
+/// A watcher needs no runtime threads even under a restrictive runtime configuration.
+#[cfg(unix)]
+#[test]
+fn the_watcher_runs_without_a_tokio_runtime() {
+    let out = Sandbox::new().run(
+        &["__watch", &u32::MAX.to_string()],
+        &[("TOKIO_WORKER_THREADS", "0")],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
 // A CLI killed outright leaves no agent behind: the process watching for it
 // ends the agent's whole group, a child the agent started included, so the
 // FIFO that child held open reads as ended.

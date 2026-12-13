@@ -272,7 +272,16 @@ impl Agent {
         let mut child = spawned(&mut start)
             .with_context(|| format!("starting {}", Path::new(start.get_program()).display()))?;
         let group = child.id();
-        let watch = watch.and_then(|binary| watcher(binary, group));
+        let watch = watch
+            .map(|binary| watcher(binary, group))
+            .transpose()
+            .inspect_err(|_| {
+                // The worker may already have started children before its watcher failed.
+                signal_group(group, GroupSignal::Kill);
+                let _ = child.kill();
+                let _ = child.wait();
+            })
+            .context("starting the agent's watcher")?;
         let stdin = child.stdin.take().context("the agent has no input")?;
         let stdout = child.stdout.take().context("the agent has no output")?;
         let sink: Sink = Arc::new(sink);
@@ -291,8 +300,9 @@ impl Agent {
                 .read_until(b'\n', &mut line)
                 .is_ok_and(|read| read > 0)
             {
-                let text = String::from_utf8_lossy(&line);
-                if is_message(&text) {
+                if let Ok(text) = std::str::from_utf8(&line)
+                    && is_message(text)
+                {
                     if lines.unbounded_send(text.trim_end().to_owned()).is_err() {
                         break;
                     }

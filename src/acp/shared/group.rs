@@ -5,8 +5,6 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use tracing::debug;
-
 use crate::acp::GRACE;
 
 /// How long an agent that has exited is given for its last lines to be read.
@@ -62,7 +60,7 @@ pub(crate) fn end_group(group: u32) {
 /// The hidden command `main` gives the watching process.
 pub const WATCH_COMMAND: &str = "__watch";
 
-pub(in crate::acp) fn watcher(binary: &Path, group: u32) -> Option<Child> {
+pub(in crate::acp) fn watcher(binary: &Path, group: u32) -> std::io::Result<Child> {
     let mut start = Command::new(binary);
     start
         .arg(WATCH_COMMAND)
@@ -72,13 +70,7 @@ pub(in crate::acp) fn watcher(binary: &Path, group: u32) -> Option<Child> {
         .stderr(Stdio::null());
     // A group of its own, so what ends this process's group leaves it to act.
     own_group(&mut start);
-    match start.spawn() {
-        Ok(child) => Some(child),
-        Err(err) => {
-            debug!("no watching process for the agent: {err}");
-            None
-        }
-    }
+    spawned(&mut start)
 }
 
 /// Starts what `command` starts in a process group of its own, which

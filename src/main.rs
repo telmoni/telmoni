@@ -92,18 +92,20 @@ enum Cmd {
     Watch { group: u32 },
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let cli = Cli::parse();
     let cmd = cli.cmd.unwrap_or(Cmd::Chat(chat::ChatArgs::default()));
-    // Before anything that can fail: it is all that stands between a killed
-    // CLI and an agent left running.
+    // A watcher must work even when there are no threads left for a runtime.
     if let Cmd::Watch { group } = cmd {
         acp::watch(group, std::io::stdin());
         return;
     }
+    run(cmd, cli.verbose);
+}
 
-    let colour = logging(cli.verbose);
+#[tokio::main]
+async fn run(cmd: Cmd, verbose: bool) {
+    let colour = logging(verbose);
     let telmoni_dir = config_dir();
     let config_path = telmoni_dir.join("config.json");
 
@@ -216,7 +218,7 @@ async fn editor_served(
         std::io::stdout(),
         agent_roots(telmoni_dir),
         config,
-        std::env::current_exe().ok(),
+        Some(std::env::current_exe()?),
         (telmoni_dir.join(CHATS), telmoni_dir.join(MEMORIES)),
         git_environment(),
     )
@@ -272,11 +274,14 @@ async fn command(cmd: Cmd, here: &Here<'_>) -> anyhow::Result<i32> {
         Cmd::Workspaces => workspaces::execute(&transport()?, &store(), config).await,
         Cmd::Config(args) => config_cmd::execute(args, config_path),
         Cmd::Agent(args) => {
+            let watch = matches!(args.command, agent::AgentCommand::List(_))
+                .then(std::env::current_exe)
+                .transpose()?;
             agent::execute(
                 args,
                 &agent_roots(telmoni_dir),
                 config_path,
-                std::env::current_exe().ok().as_deref(),
+                watch.as_deref(),
             )
             .await
         }
@@ -308,7 +313,7 @@ fn chat_here(
     colour: bool,
 ) -> anyhow::Result<()> {
     let cwd = std::env::current_dir()?;
-    let binary = std::env::current_exe().ok();
+    let binary = std::env::current_exe()?;
     let (sender, events) = std::sync::mpsc::channel();
     let edit = cfg!(unix)
         && at_terminal
@@ -336,7 +341,7 @@ fn chat_here(
         editor_active: edit.then_some(editor_active),
         git_environment: git_environment(),
         cwd: &cwd,
-        binary: binary.as_deref(),
+        binary: Some(&binary),
         sender,
         events,
         at_terminal,
@@ -405,14 +410,14 @@ fn check_here(
     at_terminal: bool,
 ) -> anyhow::Result<check::Outcome> {
     let cwd = std::env::current_dir()?;
-    let binary = std::env::current_exe().ok();
+    let binary = std::env::current_exe()?;
     let (sender, events) = std::sync::mpsc::channel();
     let editing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     interrupts(sender.clone(), editing)?;
     typed_lines(sender.clone());
     let edge = check::Edge {
         cwd: &cwd,
-        binary: binary.as_deref(),
+        binary: Some(&binary),
         sender,
         events,
         at_terminal,

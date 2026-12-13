@@ -10,6 +10,20 @@ fn stopping_an_agent_ends_what_it_started() {
     proves_stopped(|held_open| Step::HoldOpen(held_open.to_owned()));
 }
 
+/// A missing watcher must not leave a worker running without supervision.
+#[test]
+fn an_agent_cannot_start_with_a_missing_watcher() {
+    let dir = scratch();
+    let script = dir.join("agent");
+    plant_agent(&script, &[Step::UntilInputCloses]);
+    let started = Agent::start(&script, &[], &dir, Some(&dir.join("missing")), |_| {});
+    let Err(error) = started else {
+        panic!("started an unsupervised worker");
+    };
+    assert!(error.to_string().contains("watcher"), "{error}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// Starts a stand-in whose child, started by `holding`, holds the FIFO it is
 /// given open, then stops the agent: the FIFO's end, read, proves the child
 /// was ended, since nothing else ends it.
@@ -308,10 +322,14 @@ fn an_agent_that_closes_its_output_ends_the_chat() {
 // A line from the agent that is not text is skipped, and the chat goes on.
 #[test]
 fn a_line_that_is_not_text_is_skipped() {
+    let Step::Send(message) = chunk("bad") else {
+        unreachable!();
+    };
     let mut steps = opening();
     steps.extend([
         prompt("go"),
         shell(r"printf '\377\376\n'"),
+        shell(&format!("printf '{message}\\n'").replace("bad", r"bad\377")),
         chunk("fine"),
         done(3, "end_turn"),
         Step::UntilInputCloses,
@@ -319,6 +337,31 @@ fn a_line_that_is_not_text_is_skipped() {
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
     assert_eq!(drawn, "Fake 1.0\nfine\n");
+}
+
+/// A broken write must end the connection even while the agent keeps stdout open.
+#[test]
+fn an_agent_that_only_closes_its_input_is_noticed_on_the_next_write() {
+    let dir = scratch();
+    let wait = dir.join("wait");
+    support::fifo(&wait);
+    let mut steps = opening();
+    let opened = steps.pop().unwrap();
+    steps.extend([
+        shell("exec 0<&-"),
+        opened,
+        shell(&format!("read -r line <'{}'", wait.display())),
+    ]);
+    let (mut agent, events) = stand_in(&dir, &steps);
+    let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+    for request in [acp::initialize(), acp::new_session(&dir)] {
+        let sent = agent.request(request).unwrap();
+        assert!(matches!(next(), Incoming::Response { id, result: Ok(_) } if id == sent));
+    }
+    agent.request(acp::prompt("s1", ["go"])).unwrap();
+    assert_eq!(next(), Incoming::Closed);
+    agent.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // A permission request is named by the command it would run, known from the
