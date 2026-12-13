@@ -211,7 +211,7 @@ pub fn run(
     terminal: Option<Terminal<'_>>,
     place: Place<'_>,
 ) -> Result<()> {
-    let (mut chat, unrecorded) = Chat::new(place, events);
+    let (mut chat, unrecorded) = Chat::new(place, events, terminal.is_none());
     let mut terminal = terminal;
     // A line can be typed, and so name something, while the first agent starts.
     if let Some(names) = terminal.as_mut().and_then(|at| at.names.as_mut()) {
@@ -427,6 +427,15 @@ impl Chat<'_> {
         let typed = matches!(event, Event::Edited(..));
         match event {
             Event::Edited(_, source) if source != question.map(|(shown, _)| shown) => {}
+            // A scripted quit waits its turn, but no later line can answer or run a command.
+            Event::Line(line) if self.scripted && (self.input_closed || quits(&line)) => {
+                if !self.input_closed {
+                    self.input_ended(turn.as_mut())?;
+                }
+                if !line.trim().is_empty() {
+                    self.held.push_back((line, false));
+                }
+            }
             Event::Line(line) | Event::Edited(line, _)
                 if self.control_runs(screen, turn.as_ref(), &line)? => {}
             Event::Line(line) | Event::Edited(line, _)
@@ -958,6 +967,7 @@ struct Chat<'a> {
     events: &'a Receiver<Event>,
     /// Lines typed while an agent was busy, sent in order when none is.
     held: VecDeque<(String, bool)>,
+    scripted: bool,
     input_closed: bool,
     /// Whether a turn was given up at its deadline.
     expired: bool,
@@ -985,7 +995,11 @@ struct Chat<'a> {
 }
 
 impl<'a> Chat<'a> {
-    fn new(place: Place<'a>, events: &'a Receiver<Event>) -> (Self, Option<String>) {
+    fn new(
+        place: Place<'a>,
+        events: &'a Receiver<Event>,
+        scripted: bool,
+    ) -> (Self, Option<String>) {
         let (mut record, unrecorded) = Record::open(place.record.as_deref(), place.cwd);
         let files = std::mem::take(&mut record.files).kept_in(place.files.clone(), place.cwd);
         let chat = Self {
@@ -1004,6 +1018,7 @@ impl<'a> Chat<'a> {
             deferred_updates: VecDeque::new(),
             events,
             held: VecDeque::new(),
+            scripted,
             input_closed: false,
             expired: false,
             expired_handoff: None,
@@ -1088,6 +1103,9 @@ impl Chat<'_> {
                 Ok(Event::EditorPermission(..) | Event::Agent(..)) => {}
                 Ok(Event::InputError(why)) => bail!("terminal input: {why}"),
                 Ok(Event::Line(line)) if !line.trim().is_empty() => {
+                    if self.scripted && quits(&line) {
+                        self.input_ended(None)?;
+                    }
                     self.held.push_back((line, false));
                 }
                 Ok(Event::Edited(line, None)) if !line.trim().is_empty() => {

@@ -711,7 +711,7 @@ fn acp_keeps_concurrent_editor_sessions_and_their_records_separate() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     let sandbox = Sandbox::new();
-    let path = added_agent(&sandbox, &editor_agent("Primary"));
+    let path = two_editor_agents(&sandbox);
     let mut child = Ended(
         sandbox
             .command(&["acp"], &[("PATH", &path)])
@@ -794,6 +794,31 @@ fn acp_keeps_concurrent_editor_sessions_and_their_records_separate() {
             break;
         }
     }
+    // Cancelling a switch in the other thread must withdraw only its approval.
+    send(
+        Some(8),
+        "session/set_config_option",
+        json!({"sessionId": second, "configId": "model", "value": "other/fast"}),
+    );
+    let approval = receive();
+    assert_eq!(approval["method"], "session/request_permission");
+    assert_eq!(approval["params"]["sessionId"], *second);
+    send(None, "session/cancel", json!({"sessionId": second}));
+    let mut notices = [receive(), receive()];
+    if notices[0]["method"] == "session/update" {
+        notices.swap(0, 1);
+    }
+    let [withdrawn, failed] = notices;
+    assert_eq!(withdrawn["method"], "$/cancel_request");
+    assert_eq!(withdrawn["params"]["requestId"], approval["id"]);
+    assert_eq!(failed["method"], "session/update");
+    assert_eq!(failed["params"]["sessionId"], *second);
+    let update = &failed["params"]["update"];
+    let tool = &approval["params"]["toolCall"];
+    assert_eq!(update["toolCallId"], tool["toolCallId"]);
+    assert_eq!(update["status"], "failed");
+    let (kept, _) = response(8, second);
+    assert_eq!(kept["configOptions"][0]["currentValue"], "opencode/fast");
     send(
         Some(5),
         "session/prompt",

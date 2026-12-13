@@ -51,7 +51,7 @@ pub fn run(
     input: Sender<Event>,
     request: p::NewSessionRequest,
 ) -> Result<()> {
-    let (mut chat, unrecorded) = Chat::new(place, events);
+    let (mut chat, unrecorded) = Chat::new(place, events, false);
     chat.mcp_servers = request.mcp_servers;
     let started = chat
         .open(first, 0, chat.place.first.to_owned())
@@ -479,6 +479,7 @@ impl Editor<'_> {
 
     fn cancel(&mut self) -> Result<()> {
         if let Some(selection) = self.selection.take() {
+            (self.output)(Output::Withdrawn(selection.key));
             self.selection_ended(selection.key, false);
             let _ = selection.reply.send(catalog(&self.chat));
         }
@@ -590,6 +591,7 @@ impl Editor<'_> {
             return Ok(());
         };
         if let Some(selection) = self.selection.take_if(|one| one.target.id == id) {
+            (self.output)(Output::Withdrawn(selection.key));
             self.selection_ended(selection.key, false);
             let _ = selection.reply.send(Err(anyhow!(
                 "the target agent stopped; select it again for a fresh handover"

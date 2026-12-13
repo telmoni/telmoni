@@ -65,6 +65,8 @@ fn quit_from_a_script_is_taken_in_its_turn() {
                     line("/quit"),
                     line("three"),
                     line("four"),
+                    line("/remember never save this"),
+                    line("/runs"),
                     Event::Interrupt,
                 ],
             ),
@@ -75,8 +77,33 @@ fn quit_from_a_script_is_taken_in_its_turn() {
     assert_eq!(
         drawn,
         "Fake 1.0\nfirst\n(stopping this turn; interrupt again to end the chat)\n(stopped)\n\
-         second\n(2 held messages were not sent)\n"
+         second\n(4 held messages were not sent)\n"
     );
+}
+
+/// A script cannot grant permission with a line after its exit.
+#[test]
+fn quit_from_a_script_refuses_a_pending_permission() {
+    let mut steps = opening();
+    steps.extend([
+        prompt("go"),
+        permission("p", "Write file"),
+        answered("p", "cancelled", None),
+        chunk("declined"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![line("go")],
+        vec![(
+            "3) Reject\n",
+            vec![line(" /exit "), line("yes"), Event::InputClosed],
+        )],
+    );
+    held.unwrap();
+    assert!(drawn.contains("declined"), "{drawn}");
+    assert!(!drawn.contains("answer with"), "{drawn}");
 }
 
 // A person who quits while a turn is in hand is asked once whether to wait
