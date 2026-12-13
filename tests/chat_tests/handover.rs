@@ -565,6 +565,11 @@ fn a_command_advertised_before_session_new_returns_is_available_on_the_first_lin
             "available_commands_update",
             json!({"availableCommands": [{"name":"summarize","description":"Sums it up"}]}),
         ),
+        Step::Send(json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":"another-session","update":{
+                "sessionUpdate":"available_commands_update","availableCommands":[]
+            }
+        }})),
         opened,
         prompt("/summarize"),
         chunk("command received"),

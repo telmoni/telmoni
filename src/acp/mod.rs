@@ -28,15 +28,16 @@ pub(crate) use v2::{CHANGE_PATHS, TERMINAL_CHANGE};
 pub(crate) const PLAN_LIMIT: &str = "_claude/rateLimit";
 
 use protocol::{ClientNotification, ClientRequest};
-pub use shared::asking::{PATIENCE, Patience, Said, SignIn, ask, ask_each};
-pub(crate) use shared::asking::{ask_programs, unanswered};
 use shared::group::{DONE, GroupSignal, LAST_WORDS, signal_group, spawned, watcher};
 pub use shared::group::{WATCH_COMMAND, watch};
 pub(crate) use shared::group::{end_group, own_group};
+pub use shared::probe::{PATIENCE, Patience, ask};
+pub(crate) use shared::probe::{ask_programs, unanswered};
 #[cfg(target_os = "linux")]
 use shared::review;
-pub(crate) use v1::offers::Modes;
-pub use v1::offers::{Choice, Offer, mode_option, models, modes};
+pub(crate) use shared::types::Modes;
+pub use shared::types::{Choice, Offer, Said, SignIn};
+pub use v1::offers::models;
 pub use v1::protocol;
 pub use v1::requests::{
     PERMISSION, PROTOCOL_VERSION, UPDATE, cancel, cancelled, initialize, new_session, opened,
@@ -192,25 +193,6 @@ impl Agent {
     /// first and deleted with the agent, and says where the copy is. ⚠ The
     /// agent is not closed off: the copy only takes what it writes where
     /// it stands.
-    pub fn review(
-        command: &Path,
-        args: &[String],
-        cwd: &Path,
-        watch: Option<&Path>,
-        git_environment: &[(&str, std::ffi::OsString)],
-        cancelled: &AtomicBool,
-        sink: impl Fn(Incoming) + Send + Sync + 'static,
-    ) -> Result<(Self, PathBuf)> {
-        Self::review_program(
-            program(command, args),
-            cwd,
-            watch,
-            git_environment,
-            cancelled,
-            sink,
-        )
-    }
-
     pub(crate) fn review_program(
         command: Command,
         cwd: &Path,
@@ -240,16 +222,6 @@ impl Agent {
     /// Starts the adapter in the folder `within` of the checkout `tree`,
     /// a run's own, and says where that folder is. ⚠ Not closed off, as
     /// a reviewer is not.
-    pub fn apart(
-        command: &Path,
-        args: &[String],
-        checkout: (&Path, &Path),
-        watch: Option<&Path>,
-        sink: impl Fn(Incoming) + Send + Sync + 'static,
-    ) -> Result<(Self, PathBuf)> {
-        Self::apart_program(program(command, args), checkout, watch, sink)
-    }
-
     pub(crate) fn apart_program(
         command: Command,
         (tree, within): (&Path, &Path),
@@ -499,6 +471,11 @@ pub(crate) fn tests_apart(
         .args(["-c", command])
         .current_dir(checkout_folder(tree, within)?);
     Ok((start, Box::new(())))
+}
+
+/// Raw input has no SDK schema, so permissions and tool updates must interpret it alike.
+pub(crate) fn tool_command(input: &Value) -> Option<&str> {
+    text(input, "command").filter(|command| !command.is_empty())
 }
 
 /// Whether `line` from an agent is a message: an object with a method or an id.

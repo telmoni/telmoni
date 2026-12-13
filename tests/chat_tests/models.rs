@@ -1,4 +1,4 @@
-//! Models, what a turn used, and what an agent says it can do when asked.
+//! Model selection and agent discovery.
 
 use super::*;
 
@@ -220,68 +220,6 @@ fn the_model_list_shows_the_other_agents_and_dims_what_cannot_be_used() {
     assert_eq!(listed(true), dimmed);
 }
 
-// At a terminal, a turn whose agent says what it used is followed by its
-// tokens, the chat's so far, and the plan's limit as the agent last reported
-// it; a turn it says nothing of is followed by nothing, and with no terminal
-// nothing is added to the chat.
-#[test]
-fn a_turn_is_followed_by_what_the_agent_says_it_used() {
-    // Half an hour clear of the hour either side, so the wait cannot tip it.
-    let resets = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 50 * 3600
-        + 1800;
-    let ended = |id: u64, usage: serde_json::Value| {
-        Step::Send(json!({ "jsonrpc": "2.0", "id": id,
-            "result": { "stopReason": "end_turn", "usage": usage } }))
-    };
-    let steps = || {
-        let mut steps = opening();
-        steps.extend([
-            prompt("one"),
-            chunk("first"),
-            ended(
-                3,
-                json!({ "totalTokens": 17202, "inputTokens": 3501, "outputTokens": 5,
-                    "cachedReadTokens": 13696, "cachedWriteTokens": 0 }),
-            ),
-            prompt("two"),
-            update(
-                "usage_update",
-                json!({ "used": 5, "size": 10, "_meta": { "_claude/rateLimit": {
-                    "status": "allowed", "rateLimitType": "seven_day",
-                    "unifiedWindows": { "seven_day": { "utilization": 0.11, "resetsAt": resets } },
-                } } }),
-            ),
-            chunk("second"),
-            ended(
-                4,
-                json!({ "totalTokens": 999, "inputTokens": 990, "outputTokens": 9 }),
-            ),
-            prompt("three"),
-            chunk("third"),
-            done(5, "end_turn"),
-            Step::UntilInputCloses,
-        ]);
-        steps
-    };
-    let typed = || vec![line("one"), line("two"), line("three"), Event::InputClosed];
-    let (held, drawn, hints) = chat_at_a_terminal(steps(), typed(), vec![], Some(vec![]));
-    held.unwrap();
-    assert_eq!(drawn, "Fake 1.0\nfirst\nsecond\nthird\n");
-    assert_eq!(
-        hints,
-        "(17.2k tokens: 3.5k in, 5 out, 13.7k cached · 17.2k this chat)\n\
-         (999 tokens: 990 in, 9 out · 18.2k this chat · \
-         plan: 11% of the seven day limit, resets in 2d 2h)\n"
-    );
-    let (held, drawn) = chat(steps(), typed(), vec![]);
-    held.unwrap();
-    assert_eq!(drawn, "Fake 1.0\nfirst\nsecond\nthird\n");
-}
-
 /// Long enough that a test waiting on it has plainly hung.
 const PATIENT: Patience = Patience {
     answers: Duration::from_secs(60),
@@ -296,6 +234,38 @@ fn ask_stand_in(steps: &[Step], patience: Patience) -> anyhow::Result<Said> {
     let said = ask(&script, &[], &dir, None, patience);
     let _ = std::fs::remove_dir_all(&dir);
     said
+}
+
+// A v2 probe reports sign-in, grouped models and modes before a session opens.
+#[test]
+fn a_second_version_agent_is_asked_what_it_can_do() {
+    let steps = [
+        expect_all(&[r#""method":"initialize""#, r#""protocolVersion":2"#]),
+        Step::Send(json!({"jsonrpc":"2.0", "id":1, "result":{
+            "protocolVersion":2, "info":{"name":"fake", "version":"2.0"},
+            "capabilities":{"auth":{"status":{}}, "session":{"options":{}}}
+        }})),
+        expect(r#""method":"auth/status""#),
+        Step::Send(json!({"jsonrpc":"2.0", "id":2, "result":{"state":"authenticated"}})),
+        expect_all(&[r#""method":"session/options""#, r#""cwd":"/"#]),
+        Step::Send(json!({"jsonrpc":"2.0", "id":3, "result":{"configOptions":[
+            {"configId":"model", "name":"Model", "category":"model", "type":"select",
+             "currentValue":"small", "options":[{"groupId":"local", "name":"Local",
+                "options":[{"value":"small", "name":"Small"}]}]},
+            {"configId":"workflow", "name":"Workflow", "category":"mode", "type":"select",
+             "currentValue":"plan", "options":[{"value":"plan", "name":"Plan"}]}
+        ]}})),
+        Step::UntilInputCloses,
+    ];
+    let said = ask_stand_in(&steps, PATIENT).unwrap();
+    assert_eq!(said.version.as_deref(), Some("2.0"));
+    assert_eq!(said.sign_in, SignIn::SignedIn);
+    let models = said.models.unwrap();
+    assert_eq!(models.current, "small");
+    assert_eq!(models.current_name(), "Small");
+    let modes = said.modes.unwrap();
+    assert_eq!(modes.current, "plan");
+    assert_eq!(modes.current_name(), "Plan");
 }
 
 // A sign-in notification written with a downgrade reply belongs to the first version.

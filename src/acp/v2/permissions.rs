@@ -12,8 +12,8 @@ use tokio::time::Instant;
 
 use super::speaking::ToAgent;
 use super::tools::{call_fields, tool_content, tool_id};
-use super::{Heard, same};
-use crate::acp::{Incoming, Sink, protocol};
+use super::{Heard, held, same};
+use crate::acp::{Incoming, Sink, protocol, tool_command};
 
 /// The answer to a permission request nobody will answer, as the second version has it.
 pub(super) fn cancelled_permission() -> schema::RequestPermissionResponse {
@@ -66,13 +66,7 @@ pub(super) fn asked_as_first(
         }
         _ => protocol::ToolCallUpdate::new(anonymous(), protocol::ToolCallUpdateFields::new()),
     };
-    if let Some(command) = call
-        .fields
-        .raw_input
-        .as_ref()
-        .and_then(|input| crate::acp::text(input, "command"))
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(command) = call.fields.raw_input.as_ref().and_then(tool_command) {
         details.push(format!("$ {command}"));
     }
     details.retain(|part| !part.is_empty());
@@ -102,17 +96,9 @@ pub(super) fn asked(
         return responder.respond_with_error(Error::invalid_params());
     };
     let key = {
-        let mut held = heard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let belongs = held.session.as_ref() == Some(&request.session_id)
-            && !held.old_permission(&request)
-            && held
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.cancelled.is_none() && turn.idle.is_none());
+        let mut held = held(heard);
         // A reused wire ID must never approve an earlier question.
-        belongs.then(|| {
+        held.foreground_permission(&request).then(|| {
             held.next_permission += 1;
             held.next_permission
         })
@@ -126,11 +112,14 @@ pub(super) fn asked(
     };
     let (answer, outcome) = oneshot::channel();
     let id = Value::from(key);
-    heard
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .asks
-        .insert(id.clone(), answer);
+    {
+        let mut held = held(heard);
+        // Some agents ask for permission without sending a running or tool update.
+        if let Some(turn) = &mut held.turn {
+            turn.active = true;
+        }
+        held.asks.insert(id.clone(), answer);
+    }
     sink(Incoming::Permission {
         id: id.clone(),
         request: Box::new(request),
@@ -145,9 +134,7 @@ pub(super) fn asked(
             reply = outcome => reply.ok(),
         };
         if cancelled.is_cancelled() {
-            let mut held = kept
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut held = held(&kept);
             if held.take_permission(&id, Instant::now()).is_some() {
                 output(Incoming::Withdrawn(id));
             }

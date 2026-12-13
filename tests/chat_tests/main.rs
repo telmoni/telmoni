@@ -54,6 +54,17 @@ fn scratch() -> PathBuf {
     dir
 }
 
+fn stand_in(dir: &std::path::Path, steps: &[Step]) -> (Agent, std::sync::mpsc::Receiver<Incoming>) {
+    let script = dir.join("agent");
+    plant_agent(&script, steps);
+    let (sender, events) = channel();
+    let agent = Agent::start(&script, &[], dir, None, move |event| {
+        let _ = sender.send(event);
+    })
+    .unwrap();
+    (agent, events)
+}
+
 /// What the chat draws, and the events to send once a text has been drawn.
 struct Drawn {
     text: Vec<u8>,

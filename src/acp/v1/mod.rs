@@ -1,16 +1,15 @@
 //! ACP v1 connections to workers and editors.
 
+pub(super) mod asking;
 pub(crate) mod editor;
 pub(super) mod offers;
 pub(super) mod requests;
 mod session;
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use agent_client_protocol::v1::schema as protocol;
-use agent_client_protocol::v1::{ConnectionTo, Dispatch, Responder};
+use agent_client_protocol::v1::{ConnectionTo, Dispatch};
 use agent_client_protocol::{Client, Handled};
 use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
@@ -21,8 +20,14 @@ use tracing::debug;
 use super::{Answer, Incoming, Outgoing, RpcError, Sink, send_response};
 use session::{Session, ToSession};
 
-/// The agent's permission requests still to be answered, by their ids.
-type Asks = Arc<Mutex<HashMap<String, Responder<protocol::RequestPermissionResponse>>>>;
+enum SessionState {
+    Idle,
+    Opening {
+        request: u64,
+        updates: Vec<protocol::SessionNotification>,
+    },
+    Open(protocol::SessionId),
+}
 
 /// The connection in the protocol's first version.
 pub(super) async fn hold(
@@ -30,22 +35,22 @@ pub(super) async fn hold(
     mut outgoing: impl futures::Stream<Item = Outgoing> + Unpin,
     sink: Sink,
 ) -> Result<(), agent_client_protocol::Error> {
-    let asks = Asks::default();
-    let (unasked, asked) = (Arc::clone(&sink), Arc::clone(&asks));
-    let open = Arc::new(AtomicBool::new(false));
-    let opened = Arc::clone(&open);
+    let unasked = Arc::clone(&sink);
+    let state = Arc::new(Mutex::new(SessionState::Idle));
+    let routing = Arc::clone(&state);
     let answers = Arc::clone(&sink);
     Client
         .v1()
         .on_receive_dispatch(
-            async move |dispatch: Dispatch, _connection| {
-                outside(dispatch, &unasked, opened.load(Ordering::SeqCst))
-            },
+            async move |dispatch: Dispatch, _connection| outside(dispatch, &unasked, &routing),
             agent_client_protocol::on_receive_dispatch!(),
         )
         .connect_with(transport, async move |connection| {
             // The one session this agent holds, and the prompts sent it.
             let mut prompts: Option<UnboundedSender<ToSession>> = None;
+            // Each queued or unanswered prompt holds a clone until its response or disconnect.
+            let pending = Arc::new(());
+            let next_permission = Arc::default();
             loop {
                 let next = futures::future::select(
                     outgoing.next(),
@@ -57,12 +62,28 @@ pub(super) async fn hold(
                 match message {
                     Outgoing::Request(id, request) => match *request {
                         ClientRequest::NewSessionRequest(request) => {
+                            if Arc::strong_count(&pending) > 1 {
+                                send_response(
+                                    &answers,
+                                    id,
+                                    Err(agent_client_protocol::Error::invalid_request()),
+                                );
+                                continue;
+                            }
+                            *state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                SessionState::Opening {
+                                    request: id,
+                                    updates: Vec::new(),
+                                };
                             let (sender, sent) = unbounded();
                             prompts = Some(sender);
                             let session = Session {
                                 sink: Arc::clone(&answers),
-                                asks: Arc::clone(&asked),
-                                open: Arc::clone(&open),
+                                asks: Default::default(),
+                                next_permission: Arc::clone(&next_permission),
+                                state: Arc::clone(&state),
                             };
                             let opening = connection.build_session_from(request);
                             connection.spawn(session.hold(id, opening, sent))?;
@@ -70,7 +91,11 @@ pub(super) async fn hold(
                         ClientRequest::PromptRequest(request) => {
                             let sent = prompts.as_ref().is_some_and(|prompts| {
                                 prompts
-                                    .unbounded_send(ToSession::Prompt(id, request))
+                                    .unbounded_send(ToSession::Prompt(
+                                        id,
+                                        request,
+                                        Arc::clone(&pending),
+                                    ))
                                     .is_ok()
                             });
                             if !sent {
@@ -145,25 +170,44 @@ fn put(
 fn outside(
     dispatch: Dispatch,
     sink: &Sink,
-    open: bool,
+    state: &Mutex<SessionState>,
 ) -> Result<Handled<Dispatch>, agent_client_protocol::Error> {
     let sessions = |message: &agent_client_protocol::UntypedMessage| {
         message.params().get("sessionId").is_some()
     };
     match dispatch {
-        Dispatch::Notification(message) if sessions(&message) && open => Ok(Handled::No {
-            message: Dispatch::Notification(message),
-            retry: true,
-        }),
-        // What an agent says of a session before it has opened it is kept.
         Dispatch::Notification(message) if sessions(&message) => {
-            session::update(message, sink);
-            Ok(Handled::Yes)
+            let mut route = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &mut *route {
+                SessionState::Opening { updates, .. } => {
+                    updates.extend(session::notification(message));
+                    Ok(Handled::Yes)
+                }
+                SessionState::Open(id)
+                    if crate::text(message.params(), "sessionId") == Some(id.0.as_ref()) =>
+                {
+                    Ok(Handled::No {
+                        message: Dispatch::Notification(message),
+                        retry: false,
+                    })
+                }
+                _ => Ok(Handled::Yes),
+            }
         }
-        Dispatch::Request(message, responder) if sessions(&message) => Ok(Handled::No {
-            message: Dispatch::Request(message, responder),
-            retry: true,
-        }),
+        Dispatch::Request(message, responder) if sessions(&message) => {
+            let opening = matches!(
+                *state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                SessionState::Opening { .. }
+            );
+            Ok(Handled::No {
+                message: Dispatch::Request(message, responder),
+                retry: opening,
+            })
+        }
         Dispatch::Notification(message) => {
             let (method, params) = message.into_parts();
             if method == protocol::CLIENT_METHOD_NAMES.auth_status_update

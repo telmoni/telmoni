@@ -10,7 +10,7 @@ use tokio::time::Instant;
 use super::opening::{new_session_as_second, opened_as_first, options_as_first};
 use super::transcript::Transcript;
 use super::updates::{ended, session_update};
-use super::{Foreground, Heard, same};
+use super::{Foreground, Heard, held, same};
 use crate::acp::{Answer, ClientRequest, Incoming, RpcError, Sink, protocol, send_response};
 
 /// The agent's answer to the chat's request `id`, said once.
@@ -40,12 +40,6 @@ pub(super) struct Speaking<'a> {
 }
 
 impl Speaking<'_> {
-    fn held(&self) -> std::sync::MutexGuard<'_, Heard> {
-        self.heard
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// Sends the chat's request `id` as the second version has it.
     pub(super) fn request(&self, id: u64, request: ClientRequest) -> Result<(), Error> {
         let reply = Reply {
@@ -97,9 +91,7 @@ impl Speaking<'_> {
     /// Opens a session: what the agent says of it before it answers is held
     /// until its id is known.
     fn open(&self, request: protocol::NewSessionRequest, reply: Reply) -> Result<(), Error> {
-        if let Ok(mut heard) = self.heard.lock() {
-            heard.cwd = request.cwd.clone();
-        }
+        let cwd = request.cwd.clone();
         let request = match new_session_as_second(request, self.mcp) {
             Ok(request) => request,
             Err(reason) => {
@@ -109,17 +101,35 @@ impl Speaking<'_> {
         };
         let kept = Arc::clone(self.heard);
         let output = Arc::clone(self.sink);
-        self.held().opening = true;
+        {
+            let mut held = held(self.heard);
+            if held.turn.is_some() {
+                drop(held);
+                reply.unknown();
+                return Ok(());
+            }
+            // Tool and message IDs belong to the session; permission tickets belong to the connection.
+            *held = Heard {
+                cwd,
+                opening: Some(reply.id),
+                next_permission: held.next_permission,
+                expired: held.expired,
+                limits: held.limits,
+                ..Heard::default()
+            };
+        }
         self.connection
             .send_request(request)
             .on_receiving_result(async move |result| {
                 let early = {
-                    let mut held = kept
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    held.opening = false;
-                    held.session = result.as_ref().ok().map(|opened| opened.session_id.clone());
-                    std::mem::take(&mut held.early)
+                    let mut held = held(&kept);
+                    if held.opening == Some(reply.id) {
+                        held.opening = None;
+                        held.session = result.as_ref().ok().map(|opened| opened.session_id.clone());
+                        std::mem::take(&mut held.early)
+                    } else {
+                        Vec::new()
+                    }
                 };
                 for update in early {
                     session_update(update, &output, &kept);
@@ -142,7 +152,7 @@ impl Speaking<'_> {
             return Ok(());
         };
         {
-            let mut held = self.held();
+            let mut held = held(self.heard);
             if held.turn.is_some() || held.session.as_ref() != Some(&request.session_id) {
                 drop(held);
                 reply.unknown();
@@ -174,11 +184,9 @@ impl Speaking<'_> {
         let kept = Arc::clone(self.heard);
         let output = Arc::clone(self.sink);
         let sending = self.connection.send_request(request);
-        self.held().insertion = Some(sending.cancellation_handle());
+        held(self.heard).insertion = Some(sending.cancellation_handle());
         sending.on_receiving_result(async move |result| {
-            let mut held = kept
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut held = held(&kept);
             held.insertion = None;
             if result.is_ok() {
                 output(Incoming::Inserted(id));
@@ -245,7 +253,7 @@ impl Speaking<'_> {
     pub(super) fn cancel(&self, cancel: protocol::CancelNotification) -> Result<(), Error> {
         let session = schema::SessionId::new(cancel.session_id.0);
         {
-            let mut held = self.held();
+            let mut held = held(self.heard);
             if held.session.as_ref() != Some(&session) {
                 return Ok(());
             }

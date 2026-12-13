@@ -1,6 +1,6 @@
 //! What the agent says of its session, read as the first version has it.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::Mutex;
 
 use agent_client_protocol::v2::schema;
 use agent_client_protocol::v2::schema::SessionUpdate as Second;
@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use tracing::debug;
 
 use super::opening::options_as_first;
-use super::{Heard, same};
+use super::{Foreground, Heard, held, same};
 use crate::acp::protocol::SessionUpdate as First;
 use crate::acp::{Answer, Incoming, RpcError, Sink, protocol};
 
@@ -23,7 +23,7 @@ pub(super) fn session_update(
         if held.expired {
             return;
         }
-        if held.opening {
+        if held.opening.is_some() {
             held.early.push(said);
             return;
         }
@@ -40,14 +40,8 @@ pub(super) fn update(update: schema::SessionUpdate, sink: &Sink, heard: &Mutex<H
     if stored.old_update(&update) && stored.turn.is_some() {
         return;
     }
-    if progresses(&update)
-        && let Some(turn) = &mut stored.turn
-    {
-        turn.progress = Instant::now();
-        // An agent that says only what it thinks and calls is at work too.
-        if works(&update) {
-            turn.active = true;
-        }
+    if let Some(turn) = &mut stored.turn {
+        turn.note_progress(&update);
     }
     drop(stored);
     let first = match update {
@@ -112,34 +106,30 @@ pub(super) fn update(update: schema::SessionUpdate, sink: &Sink, heard: &Mutex<H
     }
 }
 
-fn held(heard: &Mutex<Heard>) -> MutexGuard<'_, Heard> {
-    heard
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// Whether an update is the foreground turn's work, which keeps it from expiring.
-fn progresses(update: &schema::SessionUpdate) -> bool {
-    matches!(
-        update,
-        Second::StateUpdate(
-            schema::StateUpdate::Running(_) | schema::StateUpdate::RequiresAction(_)
-        ) | Second::AgentMessageChunk(_)
-            | Second::AgentMessage(_)
-            | Second::AgentThoughtChunk(_)
+impl Foreground {
+    /// Thoughts and tools can be the only evidence of work before idle.
+    fn note_progress(&mut self, update: &Second) {
+        match update {
+            Second::AgentThought(thought) => {
+                if thought.content.value().is_none_or(Vec::is_empty) {
+                    return;
+                }
+                self.active = true;
+            }
+            Second::AgentThoughtChunk(_)
             | Second::ToolCallUpdate(_)
-            | Second::ToolCallContentChunk(_)
+            | Second::ToolCallContentChunk(_) => self.active = true,
+            Second::StateUpdate(
+                schema::StateUpdate::Running(_) | schema::StateUpdate::RequiresAction(_),
+            )
+            | Second::AgentMessageChunk(_)
+            | Second::AgentMessage(_)
             | Second::TerminalUpdate(_)
-            | Second::TerminalOutputChunk(_)
-    )
-}
-
-/// Whether an update is a thought or a tool call, which no state need announce.
-fn works(update: &schema::SessionUpdate) -> bool {
-    matches!(
-        update,
-        Second::AgentThoughtChunk(_) | Second::ToolCallUpdate(_) | Second::ToolCallContentChunk(_)
-    )
+            | Second::TerminalOutputChunk(_) => {}
+            _ => return,
+        }
+        self.progress = Instant::now();
+    }
 }
 
 impl Heard {

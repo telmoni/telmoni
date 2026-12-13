@@ -1,9 +1,9 @@
 //! The protocol's second version, a preview: an agent that selects it is
 //! spoken to in it, and what it says reaches the chat as the first types it.
 
-mod asking;
 mod opening;
 mod patch;
+mod permissions;
 mod speaking;
 mod tools;
 mod transcript;
@@ -33,9 +33,9 @@ use super::{
     send_response,
 };
 
-use asking::{asked, cancelled_permission};
 use opening::started_as_first;
 pub(crate) use patch::CHANGE_PATHS;
+use permissions::{asked, cancelled_permission};
 use speaking::Speaking;
 use tools::Output;
 pub(crate) use tools::TERMINAL_CHANGE;
@@ -54,13 +54,20 @@ pub(super) enum Ended {
     ),
 }
 
+/// What the connection keeps, still read after a panic elsewhere poisoned its lock.
+fn held(heard: &Mutex<Heard>) -> std::sync::MutexGuard<'_, Heard> {
+    heard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What the connection keeps between the messages it reads.
 #[derive(Default)]
 struct Heard {
     usage: schema::UsageUpdate,
     plans: Vec<(schema::PlanId, Vec<protocol::PlanEntry>)>,
     session: Option<schema::SessionId>,
-    opening: bool,
+    opening: Option<u64>,
     early: Vec<schema::UpdateSessionNotification>,
     turn: Option<Foreground>,
     insertion: Option<agent_client_protocol::RequestCancellationHandle>,
@@ -138,17 +145,29 @@ impl Heard {
         Some(sender)
     }
 
-    fn old_permission(&self, request: &schema::RequestPermissionRequest) -> bool {
-        match &request.subject {
-            Some(schema::RequestPermissionSubject::ToolCall(subject)) => {
-                self.old_tools.contains(&subject.tool_call.tool_call_id)
-            }
-            Some(schema::RequestPermissionSubject::Command(subject)) => subject
-                .tool_call_id
-                .as_ref()
-                .is_some_and(|id| self.old_tools.contains(id)),
-            _ => false,
+    fn foreground_permission(&mut self, request: &schema::RequestPermissionRequest) -> bool {
+        if self.session.as_ref() != Some(&request.session_id) {
+            return false;
         }
+        let tool = match &request.subject {
+            Some(schema::RequestPermissionSubject::ToolCall(subject)) => {
+                Some(&subject.tool_call.tool_call_id)
+            }
+            Some(schema::RequestPermissionSubject::Command(subject)) => {
+                subject.tool_call_id.as_ref()
+            }
+            _ => None,
+        };
+        if self
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.cancelled.is_none() && turn.idle.is_none())
+        {
+            return tool.is_none_or(|id| !self.old_tools.contains(id));
+        }
+        // A detached task may first name its tool between prompts and retry later.
+        self.old_tools.extend(tool.cloned());
+        false
     }
 
     fn expire(&mut self, now: Instant, sink: &Sink) -> bool {
@@ -238,7 +257,7 @@ pub(super) async fn hold(
                 mcp: mcp.as_ref(),
             };
             loop {
-                let deadline = heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner).deadline(Instant::now());
+                let deadline = held(&heard).deadline(Instant::now());
                 let message = tokio::select! {
                     message = outgoing.next() => match message {
                         Some(message) => message,
@@ -252,7 +271,7 @@ pub(super) async fn hold(
                         }
                     } => {
                         let now = Instant::now();
-                        let mut held = heard.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let mut held = held(&heard);
                         let cancel = held.turn.as_ref().is_some_and(|turn| turn.cancelled.is_none());
                         if held.expire(now, &sink) && cancel && let Some(session) = &held.session {
                             connection.send_notification(schema::CancelSessionNotification::new(session.clone()))?;

@@ -19,13 +19,7 @@ fn proves_stopped(holding: impl Fn(&std::path::Path) -> Step) {
     support::fifo(&held_open);
     let mut steps = opening();
     steps.extend([holding(&held_open), Step::UntilInputCloses]);
-    let script = dir.join("agent");
-    plant_agent(&script, &steps);
-    let (sender, events) = channel();
-    let mut agent = Agent::start(&script, &[], &dir, None, move |message: Incoming| {
-        let _ = sender.send(message);
-    })
-    .unwrap();
+    let (mut agent, events) = stand_in(&dir, &steps);
     agent.request(acp::initialize()).unwrap();
     agent.request(acp::new_session(&dir)).unwrap();
     // Opening it returns once the child holds the other end.
@@ -104,13 +98,7 @@ fn an_agent_that_dies_is_noticed_though_its_child_holds_its_output() {
 #[test]
 fn an_agent_that_exits_before_initialize_refuses_further_sends() {
     let dir = scratch();
-    let script = dir.join("agent");
-    plant_agent(&script, &[Step::Exit(0)]);
-    let (sender, events) = channel();
-    let mut agent = Agent::start(&script, &[], &dir, None, move |event| {
-        let _ = sender.send(event);
-    })
-    .unwrap();
+    let (mut agent, events) = stand_in(&dir, &[Step::Exit(0)]);
     let wait = Duration::from_secs(5);
     assert_eq!(events.recv_timeout(wait).unwrap(), Incoming::Closed);
     assert_eq!(
@@ -123,6 +111,180 @@ fn an_agent_that_exits_before_initialize_refuses_further_sends() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     );
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn v1_routes_only_the_session_that_opened_after_a_refusal() {
+    let mut steps: Vec<_> = opening().into_iter().take(2).collect();
+    steps.extend([
+        chunk("before opening"),
+        Step::Send(json!({"jsonrpc":"2.0","method":"auth/status_update",
+            "params":{"state":"authenticated"}})),
+        expect(r#""method":"session/new""#),
+        chunk("refused session"),
+        Step::Send(json!({"jsonrpc":"2.0","method":"auth/status_update",
+            "params":{"state":"unknown"}})),
+        expect(r#""method":"auth/status""#),
+        Step::Send(json!({"jsonrpc":"2.0","id":3,"result":{"state":"unknown"}})),
+        Step::Send(json!({"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"busy"}})),
+        expect(r#""method":"session/new""#),
+        chunk("accepted session"),
+        Step::Send(json!({"jsonrpc":"2.0","id":4,"result":{"sessionId":"s1"}})),
+        prompt("right session"),
+        expect_all(&[r#""method":"session/cancel""#, r#""sessionId":"s1""#]),
+        done(5, "cancelled"),
+        Step::UntilInputCloses,
+    ]);
+    let dir = scratch();
+    let (mut agent, events) = stand_in(&dir, &steps);
+    let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+    agent.request(acp::initialize()).unwrap();
+    assert!(matches!(
+        next(),
+        Incoming::Response {
+            result: Ok(acp::Answer::Started(_)),
+            ..
+        }
+    ));
+    assert!(matches!(next(), Incoming::SignIn(_)));
+    let opening = agent.request(acp::new_session(&dir)).unwrap();
+    assert!(matches!(next(), Incoming::SignIn(_)));
+    let queued = agent.request(acp::prompt("s1", ["queued"])).unwrap();
+    let status = agent
+        .request(acp::protocol::ClientRequest::AuthStatusRequest(
+            acp::protocol::AuthStatusRequest::new(),
+        ))
+        .unwrap();
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..3 {
+        let event = next();
+        let Incoming::Response { id, result } = event else {
+            panic!("expected a reply, got {event:?}")
+        };
+        assert!(replies.insert(id, result).is_none());
+    }
+    assert!(matches!(
+        replies.remove(&status),
+        Some(Ok(acp::Answer::SignIn(_)))
+    ));
+    for id in [opening, queued] {
+        assert!(matches!(replies.remove(&id), Some(Err(why)) if why.message == "busy"));
+    }
+    agent.request(acp::new_session(&dir)).unwrap();
+    let Incoming::Update(update) = next() else {
+        panic!("expected the accepted session's update")
+    };
+    assert!(
+        matches!(*update, acp::protocol::SessionUpdate::AgentMessageChunk(chunk)
+        if matches!(&chunk.content, acp::protocol::ContentBlock::Text(text) if text.text == "accepted session"))
+    );
+    assert!(matches!(
+        next(),
+        Incoming::Response {
+            result: Ok(acp::Answer::Opened(_)),
+            ..
+        }
+    ));
+
+    agent.notify(acp::cancel("elsewhere")).unwrap();
+    let wrong = agent
+        .request(acp::prompt("elsewhere", ["wrong session"]))
+        .unwrap();
+    assert!(
+        matches!(next(), Incoming::Response { id, result: Err(why) } if id == wrong && why.code == -32602)
+    );
+    let right = agent.request(acp::prompt("s1", ["right session"])).unwrap();
+    let competing = agent.request(acp::new_session(&dir)).unwrap();
+    assert!(
+        matches!(next(), Incoming::Response { id, result: Err(why) } if id == competing && why.code == -32600)
+    );
+    agent.notify(acp::cancel("s1")).unwrap();
+    assert!(
+        matches!(next(), Incoming::Response { id, result: Ok(acp::Answer::Turn(_)) } if id == right)
+    );
+    agent.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_late_v1_open_cannot_replace_the_latest_session() {
+    let mut steps = opening();
+    let progress = |text| {
+        Step::Send(json!({"jsonrpc":"2.0","method":"session/update",
+        "params":{"sessionId":"latest","update":{"sessionUpdate":"agent_message_chunk",
+        "content":{"type":"text","text":text}}}}))
+    };
+    let ask = |session| {
+        Step::Send(
+            json!({"jsonrpc":"2.0","id":"reuse","method":"session/request_permission",
+        "params":{"sessionId":session,"toolCall":{"toolCallId":"build","title":"Build"},
+        "options":[{"optionId":"yes","kind":"allow_once","name":"Yes"}]}}),
+        )
+    };
+    steps.extend([
+        prompt("first"),
+        ask("s1"),
+        answered("reuse", "selected", Some("yes")),
+        done(3, "end_turn"),
+        expect(r#""method":"session/new""#),
+        Step::Send(json!({"jsonrpc":"2.0","method":"auth/status_update",
+            "params":{"state":"authenticated"}})),
+        expect(r#""method":"session/new""#),
+        progress("opening"),
+        Step::Send(json!({"jsonrpc":"2.0","id":5,"result":{"sessionId":"latest"}})),
+        Step::Send(json!({"jsonrpc":"2.0","id":4,"result":{"sessionId":"earlier"}})),
+        expect_all(&[r#""method":"session/prompt""#, r#""sessionId":"latest""#]),
+        ask("latest"),
+        answered("reuse", "selected", Some("yes")),
+        progress("working"),
+        done(6, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let dir = scratch();
+    let (mut agent, events) = stand_in(&dir, &steps);
+    let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+    let opened = |id, session: &str| {
+        assert!(
+            matches!(next(), Incoming::Response { id: who, result: Ok(acp::Answer::Opened(reply)) }
+            if id == who && reply.session_id.0.as_ref() == session)
+        );
+    };
+    agent.request(acp::initialize()).unwrap();
+    assert!(matches!(
+        next(),
+        Incoming::Response {
+            result: Ok(acp::Answer::Started(_)),
+            ..
+        }
+    ));
+    let ticket = || match next() {
+        Incoming::Permission { id, .. } => id,
+        other => panic!("expected a permission, got {other:?}"),
+    };
+    opened(agent.request(acp::new_session(&dir)).unwrap(), "s1");
+    let first = agent.request(acp::prompt("s1", ["first"])).unwrap();
+    let first_ticket = ticket();
+    agent.respond(&first_ticket, acp::selected("yes")).unwrap();
+    assert!(
+        matches!(next(), Incoming::Response { id, result: Ok(acp::Answer::Turn(_)) } if id == first)
+    );
+    let earlier = agent.request(acp::new_session(&dir)).unwrap();
+    assert!(matches!(next(), Incoming::SignIn(_)));
+    let latest = agent.request(acp::new_session(&dir)).unwrap();
+    assert!(matches!(next(), Incoming::Update(_)));
+    opened(latest, "latest");
+    opened(earlier, "earlier");
+    let prompt = agent.request(acp::prompt("latest", ["go"])).unwrap();
+    let second_ticket = ticket();
+    assert_ne!(first_ticket, second_ticket);
+    agent.respond(&first_ticket, acp::cancelled()).unwrap();
+    agent.respond(&second_ticket, acp::selected("yes")).unwrap();
+    assert!(matches!(next(), Incoming::Update(_)));
+    assert!(
+        matches!(next(), Incoming::Response { id, result: Ok(acp::Answer::Turn(_)) } if id == prompt)
+    );
+    agent.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 // An agent whose output ends while it runs on can say no more, and the chat

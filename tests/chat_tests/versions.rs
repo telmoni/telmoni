@@ -213,11 +213,11 @@ fn a_permission_request_in_the_second_version_waits_for_an_answer() {
 /// A command can ask twice in its turn; detached work cannot ask again in the next turn.
 #[test]
 fn command_permission_ids_belong_to_the_turn_that_first_used_them() {
-    let ask = |id, title| {
+    let ask = |id, title, tool| {
         Step::Send(
             json!({"jsonrpc":"2.0","id":id,"method":"session/request_permission",
             "params":{"sessionId":"s1","title":title,
-                "subject":{"type":"command","toolCallId":"build","command":"make","cwd":"/w"},
+                "subject":{"type":"command","toolCallId":tool,"command":"make","cwd":"/w"},
                 "options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}),
         )
     };
@@ -226,19 +226,24 @@ fn command_permission_ids_belong_to_the_turn_that_first_used_them() {
         prompt("first"),
         taken(3),
         state("running", json!({})),
-        ask("a", "Build"),
+        ask("a", "Build", "build"),
         answered("a", "selected", Some("yes")),
-        ask("b", "Build again"),
+        ask("b", "Build again", "build"),
         answered("b", "selected", Some("yes")),
         chunk_second("first done\n"),
         state("idle", json!({})),
+        ask("idle", "Background check", "background"),
+        answered("idle", "cancelled", None),
+        chunk_for("between", "ready for second\n"),
         prompt("second"),
         taken(4),
         state("running", json!({})),
-        ask("late", "Detached build"),
+        ask("late", "Detached build", "build"),
+        ask("retry", "Background check again", "background"),
         chunk_for("second-answer", "second done\n"),
         state("idle", json!({})),
         answered("late", "cancelled", None),
+        answered("retry", "cancelled", None),
         Step::UntilInputCloses,
     ]);
     let (result, shown) = chat(
@@ -250,13 +255,101 @@ fn command_permission_ids_belong_to_the_turn_that_first_used_them() {
                 "? Build again · in /w · $ make\n  1) Yes\n",
                 vec![line("1")],
             ),
-            ("first done", vec![line("second")]),
+            ("ready for second", vec![line("second")]),
             ("second done", vec![Event::InputClosed]),
         ],
     );
     result.unwrap();
     assert!(shown.contains("second done"), "{shown}");
     assert!(!shown.contains("Detached build"), "{shown}");
+    assert!(!shown.contains("Background check"), "{shown}");
+}
+
+/// The second version's latest open takes the turns and asks; the session it replaced is refused.
+#[test]
+fn a_replacement_v2_session_owns_its_tools_and_latest_open_reply() {
+    let ask = |session, wire| {
+        Step::Send(json!({"jsonrpc":"2.0","id":wire,
+        "method":"session/request_permission","params":{"sessionId":session,"title":"Build",
+        "subject":{"type":"command","toolCallId":"build","command":"make","cwd":"/"},
+        "options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}))
+    };
+    let state = |session, state| {
+        Step::Send(json!({"jsonrpc":"2.0","method":"session/update",
+        "params":{"sessionId":session,"update":{"sessionUpdate":"state_update","state":state}}}))
+    };
+    let mut steps = opening_second(&json!([]));
+    steps.extend([
+        prompt("first"),
+        taken(3),
+        state("s1", "running"),
+        ask("s1", "first"),
+        answered("first", "selected", Some("yes")),
+        state("s1", "idle"),
+        expect(r#""method":"session/new""#),
+        Step::Send(json!({"jsonrpc":"2.0","method":"auth/status_update","params":{"state":"authenticated"}})),
+        expect(r#""method":"session/new""#),
+        Step::Send(json!({"jsonrpc":"2.0","id":5,"result":{"sessionId":"latest"}})),
+        Step::Send(json!({"jsonrpc":"2.0","id":4,"result":{"sessionId":"earlier"}})),
+        expect_all(&[r#""method":"session/prompt""#, r#""sessionId":"latest""#]),
+        taken(6),
+        state("latest", "running"),
+        ask("latest", "second"),
+        answered("second", "selected", Some("yes")),
+        state("latest", "idle"),
+        Step::UntilInputCloses,
+    ]);
+    let dir = scratch();
+    let (mut agent, events) = stand_in(&dir, &steps);
+    let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+    let opened = |id, session| {
+        assert!(
+            matches!(next(), Incoming::Response { id: who, result: Ok(acp::Answer::Opened(reply)) }
+            if id == who && reply.session_id.0.as_ref() == session)
+        );
+    };
+    let refused =
+        |id| assert!(matches!(next(), Incoming::Response { id: who, result: Err(_) } if who == id));
+    let ended = |id| {
+        assert!(
+            matches!(next(), Incoming::Response { id: who, result: Ok(acp::Answer::Turn(_)) } if who == id)
+        );
+    };
+    let ticket = || match next() {
+        Incoming::Permission { id, .. } => id,
+        other => panic!("expected permission, got {other:?}"),
+    };
+    let new = || acp::new_session(std::path::Path::new("/"));
+    agent.request(acp::initialize()).unwrap();
+    assert!(matches!(
+        next(),
+        Incoming::Response {
+            result: Ok(acp::Answer::Started(_)),
+            ..
+        }
+    ));
+    opened(agent.request(new()).unwrap(), "s1");
+    let first = agent.request(acp::prompt("s1", ["first"])).unwrap();
+    assert_eq!(next(), Incoming::Inserted(first));
+    let first_ticket = ticket();
+    refused(agent.request(new()).unwrap());
+    agent.respond(&first_ticket, acp::selected("yes")).unwrap();
+    ended(first);
+
+    let earlier = agent.request(new()).unwrap();
+    assert!(matches!(next(), Incoming::SignIn(_)));
+    refused(agent.request(acp::prompt("s1", ["replaced"])).unwrap());
+    let latest = agent.request(new()).unwrap();
+    opened(latest, "latest");
+    opened(earlier, "earlier");
+    let second = agent.request(acp::prompt("latest", ["second"])).unwrap();
+    assert_eq!(next(), Incoming::Inserted(second));
+    let second_ticket = ticket();
+    assert_ne!(first_ticket, second_ticket);
+    agent.respond(&second_ticket, acp::selected("yes")).unwrap();
+    ended(second);
+    agent.stop();
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// Both worker processes start on their own default until asked for the other model.
@@ -748,6 +841,77 @@ fn a_second_version_turn_of_tool_calls_alone_ends_on_idle() {
     );
     held.unwrap();
     assert_eq!(drawn, "Fake 2.0\n· Look\nsecond\n");
+}
+
+/// Only a nonempty thought establishes work, and its content stays off the screen.
+#[test]
+fn a_second_version_full_thought_alone_ends_on_idle() {
+    let mut steps = opening_second(&json!([]));
+    steps.extend([
+        prompt("go"),
+        taken(3),
+        update("agent_thought", json!({"messageId":"t","_meta":{"a":1}})),
+        update("agent_thought", json!({"messageId":"t","content":[]})),
+        state("idle", json!({"stopReason":"cancelled"})),
+        update(
+            "agent_thought",
+            json!({"messageId":"t","content":[{"type":"text","text":"private thought"}]}),
+        ),
+        state("idle", json!({"stopReason":"end_turn"})),
+        // A missed idle ends visibly here instead of waiting for the inactivity timeout.
+        chunk_for("late", "ready\n"),
+        state("idle", json!({"stopReason":"max_tokens"})),
+        prompt("again"),
+        taken(4),
+        chunk_second("second"),
+        state("idle", json!({"stopReason":"end_turn"})),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![line("go")],
+        vec![("ready\n", vec![line("again"), Event::InputClosed])],
+    );
+    held.unwrap();
+    assert_eq!(drawn, "Fake 2.0\nready\nsecond\n");
+}
+
+/// A foreground permission can be the only work before idle.
+#[test]
+fn a_second_version_permission_alone_ends_on_idle() {
+    let mut steps = opening_second(&json!([]));
+    steps.extend([
+        prompt("go"),
+        taken(3),
+        Step::Send(
+            json!({"jsonrpc":"2.0","id":"p","method":"session/request_permission",
+            "params":{"sessionId":"s1","title":"Build",
+                "subject":{"type":"command","command":"make","cwd":"/w"},
+                "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+        ),
+        answered("p", "selected", Some("yes")),
+        state("idle", json!({"stopReason":"end_turn"})),
+        chunk_for("late", "ready\n"),
+        state("idle", json!({"stopReason":"max_tokens"})),
+        prompt("again"),
+        taken(4),
+        chunk_second("second"),
+        state("idle", json!({"stopReason":"end_turn"})),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![line("go")],
+        vec![
+            ("1) Allow\n", vec![line("y")]),
+            ("ready\n", vec![line("again"), Event::InputClosed]),
+        ],
+    );
+    held.unwrap();
+    assert_eq!(
+        drawn,
+        "Fake 2.0\n? Build · in /w · $ make\n  1) Allow\nready\nsecond\n"
+    );
 }
 
 /// Delivery evidence survives a timed-out handover and the previous writer can work again.
