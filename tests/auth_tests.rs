@@ -560,6 +560,7 @@ fn test_this_machine_bypasses_any_proxy() {
     use telmoni::transport::bypasses_proxy;
 
     for direct in [
+        "https://[::ffff:127.0.0.1]:3000/api/v1/workspace",
         "http://localhost:3000/api/v1/workspace",
         "https://localhost:3000/api/v1/workspace",
         "http://127.0.0.1:3000/api/v1/workspace",
@@ -621,6 +622,8 @@ fn an_endpoint_containing_a_platform_token_is_refused() {
     for url in [
         format!("https://{marker}.test"),
         format!("demo.test/site/{marker}"),
+        format!("https://demo.test/{marker}/../"),
+        format!("demo.test/{marker}/%2e%2e/site"),
     ] {
         let error = resolve_endpoint(Some(&url), None, &Config::default()).unwrap_err();
         assert!(!error.to_string().contains(marker));
@@ -1329,6 +1332,56 @@ fn concurrent_additions_share_the_configuration() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Crash recovery must leave unrelated backups intact, even when the update fails.
+#[test]
+fn config_cleanup_only_removes_temporary_files_named_by_the_writer() {
+    let dir = temp_folder();
+    let path = dir.join("config.json");
+    let stale = dir.join(".config.json.4242.tmp");
+    let backups = ["backup", "", "0", "+42", "0042", "42.old", "4294967296"]
+        .map(|name| dir.join(format!(".config.json.{name}.tmp")));
+    for contents in ["{", "{}"] {
+        std::fs::write(&path, contents).unwrap();
+        std::fs::write(&stale, "interrupted").unwrap();
+        for backup in &backups {
+            std::fs::write(backup, "keep").unwrap();
+        }
+        let update = telmoni::config::add_agent(&path, "worker");
+        assert_eq!(update.is_ok(), contents == "{}");
+        assert!(!stale.exists());
+        for backup in &backups {
+            assert_eq!(
+                std::fs::read_to_string(backup).as_deref().ok(),
+                Some("keep"),
+                "{backup:?}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A config file that cannot be read is an error, and the update that read it frees its lock.
+#[test]
+fn a_configuration_read_error_is_reported_and_releases_the_writer_lock() {
+    use telmoni::config::{add_agent, load_config};
+
+    let dir = temp_folder();
+    let path = dir.join("config.json");
+    std::fs::write(&path, b"{").unwrap();
+    #[cfg(unix)]
+    assert!(load_config(&path.join("nested")).is_err());
+    assert!(load_config(&path).is_err());
+    assert!(add_agent(&path, "worker").is_err());
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path.with_added_extension("lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    drop(lock);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 // Unknown settings survive a read, and a refused choice preserves the previous ID.
 #[test]
 fn test_configuration_file() {
@@ -1407,7 +1460,7 @@ fn test_debug_never_prints_a_secret() {
     };
     let answer = LaneAnswer {
         status: 200,
-        content_type: Some("application/json".to_string()),
+        content_type: Some("application/json; trace=synthetic-header-marker".to_string()),
         body: r#"{"authorization":"Bearer tmc_secret_token"}"#.to_string(),
     };
     let start: DeviceStart = serde_json::from_str(DEVICE).unwrap();
@@ -1420,6 +1473,8 @@ fn test_debug_never_prints_a_secret() {
         format!("{start:?}"),
         format!("{token:?}"),
     ];
+    assert!(!printed[2].contains("synthetic-header-marker"));
+    assert!(printed[2].contains("200"));
     for out in &printed {
         for secret in [
             "tmc_secret_token",
@@ -1888,7 +1943,7 @@ async fn sign_in_refuses_any_address_but_the_plain_device_page() {
 #[test]
 fn a_hosts_words_are_made_printable() {
     use telmoni::client::Person;
-    use telmoni::commands::workspaces;
+    use telmoni::commands::{status, workspaces};
 
     let answer = |body: &str| LaneAnswer {
         status: 502,
@@ -1929,8 +1984,16 @@ fn a_hosts_words_are_made_printable() {
         expires_in: 5,
     };
     assert_eq!(person.label(), "Web[1A");
-    let json = telmoni::commands::status::render(true, &person, ENDPOINT, None);
+    let json = status::render(true, &person, ENDPOINT, None);
     assert!(json.contains(r#""displayName": "Web[1A""#), "{json}");
+    let workspace = Some("Lab\u{1b}[1A\u{202e}\u{7}");
+    let json = status::render(true, &person, ENDPOINT, workspace);
+    assert!(json.contains(r#""workspace": "Lab[1A""#), "{json}");
+    let text = status::render(false, &person, ENDPOINT, workspace);
+    assert!(
+        text.lines().any(|line| line == "Workspace: Lab[1A"),
+        "{text}"
+    );
     // The joiners spell emoji and Persian words: they stay, as on the platform.
     for kept in ["👩\u{200d}💻 Team", "می\u{200c}خواهم", "مشروع", "José"] {
         assert_eq!(telmoni::transport::printable(kept), kept);

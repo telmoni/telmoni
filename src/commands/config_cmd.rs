@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 
 use crate::config::{ConfigKey, get_config_value, load_config, set_config_value};
 use crate::output::printable;
@@ -57,18 +57,22 @@ pub fn execute(args: ConfigArgs, path: &Path) -> Result<()> {
         }
         ConfigSubcommand::List => {
             let config = load_config(path)?;
-            let endpoint = shown(config.displayed_endpoint()?, NOT_SET);
+            // Read whole first: a value that cannot be shown prints nothing.
+            let rows = ConfigKey::value_variants()
+                .iter()
+                .map(|&key| {
+                    let unset = match key {
+                        ConfigKey::OutputFormat => "(default: text)",
+                        _ => NOT_SET,
+                    };
+                    Ok((format!("{}:", key.name()), shown(config.value(key)?, unset)))
+                })
+                .collect::<Result<Vec<_>>>()?;
             say!("Telmoni CLI Configuration");
             say!("-------------------------");
-            say!("  endpoint:      {endpoint}");
-            say!(
-                "  output_format: {}",
-                shown(config.output_format.as_deref(), "(default: text)")
-            );
-            say!(
-                "  workspace:     {}",
-                shown(config.workspace.as_deref(), NOT_SET)
-            );
+            for (named, value) in rows {
+                say!("  {named:<15}{value}");
+            }
         }
     }
     Ok(())

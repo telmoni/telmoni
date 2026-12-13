@@ -115,32 +115,14 @@ async fn main() {
         return;
     }
 
-    // A Keychain dialog waits for a person, who is there only when stderr is
-    // a terminal.
-    let store = CredentialsStore::system(
-        telmoni_dir.join("credentials.json"),
-        std::io::stderr().is_terminal(),
-    );
-    let transport = match ReqwestTransport::new() {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("{e:#}");
-            std::process::exit(1);
-        }
-    };
-
-    let config = match load_config(&config_path) {
-        Ok(c) => c,
-        // `config` and `agent` read the file themselves, and fail on it.
-        Err(_) if matches!(cmd, Cmd::Config(_) | Cmd::Agent(_)) => Config::default(),
-        Err(e) => {
+    let config = match cmd {
+        // These commands need their own read, under the writer lock for updates.
+        Cmd::Config(_) | Cmd::Agent(_) => Config::default(),
+        _ => load_config(&config_path).unwrap_or_else(|e| {
             eprintln!("note: could not load config file: {e}");
             Config::default()
-        }
+        }),
     };
-    // The environment is read here and nowhere else, so every library
-    // function takes values and can be tested without touching it.
-    let endpoint_env = env_var("TELMONI_ENDPOINT");
     // Somebody to ask: a person types on one and reads the other.
     let at_terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
 
@@ -151,7 +133,7 @@ async fn main() {
         at_terminal,
         colour,
     };
-    match command(cmd, &transport, &store, endpoint_env, &here).await {
+    match command(cmd, &here).await {
         Err(e) => {
             eprintln!("{e}");
             // No session to act with: a script signs in rather than retrying.
@@ -251,13 +233,7 @@ struct Here<'a> {
 }
 
 /// Runs `cmd`: what a command that succeeded still ends with, when not zero.
-async fn command(
-    cmd: Cmd,
-    transport: &ReqwestTransport,
-    store: &CredentialsStore,
-    endpoint_env: Option<String>,
-    here: &Here<'_>,
-) -> anyhow::Result<i32> {
+async fn command(cmd: Cmd, here: &Here<'_>) -> anyhow::Result<i32> {
     let Here {
         config,
         config_path,
@@ -265,25 +241,35 @@ async fn command(
         at_terminal,
         colour,
     } = *here;
+    // Local commands must still work if the platform client cannot start.
+    let transport = ReqwestTransport::new;
+    let store = || {
+        // A Keychain dialog needs someone at the terminal to answer it.
+        CredentialsStore::system(
+            telmoni_dir.join("credentials.json"),
+            std::io::stderr().is_terminal(),
+        )
+    };
+    let endpoint = || env_var("TELMONI_ENDPOINT");
     let mut status = 0;
     match cmd {
         Cmd::Login(args) => {
             login::execute(
                 args,
-                transport,
-                store,
+                &transport()?,
+                &store(),
                 config,
-                endpoint_env,
+                endpoint(),
                 tokio::time::sleep,
                 |address| offer_browser(address, at_terminal),
             )
             .await
         }
-        Cmd::Logout => logout::execute(transport, store).await,
+        Cmd::Logout => logout::execute(&transport()?, &store()).await,
         Cmd::Status(args) | Cmd::Whoami(args) => {
-            status::execute(args, transport, store, config, endpoint_env).await
+            status::execute(args, &transport()?, &store(), config, endpoint()).await
         }
-        Cmd::Workspaces => workspaces::execute(transport, store, config).await,
+        Cmd::Workspaces => workspaces::execute(&transport()?, &store(), config).await,
         Cmd::Config(args) => config_cmd::execute(args, config_path),
         Cmd::Agent(args) => {
             agent::execute(

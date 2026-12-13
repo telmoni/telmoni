@@ -52,6 +52,14 @@ fn configuration_file_through_the_binary() {
     let out = sandbox.run(&["config", "get", "endpoint"], &[]);
     assert_eq!(stdout(&out), "https://config.example\n");
 
+    // URL cleanup can erase a credential before the original spelling reaches the screen.
+    let marker = "tmc_synthetic_marker";
+    let unsafe_url = format!("https://config.example/{marker}/../");
+    let out = sandbox.run(&["config", "set", "endpoint", &unsafe_url], &[]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).is_empty() && !stderr(&out).contains(marker));
+    assert!(!std::fs::read_to_string(&path).unwrap().contains(marker));
+
     let out = sandbox.run(&["config", "list"], &[]);
     assert!(
         stdout(&out).contains("endpoint:      https://config.example"),
@@ -339,6 +347,20 @@ fn workspaces_needs_a_session_and_keeps_it_from_cleartext() {
     for shown in [stdout(&out), stderr(&out)] {
         assert!(!shown.contains("tmc_secret_token"), "{shown}");
     }
+}
+
+#[test]
+fn verbose_answers_log_status_without_response_headers() {
+    let sandbox = Sandbox::new();
+    let (endpoint, served) = platform(vec![(200, r#"{"workspaces":[]}"#)]);
+    plant_session(&sandbox.telmoni_dir(), &endpoint, "tmc_secret_token");
+    let out = sandbox.run(&["-v", "workspaces"], &[]);
+    let log = stderr(&out);
+    assert!(out.status.success(), "{log}");
+    assert!(log.contains("answer") && log.contains("200"), "{log}");
+    assert!(!log.contains("content_type") && !log.contains("application/json"));
+    assert!(!log.contains("tmc_secret_token"));
+    assert_eq!(served.join().unwrap().len(), 1);
 }
 
 /// Signed in, each command sends its request as the session and prints the

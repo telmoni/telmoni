@@ -43,18 +43,16 @@ pub async fn execute(
         store,
         &saved,
     )?;
-    // A hand-edited file's workspace is shown as it is, made printable.
-    let workspace = config.workspace.as_deref().map(printable);
-    say!(
-        "{}",
-        render(args.json, &person, &saved.endpoint, workspace.as_deref())
-    );
+    let workspace = config.workspace.as_deref();
+    say!("{}", render(args.json, &person, &saved.endpoint, workspace));
     Ok(())
 }
 
 /// What `status` prints for `person`, signed in at `endpoint`, with `workspace`
 /// chosen: text, or with `json` one object.
 pub fn render(json: bool, person: &Person, endpoint: &str, workspace: Option<&str>) -> String {
+    // A hand-edited configuration can contain control characters.
+    let workspace = workspace.map(printable);
     if json {
         // JSON escapes the controls below a space and nothing else.
         let shown = |text: Option<&str>| text.map(printable);

@@ -8,7 +8,7 @@ use tracing::debug;
 
 use crate::agents::ByHand;
 use crate::output::has_token;
-use crate::storage::{io_step, lock_for, write_replacing};
+use crate::storage::{io_step, lock_for, remove_stale_siblings, write_replacing};
 use crate::transport::{is_loopback_host, loggable_url};
 
 /// CLI configuration file structure (`config.json` in the configuration directory).
@@ -27,6 +27,14 @@ pub struct Config {
 }
 
 impl Config {
+    fn add_agent(&mut self, id: &str) -> bool {
+        if self.agents.iter().any(|added| added == id) {
+            return false;
+        }
+        self.agents.push(id.to_owned());
+        true
+    }
+
     /// A hand-edited endpoint needs the same check before it reaches stdout.
     pub(crate) fn displayed_endpoint(&self) -> Result<Option<&str>> {
         if let Some(value) = &self.endpoint {
@@ -34,6 +42,15 @@ impl Config {
                 .map_err(|why| anyhow!("the endpoint from the configuration file {why}"))?;
         }
         Ok(self.endpoint.as_deref())
+    }
+
+    /// What `key` holds, as `config get` and `config list` both show it.
+    pub(crate) fn value(&self, key: ConfigKey) -> Result<Option<&str>> {
+        Ok(match key {
+            ConfigKey::Endpoint => self.displayed_endpoint()?,
+            ConfigKey::OutputFormat => self.output_format.as_deref(),
+            ConfigKey::Workspace => self.workspace.as_deref(),
+        })
     }
 }
 
@@ -134,7 +151,8 @@ pub(crate) fn saved_endpoint(value: &str) -> Result<String, &'static str> {
     if url.query().is_some() || url.fragment().is_some() {
         return Err("has a query or fragment: name the deployment's base URL without them");
     }
-    if has_token(url.as_str()) {
+    // Resolution can remove path segments that config still stores and echoes.
+    if has_token(value) || has_token(url.as_str()) {
         return Err(
             "appears to contain a token: name the deployment's base URL without credentials",
         );
@@ -157,13 +175,14 @@ const NO_ENDPOINT: &str = "no Telmoni endpoint set: name your deployment's URL w
 
 /// Loads the configuration file at `path`; a missing one is the default.
 pub fn load_config(path: &Path) -> Result<Config> {
-    if !path.exists() {
-        debug!(path = %path.display(), "no configuration file");
-        return Ok(Config::default());
-    }
-
-    let contents = std::fs::read_to_string(path)
-        .map_err(|err| io_step("reading config file from", path, err))?;
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            debug!(path = %path.display(), "no configuration file");
+            return Ok(Config::default());
+        }
+        Err(err) => return Err(io_step("reading config file from", path, err)),
+    };
 
     let config: Config = serde_json::from_str(&contents)
         .with_context(|| format!("parsing config file from {}", path.display()))?;
@@ -171,42 +190,43 @@ pub fn load_config(path: &Path) -> Result<Config> {
     Ok(config)
 }
 
-/// Saves the configuration to the file at `path`, whole or not at all: a
-/// torn file would read as the defaults, its saved endpoint gone.
-/// It holds no secret, so its mode is the umask's.
-fn save_config(path: &Path, config: &Config) -> Result<()> {
-    let json = serde_json::to_string_pretty(config).context("serializing config")?;
-    write_replacing(path, json.as_bytes(), 0o666)
+/// Hold the lock from read through replacement. A no-op leaves the file alone.
+fn update_config(path: &Path, change: impl FnOnce(&mut Config) -> Result<bool>) -> Result<bool> {
+    let _lock = lock_for(path)?;
+    remove_stale_siblings(path);
+    let mut config = load_config(path)?;
+    if !change(&mut config)? {
+        return Ok(false);
+    }
+    let json = serde_json::to_string_pretty(&config).context("serializing config")?;
+    write_replacing(path, json.as_bytes(), 0o666)?;
+    Ok(true)
 }
 
 /// Gets a specific config key's value from the file at `path`.
 pub fn get_config_value(path: &Path, key: ConfigKey) -> Result<Option<String>> {
-    let config = load_config(path)?;
-    Ok(match key {
-        ConfigKey::Endpoint => config.displayed_endpoint()?.map(str::to_owned),
-        ConfigKey::OutputFormat => config.output_format,
-        ConfigKey::Workspace => config.workspace,
-    })
+    Ok(load_config(path)?.value(key)?.map(str::to_owned))
 }
 
 /// Sets a specific config key's value in the file at `path`.
 pub fn set_config_value(path: &Path, key: ConfigKey, value: &str) -> Result<()> {
-    let _lock = lock_for(path)?;
-    let mut config = load_config(path)?;
-    match key {
-        ConfigKey::Endpoint => {
-            normalize_endpoint_url(value).map_err(|why| anyhow!("the endpoint {why}"))?;
-            config.endpoint = Some(value.to_string());
-        }
-        ConfigKey::OutputFormat => config.output_format = Some(value.to_string()),
-        ConfigKey::Workspace => {
-            if !is_workspace_id(value) {
-                bail!("use the workspace ID exactly as `telmoni workspaces` lists it");
+    update_config(path, |config| {
+        match key {
+            ConfigKey::Endpoint => {
+                normalize_endpoint_url(value).map_err(|why| anyhow!("the endpoint {why}"))?;
+                config.endpoint = Some(value.to_string());
             }
-            config.workspace = Some(value.to_owned());
+            ConfigKey::OutputFormat => config.output_format = Some(value.to_string()),
+            ConfigKey::Workspace => {
+                if !is_workspace_id(value) {
+                    bail!("use the workspace ID exactly as `telmoni workspaces` lists it");
+                }
+                config.workspace = Some(value.to_owned());
+            }
         }
-    }
-    save_config(path, &config)
+        Ok(true)
+    })?;
+    Ok(())
 }
 
 /// A copied ID must keep the spelling the console uses in links.
@@ -220,39 +240,30 @@ fn is_workspace_id(value: &str) -> bool {
 
 /// Adds `id` to the agents in the file at `path`; false if it was there.
 pub fn add_agent(path: &Path, id: &str) -> Result<bool> {
-    let _lock = lock_for(path)?;
-    let mut config = load_config(path)?;
-    if config.agents.iter().any(|added| added == id) {
-        return Ok(false);
-    }
-    config.agents.push(id.to_owned());
-    save_config(path, &config)?;
-    Ok(true)
+    update_config(path, |config| Ok(config.add_agent(id)))
 }
 
 /// Removes `id` from the agents in the file at `path`; false if it was not there.
 pub fn remove_agent(path: &Path, id: &str) -> Result<bool> {
-    let _lock = lock_for(path)?;
-    let mut config = load_config(path)?;
-    let before = config.agents.len();
-    config.agents.retain(|added| added != id);
-    if config.agents.len() == before {
-        return Ok(false);
-    }
-    config.agent_commands.retain(|named| named.id != id);
-    save_config(path, &config)?;
-    Ok(true)
+    update_config(path, |config| {
+        let before = config.agents.len();
+        config.agents.retain(|added| added != id);
+        if config.agents.len() == before {
+            return Ok(false);
+        }
+        config.agent_commands.retain(|named| named.id != id);
+        Ok(true)
+    })
 }
 
 /// Adds `named` to the agents in the file at `path`, in place of any with
 /// its id that was named before.
 pub fn add_agent_by_hand(path: &Path, named: ByHand) -> Result<()> {
-    let _lock = lock_for(path)?;
-    let mut config = load_config(path)?;
-    config.agent_commands.retain(|known| known.id != named.id);
-    if !config.agents.contains(&named.id) {
-        config.agents.push(named.id.clone());
-    }
-    config.agent_commands.push(named);
-    save_config(path, &config)
+    update_config(path, |config| {
+        config.add_agent(&named.id);
+        config.agent_commands.retain(|known| known.id != named.id);
+        config.agent_commands.push(named);
+        Ok(true)
+    })?;
+    Ok(())
 }

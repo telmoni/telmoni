@@ -87,7 +87,7 @@ pub struct LaneAnswer {
     pub body: String,
 }
 
-/// ⚠ By hand: a host that echoes a request back would put the token in the body.
+/// A host can echo credentials in headers or the body.
 impl std::fmt::Debug for LaneAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -97,7 +97,7 @@ impl std::fmt::Debug for LaneAnswer {
         } = self;
         f.debug_struct("LaneAnswer")
             .field("status", status)
-            .field("content_type", content_type)
+            .field("content_type", &content_type.as_ref().map(|_| REDACTED))
             .field("body", &REDACTED)
             .finish()
     }
@@ -286,7 +286,21 @@ pub fn refuse_cleartext(url: &str) -> anyhow::Result<()> {
 /// `refuse_cleartext` allows plain HTTP for. A remote proxy cannot reach this
 /// machine's ports anyway.
 pub fn bypasses_proxy(url: &str) -> bool {
-    reqwest::Url::parse(url).is_ok_and(|parsed| parsed.host_str().is_some_and(is_loopback_host))
+    reqwest::Url::parse(url).is_ok_and(|parsed| local_destination(&parsed))
+}
+
+/// A connection to the unspecified address reaches this machine too.
+fn local_destination(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.eq_ignore_ascii_case("localhost")
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| {
+                    let ip = ip.to_canonical();
+                    ip.is_loopback() || ip.is_unspecified()
+                })
+    })
 }
 
 /// Production implementation of `Transport` backed by `reqwest`.
@@ -301,8 +315,12 @@ pub struct ReqwestTransport {
 impl ReqwestTransport {
     /// Creates a new `ReqwestTransport` with the standardized user agent.
     pub fn new() -> anyhow::Result<Self> {
-        let build =
-            |builder: reqwest::ClientBuilder| builder.build().context("building the HTTP client");
+        // `main` prints only the outermost message.
+        let build = |builder: reqwest::ClientBuilder| {
+            builder.build().map_err(|why| {
+                anyhow::anyhow!("building the HTTP client: {:#}", anyhow::Error::new(why))
+            })
+        };
         let client = build(client_builder())?;
         let direct = build(client_builder().no_proxy())?;
         Ok(Self { client, direct })
@@ -360,8 +378,11 @@ pub(crate) fn check_download_url(url: &reqwest::Url) -> anyhow::Result<()> {
 /// machine, where a service the person runs could answer it.
 pub(crate) fn check_reached_from(origin: &reqwest::Url, url: &reqwest::Url) -> anyhow::Result<()> {
     check_download_url(url)?;
-    let local = |url: &reqwest::Url| url.host_str().is_some_and(is_loopback_host);
-    if local(url) && !local(origin) {
+    let localhost_name = url.host_str().is_some_and(|host| {
+        let name = host.trim_end_matches('.');
+        name == "localhost" || name.ends_with(".localhost")
+    });
+    if !local_destination(origin) && (local_destination(url) || localhost_name) {
         anyhow::bail!("refusing a download address on this machine named from elsewhere");
     }
     Ok(())
@@ -372,15 +393,15 @@ pub(crate) async fn download_into(
     url: &str,
     most: usize,
     output: &mut impl std::io::Write,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<reqwest::Url> {
     let clients = ReqwestTransport::new()?;
-    let origin = reqwest::Url::parse(url).context("reading a download's address")?;
-    let mut url = origin.clone();
+    let mut url = reqwest::Url::parse(url).context("reading a download's address")?;
+    check_download_url(&url)?;
     let deadline = std::time::Instant::now() + DOWNLOAD_TIMEOUT;
     let mut redirects = 0;
     loop {
-        check_reached_from(&origin, &url)?;
-        let shown = loggable_url(url.as_str());
+        // A build host can sign the path as well as the query.
+        let shown = loggable_url(&url.origin().ascii_serialization());
         let remaining = deadline
             .checked_duration_since(std::time::Instant::now())
             .with_context(|| format!("timed out waiting for {shown}"))?;
@@ -391,7 +412,7 @@ pub(crate) async fn download_into(
             .timeout(remaining)
             .send()
             .await
-            .map_err(|err| request_failed(url.as_str(), &err))?;
+            .map_err(|err| request_failed(&shown, err))?;
         if matches!(answer.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
             anyhow::ensure!(
                 redirects < 10,
@@ -403,9 +424,11 @@ pub(crate) async fn download_into(
                 .context("download redirect missing its location")?
                 .to_str()
                 .context("invalid download redirect location")?;
-            url = url
+            let next = url
                 .join(location)
                 .context("invalid download redirect location")?;
+            check_reached_from(&url, &next)?;
+            url = next;
             redirects += 1;
             continue;
         }
@@ -418,26 +441,29 @@ pub(crate) async fn download_into(
         while let Some(chunk) = answer
             .chunk()
             .await
-            .map_err(|err| request_failed(url.as_str(), &err))?
+            .map_err(|err| request_failed(&shown, err))?
         {
             left = left
                 .checked_sub(chunk.len())
                 .with_context(|| format!("{shown} sent more than {most} bytes"))?;
-            output.write_all(&chunk).context("writing the download")?;
+            output
+                .write_all(&chunk)
+                .map_err(|why| anyhow::anyhow!("writing the download: {why}"))?;
         }
-        return Ok(());
+        return Ok(url);
     }
 }
 
 /// The one line `main` prints for a request that got no answer. The cause at
 /// the bottom of the chain is what tells a refused connection, a name that
 /// does not resolve and a certificate that does not verify apart.
-fn request_failed(url: &str, err: &reqwest::Error) -> anyhow::Error {
+fn request_failed(url: &str, err: reqwest::Error) -> anyhow::Error {
     let url = loggable_url(url);
     if err.is_timeout() {
         return anyhow::anyhow!("timed out waiting for {url}");
     }
-    let mut cause: &dyn std::error::Error = err;
+    let err = err.without_url();
+    let mut cause: &dyn std::error::Error = &err;
     while let Some(source) = cause.source() {
         cause = source;
     }
@@ -475,7 +501,7 @@ impl Transport for ReqwestTransport {
         let resp = builder
             .send()
             .await
-            .map_err(|err| request_failed(&req.url, &err))?;
+            .map_err(|err| request_failed(&req.url, err))?;
 
         let status = resp.status().as_u16();
         let content_type = resp
@@ -484,8 +510,8 @@ impl Transport for ReqwestTransport {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
         let body = response_body(status, resp.text().await)
-            .map_err(|err| request_failed(&req.url, &err))?;
-        debug!(status, content_type = content_type.as_deref(), "answer");
+            .map_err(|err| request_failed(&req.url, err))?;
+        debug!(status, "answer");
 
         Ok(LaneAnswer {
             status,
@@ -542,15 +568,19 @@ mod tests {
                     stream.write_all(response.as_bytes()).await.unwrap();
                 }
             };
+            let mut body = Vec::new();
             let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(server, download(&url, most))
+                tokio::join!(server, download_into(&url, most, &mut body))
             })
             .await
             .unwrap();
             if let Some(message) = failure {
-                assert!(result.unwrap_err().to_string().contains(message));
+                let why = result.unwrap_err().to_string();
+                assert!(why.contains(message), "{why}");
+                assert!(!why.contains("/start") && !why.contains("ticket"), "{why}");
             } else {
-                assert_eq!(result.unwrap(), b"done");
+                assert_eq!(body, b"done");
+                assert_eq!(result.unwrap().path(), "/next");
             }
         }
     }
@@ -565,7 +595,13 @@ mod tests {
             (&remote, "https://objects.example.com/build.tar.gz", true),
             (&remote, "http://127.0.0.1:9000/build.tar.gz", false),
             (&remote, "https://localhost/build.tar.gz", false),
+            (&remote, "https://localhost./build.tar.gz", false),
+            (&remote, "https://app.localhost/build.tar.gz", false),
             (&remote, "https://[::1]/build.tar.gz", false),
+            (&remote, "https://[::ffff:127.0.0.1]/build.tar.gz", false),
+            (&remote, "https://0.0.0.0/build.tar.gz", false),
+            (&remote, "https://[::]/build.tar.gz", false),
+            (&remote, "https://[::ffff:0.0.0.0]/build.tar.gz", false),
             (&local, "http://localhost:9000/build.tar.gz", true),
             (&local, "https://objects.example.com/build.tar.gz", true),
         ] {
