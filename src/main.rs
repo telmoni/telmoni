@@ -61,9 +61,9 @@ enum Cmd {
     /// Give a task to several agents or models, each in a copy of its own, and compare them.
     Eval(eval::EvalArgs),
 
-    /// Delete a chat's record, its snapshots of your files and its runs' copies.
+    /// Delete a chat's record, snapshots of your files and runs' copies, from any folder.
     Forget {
-        /// The chat, as `telmoni resume` lists it.
+        /// The chat, as `telmoni resume` lists it in the folder it started in.
         chat: String,
     },
 

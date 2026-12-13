@@ -36,7 +36,7 @@ fn eval_lists_and_shows_this_folders_evaluations() {
     let rows = [
         json!({ "evaluation": 1, "cwd": "/elsewhere", "at": now, "chat": "x",
             "task": "another folder's", "runs": [] }),
-        json!({ "evaluation": 1, "cwd": work, "at": now - 7_200, "chat": "one",
+        json!({ "evaluation": 1, "cwd": work, "at": now - 7_200, "chat": "1-2",
             "task": "make it\nwell", "base": "b", "test": "make test", "runs": [
                 { "run": 1, "agent": "runner", "model": "small", "by": "Runner · Small" },
                 { "run": 2, "agent": "runner", "model": "large", "by": "Runner · Large" },
@@ -53,14 +53,18 @@ fn eval_lists_and_shows_this_folders_evaluations() {
             "state": "failed (its agent ended)", "tests": null, "files": null, "added": null,
             "removed": null, "worked": 5, "tokens": null, "requests": 0, "result": null }),
         json!({ "evaluation": 1, "cwd": work, "kept": 1 }),
-        json!({ "evaluation": 2, "cwd": work, "at": now - 30, "chat": "two",
+        json!({ "evaluation": 2, "cwd": work, "at": now - 30, "chat": "3-4",
             "task": "paint \u{1b}[31mevery\u{1b}[0m wall of the house, and then each of its \
                      doors and windows too",
             "runs": [{ "run": 3, "by": "Fake" }] }),
     ];
     let chats = sandbox.telmoni_dir().join("chats");
-    std::fs::create_dir_all(chats.join("one.runs").join("1")).unwrap();
-    std::fs::write(chats.join("one.jsonl"), "").unwrap();
+    std::fs::create_dir_all(chats.join("1-2.runs").join("1")).unwrap();
+    std::fs::write(
+        chats.join("1-2.jsonl"),
+        format!("{}\n", json!({"started":1,"cwd":work})),
+    )
+    .unwrap();
     let record: String = rows.iter().map(|row| format!("{row}\n")).collect();
     std::fs::write(sandbox.telmoni_dir().join("evaluations.jsonl"), record).unwrap();
 
@@ -82,7 +86,7 @@ fn eval_lists_and_shows_this_folders_evaluations() {
          Task:\n\
          \x20 | make it\n\
          \x20 | well\n\
-         Chat: one (telmoni resume one reopens it)\n\
+         Chat: 1-2 (telmoni resume 1-2 reopens it)\n\
          Tests: make test\n\
          \x20 before it began: tests failed (exit 1) (3s)\n\
          \x20 #1 · Runner · Small · finished\n\
@@ -102,7 +106,7 @@ fn eval_lists_and_shows_this_folders_evaluations() {
          Task:\n\
          \x20 | paint [31mevery[0m wall of the house, and then each of its doors and windows \
          too\n\
-         Chat: two, since forgotten\n\
+         Chat: 3-4, since forgotten\n\
          Tests: none named\n\
          \x20 #3 · Fake · not compared yet\n\
          Choice: undecided\n"
@@ -113,6 +117,97 @@ fn eval_lists_and_shows_this_folders_evaluations() {
         stderr(&missing),
         "this folder holds no evaluation #3: telmoni eval list lists them\n"
     );
+}
+
+// A saved name that is not a chat's ID is never listed, suggested as a command or opened.
+#[test]
+fn saved_chat_ids_are_checked_before_listing_or_suggesting_a_command() {
+    use serde_json::json;
+    let sandbox = Sandbox::new();
+    let work = sandbox.work();
+    let config = sandbox.telmoni_dir();
+    let env = [("TELMONI_CONFIG_DIR", config.to_str().unwrap())];
+    let chats = config.join("chats");
+    for id in ["one", "../outside", "1-2", "3-4-5"] {
+        std::fs::create_dir_all(chats.join(format!("{id}.runs/1"))).unwrap();
+        let opening = json!({"started":1, "cwd":work});
+        std::fs::write(chats.join(format!("{id}.jsonl")), format!("{opening}\n")).unwrap();
+    }
+    let listed = sandbox.run(&["resume"], &env);
+    assert!(listed.status.success(), "{}", stderr(&listed));
+    let rows = stdout(&listed);
+    assert!(
+        rows.contains("  1-2  ") && rows.contains("  3-4-5  "),
+        "{rows}"
+    );
+    assert!(!rows.contains("  one  "), "{rows}");
+    for id in ["one", "../outside", "1-\u{1b}2"] {
+        let start =
+            json!({"evaluation":1,"cwd":work,"chat":id,"task":"still visible","runs":[{"run":1}]});
+        let measured = json!({"evaluation":1,"cwd":work,"run":1,"state":"finished"});
+        std::fs::write(
+            config.join("evaluations.jsonl"),
+            format!("{start}\n{measured}\n"),
+        )
+        .unwrap();
+        let result = sandbox.run(&["eval", "show", "1"], &env);
+        assert!(result.status.success(), "{}", stderr(&result));
+        let shown = stdout(&result);
+        assert!(
+            shown.contains("still visible") && shown.contains("finished"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("Chat:") && !shown.contains("its copy is kept"),
+            "{shown}"
+        );
+        for command in ["resume", "forget"] {
+            let refused = sandbox.run(&[command, id], &env);
+            assert_eq!(refused.status.code(), Some(1));
+            assert!(
+                stderr(&refused).contains("a chat is named by digits"),
+                "{id:?}"
+            );
+        }
+    }
+}
+
+// An evaluation offers its chat only when a whole record line opened it in this folder.
+#[test]
+fn evaluation_actions_require_a_complete_chat_opening_in_this_folder() {
+    use serde_json::json;
+    let sandbox = Sandbox::new();
+    let work = sandbox.work();
+    let config = sandbox.telmoni_dir();
+    let env = [("TELMONI_CONFIG_DIR", config.to_str().unwrap())];
+    let chats = config.join("chats");
+    std::fs::create_dir_all(chats.join("3-4-5.runs/1")).unwrap();
+    let start = json!({"evaluation":1,"cwd":work,"chat":"3-4-5","task":"task","runs":[{"run":1}]});
+    let measured = json!({"evaluation":1,"cwd":work,"run":1,"state":"finished"});
+    std::fs::write(
+        config.join("evaluations.jsonl"),
+        format!("{start}\n{measured}\n"),
+    )
+    .unwrap();
+    let here = json!({"started":3,"cwd":work});
+    let elsewhere = json!({"started":3,"cwd":sandbox.home()});
+    for (opening, expected) in [
+        (None, false),
+        (Some(format!("{elsewhere}\n")), false),
+        (Some(here.to_string()), false),
+        (Some(format!("{here}\n")), true),
+        (Some(format!("\nbroken\n{here}\n")), true),
+    ] {
+        if let Some(opening) = opening {
+            std::fs::write(chats.join("3-4-5.jsonl"), opening).unwrap();
+        }
+        let result = sandbox.run(&["eval", "show", "1"], &env);
+        assert!(result.status.success(), "{}", stderr(&result));
+        let shown = stdout(&result);
+        assert!(shown.contains("finished"), "{shown}");
+        assert_eq!(shown.contains("telmoni resume 3-4-5"), expected, "{shown}");
+        assert_eq!(shown.contains("its copy is kept"), expected, "{shown}");
+    }
 }
 
 // An evaluation is asked for with its task and the agents or models to try,

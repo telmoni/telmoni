@@ -498,6 +498,34 @@ fn an_open_chat_has_one_writer_and_reopens_only_in_its_own_folder() {
     assert!(sandbox.run(&["forget", chat], &[]).status.success());
 }
 
+/// A chat that reopens only in its own folder is forgotten from any folder, with all it keeps.
+#[cfg(unix)]
+#[test]
+fn forget_deletes_a_chat_started_in_another_folder() {
+    let sandbox = Sandbox::new();
+    let chats = sandbox.telmoni_dir().join("chats");
+    std::fs::create_dir_all(chats.join("1-2.runs").join("1")).unwrap();
+    std::fs::create_dir_all(chats.join("1-2.files")).unwrap();
+    let opening = serde_json::json!({ "started": 1, "cwd": sandbox.work() });
+    std::fs::write(chats.join("1-2.jsonl"), format!("{opening}\n")).unwrap();
+    let elsewhere = |command| {
+        sandbox
+            .command(&[command, "1-2"], &[])
+            .current_dir(sandbox.home())
+            .output()
+            .unwrap()
+    };
+    let refused = elsewhere("resume");
+    assert!(
+        stderr(&refused).contains("folder where it started"),
+        "{}",
+        stderr(&refused)
+    );
+    let forgot = elsewhere("forget");
+    assert!(forgot.status.success(), "{}", stderr(&forgot));
+    assert!(std::fs::read_dir(&chats).unwrap().next().is_none());
+}
+
 /// Reopening twice after a crash sends nothing until the saved prompt is reviewed and approved.
 #[cfg(unix)]
 #[test]

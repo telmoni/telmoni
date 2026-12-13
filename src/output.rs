@@ -45,6 +45,16 @@ pub(crate) fn clipped(line: &str) -> String {
     shown
 }
 
+/// How long ago, in its largest unit.
+pub(crate) fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "just now".to_owned(),
+        60..3_600 => format!("{}m ago", seconds / 60),
+        3_600..86_400 => format!("{}h ago", seconds / 3_600),
+        _ => format!("{}d ago", seconds / 86_400),
+    }
+}
+
 /// What starts every CLI session's token, as the platform names it.
 pub(crate) const CLI_TOKEN: &str = "tmc_";
 

@@ -8,12 +8,12 @@ use clap::Args;
 
 use crate::acp::{Agent, protocol};
 use crate::agents::{Roots, scan, sign_in_with};
-use crate::chat::{Event, Gone, Other, Place, Stopped, Terminal, now, record_lines, run, some};
+use crate::chat::record::{RUNS, SNAPSHOTS, chat_file, held_here, summary};
+use crate::chat::{Event, Gone, Other, Place, Stopped, Terminal, now, run, some};
 use crate::commands::agent::{ADD_ONE, asked};
 use crate::config::Config;
-use crate::output::{clipped, printable};
+use crate::output::{ago, printable};
 use crate::storage::{io_step, private_dir, private_file};
-use crate::text;
 
 /// Arguments for `telmoni chat`.
 #[derive(Debug, Args, Default)]
@@ -48,7 +48,8 @@ pub fn execute(args: ChatArgs, roots: &Roots, config: &Config, edge: Edge<'_>) -
     let record = edge
         .chats
         .as_ref()
-        .map(|dir| record_of(dir, &format!("{}-{}", now(), std::process::id())));
+        .map(|dir| chat_file(dir, &format!("{}-{}", now(), std::process::id())))
+        .transpose()?;
     hold(
         args.agent.as_deref(),
         roots,
@@ -85,10 +86,10 @@ pub async fn acp(
         let memories = memories.clone();
         let alive = alive.clone();
         let number = next.fetch_add(1, Ordering::Relaxed);
-        let record = record_of(
+        let record = chat_file(
             &chats,
             &format!("{}-{}-{number}", now(), std::process::id()),
-        );
+        )?;
         let (sender, events) = mpsc::channel();
         let (ready, opened) = futures::channel::oneshot::channel();
         let edge_input = sender.clone();
@@ -187,7 +188,7 @@ pub fn resume(args: ResumeArgs, roots: &Roots, config: &Config, edge: Edge<'_>) 
     let Some(held) = summary(&path) else {
         bail!("`{}` {NOT_HELD}", printable(&chat));
     };
-    if held.cwd.as_deref() != Some(edge.cwd) {
+    if held.cwd != edge.cwd {
         bail!("reopen this chat from the folder where it started");
     }
     if args.agent.is_none()
@@ -256,112 +257,6 @@ fn lock_chat(path: &Path) -> Result<std::fs::File> {
         Ok(()) => Ok(file),
         Err(std::fs::TryLockError::WouldBlock) => bail!("this chat is already open"),
         Err(std::fs::TryLockError::Error(err)) => Err(unlocked(err)),
-    }
-}
-
-/// The file of the chat `chat` in `dir`. ⚠ The name comes from the command
-/// line: only a name this CLI gives a chat is taken, so no path leads out.
-fn chat_file(dir: &Path, chat: &str) -> Result<PathBuf> {
-    let named = !chat.is_empty()
-        && chat.len() <= 40
-        && chat
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'-');
-    if !named {
-        bail!("a chat is named by digits and a hyphen, as telmoni resume lists it");
-    }
-    Ok(record_of(dir, chat))
-}
-
-/// Where the chat `chat` in `dir` is recorded.
-pub(crate) fn record_of(dir: &Path, chat: &str) -> PathBuf {
-    dir.join(format!("{chat}.jsonl"))
-}
-
-/// A chat as `resume` lists it.
-struct Held {
-    id: String,
-    started: u64,
-    turns: usize,
-    /// The names of the agents that worked in it, in order.
-    agents: Vec<String>,
-    /// The person's first message, in a line.
-    first: String,
-    last_agent: Option<String>,
-    cwd: Option<PathBuf>,
-}
-
-/// The chats in `dir` held in `cwd`, newest first.
-fn held_here(dir: &Path, cwd: &Path) -> Vec<Held> {
-    let mut found: Vec<Held> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| summary(&entry.path()))
-        .filter(|held| held.cwd.as_deref() == Some(cwd))
-        .collect();
-    found.sort_by(|a, b| b.started.cmp(&a.started).then(b.id.cmp(&a.id)));
-    found
-}
-
-/// What the record at `path` says of its chat; none when it is no record.
-fn summary(path: &Path) -> Option<Held> {
-    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-        return None;
-    }
-    let id = path.file_stem()?.to_str()?.to_owned();
-    let read = std::fs::read(path).ok()?;
-    let lines = record_lines(&read);
-    let opening = lines.first()?;
-    let field = |line: &serde_json::Value, key: &str| text(line, key).map(str::to_owned);
-    let mut held = Held {
-        id,
-        started: opening.get("started")?.as_u64()?,
-        turns: 0,
-        agents: Vec::new(),
-        first: String::new(),
-        last_agent: None,
-        cwd: field(opening, "cwd").map(PathBuf::from),
-    };
-    for line in &lines {
-        if held.last_agent.is_none() {
-            held.last_agent = field(line, "agent");
-        }
-        if let Some(name) = field(line, "name")
-            && field(line, "agent").is_some()
-            && !held.agents.contains(&printable(&name))
-        {
-            held.agents.push(printable(&name));
-        }
-        if let Some(active) = field(line, "working") {
-            held.last_agent = Some(active);
-        }
-        match field(line, "by").as_deref() {
-            // What a check found was sent for the person, not typed by them.
-            Some("developer") if line.get("told").is_some() => {}
-            Some("developer") => {
-                held.turns += 1;
-                if held.first.is_empty() {
-                    let text = field(line, "text").unwrap_or_default();
-                    let text = crate::chat::board::first_line(&text);
-                    held.first = clipped(&text);
-                }
-            }
-            Some(by) if line.get("working").is_none() => held.last_agent = Some(by.to_owned()),
-            Some(_) => {}
-            None => {}
-        }
-    }
-    Some(held)
-}
-
-/// How long ago, in its largest unit.
-pub(super) fn ago(seconds: u64) -> String {
-    match seconds {
-        0..60 => "just now".to_owned(),
-        60..3_600 => format!("{}m ago", seconds / 60),
-        3_600..86_400 => format!("{}h ago", seconds / 3_600),
-        _ => format!("{}d ago", seconds / 86_400),
     }
 }
 
@@ -644,14 +539,6 @@ pub(crate) fn no_longer_found(id: &str) -> anyhow::Error {
         printable(id)
     )
 }
-
-/// What ends the name of the folder a chat's snapshots of the files are
-/// kept in, beside its record.
-const SNAPSHOTS: &str = "files";
-
-/// What ends the name of the folder a chat's runs each have a copy of the
-/// repository in, beside its record.
-pub(crate) const RUNS: &str = "runs";
 
 /// What a chat named that has no record is told.
 const NOT_HELD: &str = "is no chat of yours: telmoni resume lists them";

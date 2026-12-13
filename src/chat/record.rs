@@ -1,17 +1,144 @@
 //! A chat's record on this machine: what was said, a line each, read back
 //! when the chat is resumed.
 
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use serde_json::{Value, json};
 use tracing::debug;
 
+use super::board::first_line;
 use super::handoff::Change;
 use super::{Beside, changes, evals, memories, now, number_at, restore};
+use crate::output::{clipped, printable};
 use crate::storage::{private_dir, private_file};
 use crate::text;
+
+/// What ends the name of the folder a chat's snapshots of the files are
+/// kept in, beside its record.
+pub(crate) const SNAPSHOTS: &str = "files";
+
+/// What ends the name of the folder a chat's runs each have a copy of the
+/// repository in, beside its record.
+pub(crate) const RUNS: &str = "runs";
+
+// An editor appends its thread number to the timestamp and process ID.
+fn valid_chat_id(id: &str) -> bool {
+    id.len() <= 40
+        && matches!(id.split('-').count(), 2 | 3)
+        && id
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Saved evaluations and terminal arguments both supply untrusted IDs.
+pub(crate) fn chat_file(dir: &Path, chat: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        valid_chat_id(chat),
+        "a chat is named by digits and hyphens, as telmoni resume lists it"
+    );
+    Ok(dir.join(format!("{chat}.jsonl")))
+}
+
+/// A chat as `resume` lists it.
+pub(crate) struct Held {
+    pub(crate) id: String,
+    pub(crate) started: u64,
+    pub(crate) turns: usize,
+    /// The names of the agents that worked in it, in order.
+    pub(crate) agents: Vec<String>,
+    /// The person's first message, in a line.
+    pub(crate) first: String,
+    pub(crate) last_agent: Option<String>,
+    pub(crate) cwd: PathBuf,
+}
+
+fn opening(row: &Value) -> Option<(u64, &Path)> {
+    Some((row.get("started")?.as_u64()?, Path::new(text(row, "cwd")?)))
+}
+
+/// A resume hint needs the chat's folder, without reading its whole history.
+pub(crate) fn recorded_here(path: &Path, cwd: &Path) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut file = BufReader::new(file);
+    let mut line = Vec::new();
+    while let Ok(1..) = file.read_until(b'\n', &mut line) {
+        if let Some(row) = record_lines(&line).first() {
+            return opening(row).is_some_and(|(_, folder)| folder == cwd);
+        }
+        line.clear();
+    }
+    false
+}
+
+/// The chats in `dir` held in `cwd`, newest first.
+pub(crate) fn held_here(dir: &Path, cwd: &Path) -> Vec<Held> {
+    let mut found: Vec<Held> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| summary(&entry.path()))
+        .filter(|held| held.cwd == cwd)
+        .collect();
+    found.sort_by(|a, b| b.started.cmp(&a.started).then(b.id.cmp(&a.id)));
+    found
+}
+
+/// What the record at `path` says of its chat; none when it is no record.
+pub(crate) fn summary(path: &Path) -> Option<Held> {
+    if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") || !path.is_file() {
+        return None;
+    }
+    let id = path
+        .file_stem()?
+        .to_str()
+        .filter(|id| valid_chat_id(id))?
+        .to_owned();
+    let read = std::fs::read(path).ok()?;
+    let lines = record_lines(&read);
+    let (started, cwd) = opening(lines.first()?)?;
+    let field = |line: &Value, key: &str| text(line, key).map(str::to_owned);
+    let mut held = Held {
+        id,
+        started,
+        turns: 0,
+        agents: Vec::new(),
+        first: String::new(),
+        last_agent: None,
+        cwd: cwd.to_owned(),
+    };
+    for line in &lines {
+        if held.last_agent.is_none() {
+            held.last_agent = field(line, "agent");
+        }
+        if let Some(name) = field(line, "name")
+            && field(line, "agent").is_some()
+            && !held.agents.contains(&printable(&name))
+        {
+            held.agents.push(printable(&name));
+        }
+        if let Some(active) = field(line, "working") {
+            held.last_agent = Some(active);
+        }
+        match field(line, "by").as_deref() {
+            // What a check found was sent for the person, not typed by them.
+            Some("developer") if line.get("told").is_some() => {}
+            Some("developer") => {
+                held.turns += 1;
+                if held.first.is_empty() {
+                    held.first = clipped(&first_line(text(line, "text").unwrap_or_default()));
+                }
+            }
+            Some(by) if line.get("working").is_none() => held.last_agent = Some(by.to_owned()),
+            Some(_) => {}
+            None => {}
+        }
+    }
+    Some(held)
+}
 
 /// One thing that happened in the chat, as a hand-over tells it.
 pub(super) enum Entry {
@@ -141,7 +268,10 @@ impl Record {
         if let Some(fields) = line.as_object_mut() {
             fields.insert("at".to_owned(), json!(now()));
         }
-        if let Err(why) = writeln!(file, "{line}").and_then(|()| file.flush()) {
+        let mut bytes = line.to_string().into_bytes();
+        bytes.push(b'\n');
+        // One write a row: a CLI killed mid-row leaves none half-written.
+        if let Err(why) = file.write_all(&bytes).and_then(|()| file.flush()) {
             debug!(%why, "the chat's record could not be written");
             self.file = None;
             self.unwritten = Some(why.to_string());
@@ -208,7 +338,7 @@ fn entries(lines: &[Value]) -> Vec<Entry> {
 }
 
 /// A crash can leave valid JSON without the newline that commits it.
-pub(crate) fn record_lines(record: &[u8]) -> Vec<Value> {
+fn record_lines(record: &[u8]) -> Vec<Value> {
     let end = record.iter().rposition(|&b| b == b'\n').unwrap_or(0);
     String::from_utf8_lossy(record.get(..end).unwrap_or_default())
         .lines()
@@ -242,6 +372,32 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only two or three runs of ASCII digits, within 40 bytes, name a chat's file.
+    #[test]
+    fn only_terminal_and_editor_ids_can_name_chat_files() {
+        let dir = Path::new("chats");
+        for id in ["1-2", "3-4-5", &format!("{}-1", "9".repeat(38))] {
+            assert_eq!(chat_file(dir, id).unwrap(), dir.join(format!("{id}.jsonl")));
+        }
+        for id in [
+            "",
+            "one",
+            "1",
+            "1--2",
+            "-1-2",
+            "1-2-",
+            "1-2-3-4",
+            "1-２",
+            "1-\n2",
+            "../1-2",
+            "/1-2",
+            "1-2\\3",
+            &format!("{}-1", "9".repeat(39)),
+        ] {
+            assert!(chat_file(dir, id).is_err(), "{id:?}");
+        }
+    }
 
     /// A record that can no longer be written keeps why until it is told.
     #[test]

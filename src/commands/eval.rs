@@ -10,11 +10,9 @@ use serde_json::Value;
 
 use crate::chat::evals::{Evaluations, Held, tests_said};
 use crate::chat::now;
-use crate::commands::chat::{RUNS, record_of};
-use crate::output::{clipped, one_line, printable};
+use crate::chat::record::{RUNS, chat_file, recorded_here};
+use crate::output::{ago, clipped, one_line, printable};
 use crate::text;
-
-use super::chat::ago;
 
 /// Arguments for `telmoni eval`.
 #[derive(Debug, Args)]
@@ -102,14 +100,21 @@ pub fn show(record: &Path, chats: &Path, cwd: &Path, number: usize) -> Result<()
     for line in task.lines() {
         say!("{}", crate::chat::check::quoted_line(line));
     }
-    let chat = field("chat");
-    if let Some(chat) = &chat {
-        if record_of(chats, chat).is_file() {
-            say!("Chat: {chat} (telmoni resume {chat} reopens it)");
-        } else {
+    let copies = if let Some(chat) = text(start, "chat")
+        && let Ok(path) = chat_file(chats, chat)
+    {
+        if !path.is_file() {
             say!("Chat: {chat}, since forgotten");
+            None
+        } else if recorded_here(&path, cwd) {
+            say!("Chat: {chat} (telmoni resume {chat} reopens it)");
+            Some(path.with_extension(RUNS))
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     match field("test") {
         Some(test) => say!("Tests: {test}"),
         None => say!("Tests: none named"),
@@ -144,12 +149,10 @@ pub fn show(record: &Path, chats: &Path, cwd: &Path, number: usize) -> Result<()
             state.unwrap_or_default()
         );
         say!("    {}", measures(measured, before));
-        let copy = chat.as_ref().map(|chat| {
-            record_of(chats, chat)
-                .with_extension(RUNS)
-                .join(id.to_string())
-        });
-        if copy.is_some_and(|copy| copy.is_dir()) {
+        if copies
+            .as_ref()
+            .is_some_and(|dir| dir.join(id.to_string()).is_dir())
+        {
             say!(
                 "    its copy is kept: /diff {id} in that chat shows it, /discard {id} deletes it"
             );
