@@ -11,6 +11,7 @@ pub mod acp_editor;
 pub mod agents;
 pub mod auth;
 pub mod chat;
+mod checkout;
 pub mod client;
 pub mod commands;
 pub mod config;

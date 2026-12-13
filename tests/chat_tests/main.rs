@@ -606,6 +606,8 @@ fn yes_then(asked: &str, leaving: &'static str) -> &'static str {
     }
 }
 
+const TOO_LARGE: &str = "the files here are more than 256 MiB together";
+
 /// A checkout of a test's own for a chat to be held in, deleted when the
 /// test ends: its files in `work`, and beside that a home for the person's
 /// Git settings, the stand-in, the chat's record and its snapshots.
@@ -634,6 +636,11 @@ impl Checkout {
 
     fn work(&self) -> PathBuf {
         self.0.join("work")
+    }
+
+    fn exceed_snapshot_limit(&self) {
+        let file = std::fs::File::create(self.work().join("large.bin")).unwrap();
+        file.set_len((1 << 28) + 1).unwrap();
     }
 
     fn environment(&self) -> Vec<(&'static str, std::ffi::OsString)> {
@@ -1034,6 +1041,13 @@ fn look(kept: &std::path::Path, said: &str) -> Vec<Step> {
 fn says_one() -> Checkout {
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
+    checkout
+}
+
+fn committed_one() -> Checkout {
+    let checkout = says_one();
+    checkout.git(&["add", "."]);
+    checkout.git(&["commit", "--quiet", "-m", "first"]);
     checkout
 }
 

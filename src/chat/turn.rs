@@ -6,9 +6,38 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::asks::Ask;
-use super::screen::{Called, Screen, said_in};
+use super::screen::{Called, Screen};
 use crate::acp;
 use crate::acp::{Agent, protocol};
+
+/// Keeps in `said` the text `update` adds to a turn.
+pub(super) fn said_in(said: &mut String, update: &protocol::SessionUpdate) {
+    match update {
+        protocol::SessionUpdate::AgentMessageChunk(chunk) => {
+            if let protocol::ContentBlock::Text(chunk) = &chunk.content {
+                said.push_str(&chunk.text);
+            }
+        }
+        // Text either side of a tool is two things said.
+        protocol::SessionUpdate::ToolCall(_) | protocol::SessionUpdate::ToolCallUpdate(_)
+            if !said.is_empty() && !said.ends_with('\n') =>
+        {
+            said.push('\n');
+        }
+        _ => {}
+    }
+}
+
+/// The text of an answer its agent revised, which replaces what the turn kept.
+pub(super) fn revised_text(chunks: &[protocol::ContentChunk]) -> String {
+    chunks
+        .iter()
+        .filter_map(|chunk| match &chunk.content {
+            protocol::ContentBlock::Text(part) => Some(part.text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
 
 /// One prompt and what the agent does with it.
 pub(super) struct Turn {
@@ -22,7 +51,7 @@ pub(super) struct Turn {
     pub(super) asks: VecDeque<Ask>,
     pub(super) cancelling: bool,
     pub(super) handoff: bool,
-    pub(super) not_inserted: bool,
+    not_inserted: bool,
     /// What the agent has said in it.
     pub(super) said: String,
     /// The files it has changed, as it said.
@@ -42,6 +71,16 @@ impl Turn {
             said: String::new(),
             files: Vec::new(),
         }
+    }
+
+    /// A cancellation before insertion looks like any other cancellation after conversion.
+    pub(super) fn response(&mut self, result: Result<acp::Answer, acp::RpcError>) -> super::Ended {
+        self.not_inserted = matches!(result, Ok(acp::Answer::NotInserted));
+        acp::turn(result)
+    }
+
+    pub(super) fn delivered(&self, result: &super::Ended) -> bool {
+        result.is_ok() && !self.not_inserted
     }
 
     /// Keeps what `update` adds to the turn's record: its text, and the

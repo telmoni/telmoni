@@ -101,8 +101,7 @@ fn a_timed_out_run_retires_its_worker_before_recording_the_clone() {
 // developer's has changed, nor anything of their Git.
 #[test]
 fn a_run_works_in_a_copy_of_its_own_and_its_turn_is_drawn_whole() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     checkout.write("gone.txt", "going\n");
     checkout.git(&["add", "."]);
     checkout.git(&["commit", "--quiet", "-m", "first"]);
@@ -268,8 +267,7 @@ fn a_run_works_in_a_copy_of_its_own_and_its_turn_is_drawn_whole() {
 // message; nothing of the developer's Git changes.
 #[test]
 fn a_runs_work_is_kept_on_a_yes_merged_with_what_changed_since() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     checkout.write("b.txt", "b\n");
     checkout.git(&["add", "."]);
     checkout.git(&["commit", "--quiet", "-m", "first"]);
@@ -451,10 +449,7 @@ fn a_runs_work_is_kept_on_a_yes_merged_with_what_changed_since() {
 // once the files go together, keeping it asks as it always does.
 #[test]
 fn a_runs_work_that_conflicts_is_shown_and_changes_nothing() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let release = checkout.0.join("release");
     support::fifo(&release);
     let files = |checkout: &Checkout| ["a.txt", "b.txt"].map(|path| checkout.read(path));
@@ -607,10 +602,7 @@ fn a_runs_work_that_conflicts_is_shown_and_changes_nothing() {
 // never one still waiting behind it.
 #[test]
 fn a_runs_permission_requests_and_the_writers_are_answered_one_at_a_time() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let (release, after) = (checkout.0.join("release"), checkout.0.join("after"));
     support::fifo(&release);
     support::fifo(&after);
@@ -725,10 +717,7 @@ fn a_runs_permission_requests_and_the_writers_are_answered_one_at_a_time() {
 // in the session it has. A run with no agent left is sent nothing.
 #[test]
 fn a_run_stopped_leaves_its_copy_and_the_others_at_work() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let spun = checkout.0.join("spun");
     support::fifo(&spun);
 
@@ -867,10 +856,7 @@ fn a_run_stopped_leaves_its_copy_and_the_others_at_work() {
 // model is not sent its task, and fails saying why.
 #[test]
 fn a_run_works_on_the_model_named_and_never_on_another() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let prompted = checkout.0.join("prompted");
     // Any message after its last answer would be its task.
     let never_prompted = || {
@@ -1024,10 +1010,7 @@ fn a_run_works_on_the_model_named_and_never_on_another() {
 // run discarded is listed so, and nothing more is done with it.
 #[test]
 fn a_run_discarded_on_a_yes_is_stopped_and_its_copy_deleted() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let (spun, ended) = (checkout.0.join("spun"), checkout.0.join("ended"));
     support::fifo(&spun);
     let home = |id: &str| checkout.0.join("chats").join("one.runs").join(id);
@@ -1163,10 +1146,7 @@ fn a_run_discarded_on_a_yes_is_stopped_and_its_copy_deleted() {
 #[test]
 fn quitting_with_a_run_at_work_waits_for_it_or_stops_it() {
     for answer in ["stop", "wait"] {
-        let checkout = Checkout::new();
-        checkout.write("a.txt", "one\n");
-        checkout.git(&["add", "."]);
-        checkout.git(&["commit", "--quiet", "-m", "first"]);
+        let checkout = committed_one();
         let (spun, release) = (checkout.0.join("spun"), checkout.0.join("release"));
         support::fifo(&spun);
         support::fifo(&release);
@@ -1274,10 +1254,7 @@ fn quitting_with_a_run_at_work_waits_for_it_or_stops_it() {
 // takes the next number.
 #[test]
 fn a_reopened_chat_keeps_its_runs_and_numbers_the_next_after_them() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let spun = checkout.0.join("spun");
     support::fifo(&spun);
 
@@ -1450,10 +1427,7 @@ fn a_reopened_chat_keeps_its_runs_and_numbers_the_next_after_them() {
 // work, and a run with no recorded chat or no Git working tree to copy.
 #[test]
 fn what_cannot_be_done_with_runs_is_said_and_starts_nothing() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let mut first = opening_as("Runner", json!(null));
     first.extend([
         prompt("one"),
@@ -1622,10 +1596,7 @@ fn what_cannot_be_done_with_runs_is_said_and_starts_nothing() {
 // merged with what they have become.
 #[test]
 fn a_runs_work_is_not_kept_into_files_that_changed_after_they_were_shown() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let mut runner = opening_as("Runner", json!(null));
     runner.extend([
         prompt("add"),
@@ -1729,10 +1700,7 @@ fn a_runs_work_is_not_kept_into_files_that_changed_after_they_were_shown() {
 // the run goes on to its end.
 #[test]
 fn a_runs_permission_request_cancels_a_preview_and_is_refused_once_input_ends() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let ask = checkout.0.join("ask");
     support::fifo(&ask);
     let mut runner = opening_as("Runner", json!(null));
@@ -1810,10 +1778,7 @@ fn a_runs_permission_request_cancels_a_preview_and_is_refused_once_input_ends() 
 // writer's next.
 #[test]
 fn permission_requests_are_shown_oldest_first_whoever_made_them() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let got = |name: &str| checkout.0.join(name);
     for fifo in ["run", "writer", "after"] {
         support::fifo(&got(fifo));
@@ -1905,10 +1870,7 @@ fn permission_requests_are_shown_oldest_first_whoever_made_them() {
 // and how full the agent says its context is.
 #[test]
 fn a_runs_use_is_counted_apart_as_its_agent_said_it() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
 
     let mut runner = opening_as("Runner", json!(null));
     runner.extend([

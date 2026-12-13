@@ -3,6 +3,7 @@
 //! run changes reaches the developer's folder until they say yes to it.
 
 mod keeping;
+mod types;
 mod worker;
 
 use std::collections::BTreeSet;
@@ -12,8 +13,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::acp::{self, protocol, text};
+use crate::acp::{self, protocol};
 use crate::output::{printable, printable_error};
+use crate::text;
 
 use super::changes::{self, some};
 use super::memories::Block;
@@ -22,12 +24,12 @@ use super::snapshots::Change;
 use super::testing::{self, STOPPING, Tests};
 use super::{
     Ask, Beside, Chat, Drawing, Entry, Role, Screen, Target, Use, addressed, board, lines, now,
-    settings,
+    record, settings,
 };
 
-pub(crate) use keeping::delete;
+pub use types::{Start, Update, View};
+pub use worker::Worker;
 pub(super) use worker::{Origin, laid_out};
-pub use worker::{Start, Update, View, Worker};
 
 /// The most runs at work at once.
 pub(super) const AT_ONCE: usize = 3;
@@ -445,7 +447,7 @@ impl Run {
     /// Keeps what `update` adds to the turn going: what its agent says,
     /// and all of it as a screen draws a turn.
     fn heard(&mut self, update: &protocol::SessionUpdate) {
-        super::said_in(&mut self.said, update);
+        super::turn::said_in(&mut self.said, update);
         if let protocol::SessionUpdate::Plan(plan) = update {
             self.plan = board::steps(plan);
         }
@@ -746,8 +748,8 @@ impl Chat<'_> {
         // Signed with the agent's name as the chat knows it, until it says its own.
         let mut row = json!({ "run": id, "runAgent": wanted.agent, "runSigned": wanted.name,
             "runTask": wanted.task, "runBase": base });
-        row = changes::with(row, "runModel", wanted.model.as_deref());
-        row = changes::with(row, "runTest", wanted.test.as_deref());
+        row = record::with(row, "runModel", wanted.model.as_deref());
+        row = record::with(row, "runTest", wanted.test.as_deref());
         if let (Some(eval), Some(fields)) = (eval, row.as_object_mut()) {
             fields.insert("runEval".to_owned(), json!(eval));
         }
@@ -890,7 +892,7 @@ impl Chat<'_> {
                 }
             }
             Update::Revised(chunks) => {
-                run.said = super::screen::revised_text(&chunks);
+                run.said = super::turn::revised_text(&chunks);
                 let mut drawn = Screen::apart(&mut run.drawn, std::mem::take(&mut run.drawing));
                 drawn.revised(chunks)?;
                 run.drawing = drawn.drawing();
@@ -1036,7 +1038,7 @@ impl Chat<'_> {
             json!({ "run": id, "runEnd": state, "runBy": agent, "signed": signed, "text": text });
         let (row, test) = self.measured(id, row);
         let result = files.and_then(Result::ok);
-        let row = changes::with(row, "runResult", result.as_deref());
+        let row = record::with(row, "runResult", result.as_deref());
         self.record.push(
             Entry::Agent {
                 by: signed,

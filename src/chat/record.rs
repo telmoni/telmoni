@@ -10,8 +10,8 @@ use tracing::debug;
 
 use super::handoff::Change;
 use super::{Beside, changes, evals, memories, now, number_at, restore};
-use crate::acp::text;
 use crate::storage::{private_dir, private_file};
+use crate::text;
 
 /// One thing that happened in the chat, as a hand-over tells it.
 pub(super) enum Entry {
@@ -85,21 +85,15 @@ impl Record {
         match opened {
             Ok(mut file) => {
                 if let Some(earlier) = &earlier {
-                    let last_complete = earlier
-                        .iter()
-                        .rposition(|&b| b == b'\n')
-                        .map_or(0, |i| i + 1);
-                    let complete =
-                        String::from_utf8_lossy(earlier.get(..last_complete).unwrap_or_default());
-                    record.entries = entries(&complete);
-                    let rows = record_lines(&complete);
+                    let rows = record_lines(earlier);
+                    record.entries = entries(&rows);
                     record.change = Change::last(&rows);
                     record.beside = restore(&rows);
                     record.evals = evals::restore(&rows);
                     record.given = memories::restore(&rows);
                     record.files = changes::Files::replay(&rows);
                     // End a torn row before appending, without turning it into a committed event.
-                    if last_complete != earlier.len()
+                    if earlier.last().is_some_and(|&last| last != b'\n')
                         && let Err(why) = file.write_all(b"!\n")
                     {
                         return (record, Some(why.to_string()));
@@ -155,10 +149,17 @@ impl Record {
     }
 }
 
+/// `row` with `key` set to `value`, when there is one.
+pub(super) fn with(mut row: Value, key: &str, value: Option<&str>) -> Value {
+    if let (Some(fields), Some(value)) = (row.as_object_mut(), value) {
+        fields.insert(key.to_owned(), json!(value));
+    }
+    row
+}
+
 /// The turns a record's lines hold, each signed as it was: the person's
 /// to the agent they went to, by its name, and each agent's.
-fn entries(record: &str) -> Vec<Entry> {
-    let lines = record_lines(record);
+fn entries(lines: &[Value]) -> Vec<Entry> {
     let named = |id: &str| {
         lines
             .iter()
@@ -206,10 +207,10 @@ fn entries(record: &str) -> Vec<Entry> {
         .collect()
 }
 
-/// A record's lines as JSON; one that does not parse, a line cut short by a
-/// crash say, is passed over.
-pub(crate) fn record_lines(record: &str) -> Vec<Value> {
-    record
+/// A crash can leave valid JSON without the newline that commits it.
+pub(crate) fn record_lines(record: &[u8]) -> Vec<Value> {
+    let end = record.iter().rposition(|&b| b == b'\n').unwrap_or(0);
+    String::from_utf8_lossy(record.get(..end).unwrap_or_default())
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect()

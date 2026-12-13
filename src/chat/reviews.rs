@@ -10,8 +10,9 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::acp::{self, Agent, Answer, Incoming, models, protocol, text};
+use crate::acp::{self, Agent, Answer, Incoming, models, protocol};
 use crate::output::printable;
+use crate::text;
 
 use super::testing::{STOPPED, STOPPING};
 use super::{Event, START_LIMIT, lines};
@@ -99,7 +100,7 @@ impl Worker {
                             return Ok(ended(&answer));
                         }
                         Incoming::Revised(chunks) => {
-                            let text = super::screen::revised_text(&chunks);
+                            let text = super::turn::revised_text(&chunks);
                             mid_line = !text.is_empty() && !text.ends_with('\n');
                             if !update(Update::Revised(text)) {
                                 break;
@@ -213,18 +214,14 @@ fn request(
     let method = asking.method().to_owned();
     let id = asked(agent, asking, DISCONNECTED)?;
     let until = Instant::now() + START_LIMIT;
-    while let Some(message) = events
-        .recv_timeout(until.saturating_duration_since(Instant::now()))
-        .context("reviewer did not finish starting")?
+    while let Some(message) =
+        acp::receive_before(events, until).context("reviewer did not finish starting")?
     {
         match message {
             Incoming::Response { id: got, result } if got == id => {
                 return result.map_err(|_| anyhow::anyhow!("reviewer refused {method}"));
             }
             other => refuse(agent, other, DISCONNECTED)?,
-        }
-        if Instant::now() >= until {
-            bail!("reviewer did not finish starting");
         }
     }
     bail!(STOPPED)
@@ -244,8 +241,8 @@ pub(super) fn refuse(agent: &mut Agent, message: Incoming, gone: &'static str) -
 use super::check::Opening;
 use super::memories::Block;
 use super::{
-    Asked, Beside, Chat, Entry, Role, Screen, Turn, Use, board, changes, chat_command, evals,
-    named_among, runs,
+    Asked, Beside, Chat, Entry, Role, Screen, Turn, Use, board, chat_command, evals, named_among,
+    record, runs,
 };
 
 /// What a reviewer can reach, as the person is told before one starts.
@@ -593,7 +590,7 @@ impl Chat<'_> {
     ) -> Result<Option<usize>> {
         let id = self.runs.len() + 1;
         let row = json!({"reviewRun":id,"reviewAgent":agent,"reviewTask":task});
-        let row = changes::with(row, "reviewSent", sent.as_deref());
+        let row = record::with(row, "reviewSent", sent.as_deref());
         if self.record.checkpoint(row).is_err() {
             screen.aside("(review did not start: its approval could not be saved)")?;
             return Ok(None);

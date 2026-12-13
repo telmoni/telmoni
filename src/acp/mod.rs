@@ -19,6 +19,8 @@ use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use serde_json::Value;
 use tracing::debug;
 
+use crate::text;
+
 mod shared;
 pub(crate) mod v1;
 mod v2;
@@ -32,7 +34,7 @@ use shared::group::{DONE, GroupSignal, LAST_WORDS, signal_group, spawned, watche
 pub use shared::group::{WATCH_COMMAND, watch};
 pub(crate) use shared::group::{end_group, own_group};
 pub use shared::probe::{PATIENCE, Patience, ask};
-pub(crate) use shared::probe::{ask_programs, unanswered};
+pub(crate) use shared::probe::{ask_programs, receive_before, unanswered};
 #[cfg(target_os = "linux")]
 use shared::review;
 pub(crate) use shared::types::Modes;
@@ -113,7 +115,7 @@ impl RpcError {
     /// A worker's diagnostic can reach the terminal, the editor and a saved handover.
     fn reported(code: i32, message: &str) -> Self {
         let message = crate::output::one_line(message);
-        let message = if crate::chat::memories::secret_like(&message).is_some() {
+        let message = if crate::output::secret_like(&message).is_some() {
             "the agent reported an error containing a possible credential".to_owned()
         } else {
             message
@@ -228,7 +230,7 @@ impl Agent {
         watch: Option<&Path>,
         sink: impl Fn(Incoming) + Send + Sync + 'static,
     ) -> Result<(Self, PathBuf)> {
-        let folder = checkout_folder(tree, within)?;
+        let folder = crate::checkout::folder(tree, within)?;
         Ok((Self::launch(command, &folder, watch, sink)?, folder))
     }
 
@@ -403,15 +405,6 @@ impl Drop for Agent {
     }
 }
 
-/// The folder `within` of the checkout `tree`, where a run's agent and a
-/// project's tests are started.
-fn checkout_folder(tree: &Path, within: &Path) -> Result<PathBuf> {
-    if !crate::chat::snapshots::downward(within) {
-        bail!("a run's folder must be inside its checkout");
-    }
-    Ok(tree.canonicalize()?.join(within))
-}
-
 /// The file a reviewer names by its place in its copy, as the folder has it.
 pub(crate) fn copied(path: &Path) -> Option<&Path> {
     #[cfg(target_os = "linux")]
@@ -423,54 +416,6 @@ pub(crate) fn copied(path: &Path) -> Option<&Path> {
         let _ = path;
         None
     }
-}
-
-/// How long Git is given to read a run's checkout, in seconds.
-const READING: u32 = 300;
-
-/// How Git is started to read the run's checkout `tree`, with the chat's
-/// store `store` and the run's own folder `own`: stopped once it has taken
-/// [`READING`] where the system can, since an agent changes what it reads.
-pub(crate) fn checkout_view(
-    tree: &Path,
-    store: &Path,
-    own: &Path,
-) -> Result<crate::chat::runs::View> {
-    let git = crate::chat::snapshots::GIT;
-    let start = if Path::new(TIMEOUT).is_file() {
-        vec![
-            TIMEOUT.into(),
-            "-k".into(),
-            "5".into(),
-            READING.to_string().into(),
-            git.into(),
-        ]
-    } else {
-        vec![git.into()]
-    };
-    Ok(crate::chat::runs::View {
-        start,
-        store: store.canonicalize()?,
-        work: tree.canonicalize()?,
-        own: own.canonicalize()?,
-    })
-}
-
-const TIMEOUT: &str = "/usr/bin/timeout";
-
-/// The command that runs a project's tests, `command`, with the system's
-/// shell in the folder `within` of the checkout `tree`. ⚠ The code it runs
-/// may be an agent's, and it runs as the person's own tests do.
-pub(crate) fn tests_apart(
-    command: &str,
-    tree: &Path,
-    within: &Path,
-) -> Result<(Command, Box<dyn Send>)> {
-    let mut start = Command::new("/bin/sh");
-    start
-        .args(["-c", command])
-        .current_dir(checkout_folder(tree, within)?);
-    Ok((start, Box::new(())))
 }
 
 /// Raw input has no SDK schema, so permissions and tool updates must interpret it alike.
@@ -485,10 +430,6 @@ fn is_message(line: &str) -> bool {
             && (text(&message, "method").is_some()
                 || message.get("id").is_some_and(|id| !id.is_null()))
     })
-}
-
-pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
 }
 
 type Sink = Arc<dyn Fn(Incoming) + Send + Sync>;

@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use nix::libc;
 
-use crate::chat::snapshots;
+use crate::checkout;
 use crate::storage::fresh_dir;
 
 /// How a copy's folder is named under `/tmp`, and the copy inside it.
@@ -51,12 +51,12 @@ impl Review {
         let cwd = cwd.canonicalize()?;
         let top = File::open(&cwd)?;
         let open = format!("/proc/self/fd/{}", top.as_raw_fd());
-        let files = snapshots::listing(open, git_environment).output()?;
+        let files = checkout::listing(open, git_environment).output()?;
         if !files.status.success() {
             bail!("a review needs a Git working directory");
         }
         let tree = self.tree();
-        for name in snapshots::names(&files.stdout) {
+        for name in checkout::names(&files.stdout) {
             check_cancelled(cancelled)?;
             let name = Path::new(OsStr::from_bytes(name));
             if name.components().all(shareable) {
@@ -79,7 +79,7 @@ fn shareable(component: Component<'_>) -> bool {
     let Component::Normal(name) = component else {
         return false;
     };
-    !snapshots::secret(name.as_bytes())
+    !checkout::secret(name.as_bytes())
         && !matches!(name.as_bytes(), b".git" | b"scratch" | b"target")
 }
 
@@ -162,7 +162,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
-    use crate::chat::snapshots::GIT;
+    use crate::checkout::GIT;
 
     #[test]
     fn a_working_file_that_cannot_be_copied_is_named() -> Result<()> {

@@ -114,15 +114,7 @@ fn check_at_a_terminal_starts_the_agent_in_a_copy_on_a_yes() {
     let mut terminal = OnATerminal::running(&sandbox, &["check"], "");
     terminal.until(b"Check with opencode");
     terminal.until(b"  | +two");
-    terminal.until(b"? Start this check?");
-    // A yes typed before the question could be read is asked for again.
-    loop {
-        terminal.keys(b"yes\n");
-        let starting: &[u8] = b"(check \xc2\xb7 opencode \xc2\xb7 starting)";
-        if terminal.until_one_of(&[starting, b"answer it again)"]) == 0 {
-            break;
-        }
-    }
+    terminal.confirm_check();
     let (status, written) = terminal.ended_with();
     let written = String::from_utf8_lossy(&written).replace("\r\n", "\n");
     let (_, after) = written.rsplit_once("starting)\n").unwrap();

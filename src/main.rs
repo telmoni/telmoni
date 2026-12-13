@@ -345,16 +345,13 @@ fn chat_here(
         evaluations: Some(telmoni_dir.join(EVALUATIONS)),
         memories: Some(telmoni_dir.join(MEMORIES)),
     };
-    match opened {
-        Opened::New(args) => chat::execute(args, &agent_roots(telmoni_dir), config, edge),
-        Opened::Again(args) => chat::resume(args, &agent_roots(telmoni_dir), config, edge),
-        Opened::Begun(_) => chat::execute(
-            chat::ChatArgs::default(),
-            &agent_roots(telmoni_dir),
-            config,
-            edge,
-        ),
-    }
+    let roots = agent_roots(telmoni_dir);
+    let args = match opened {
+        Opened::New(args) => args,
+        Opened::Again(args) => return chat::resume(args, &roots, config, edge),
+        Opened::Begun(_) => chat::ChatArgs::default(),
+    };
+    chat::execute(args, &roots, config, edge)
 }
 
 /// The folder this machine's chats are recorded in.

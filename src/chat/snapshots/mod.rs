@@ -6,17 +6,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io::{Read as _, Write as _};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 
 use super::runs::View;
+use crate::checkout::{GIT, downward, listing, names, sealed, secret, theirs};
 use crate::output::printable;
 use crate::storage::private_dir;
-
-pub(crate) const GIT: &str = "/usr/bin/git";
 
 /// A store reads every file as its bytes, whatever the folder's own
 /// attributes say of line endings and filters.
@@ -1065,52 +1064,6 @@ fn above(path: &Path) -> Option<&Path> {
     path.parent().filter(|above| !above.as_os_str().is_empty())
 }
 
-/// `program`, Git or what starts it, in `cwd`, told nothing of the person's
-/// settings.
-pub(crate) fn sealed(program: impl AsRef<OsStr>, cwd: impl AsRef<Path>) -> Command {
-    let mut git = Command::new(program);
-    git.current_dir(cwd)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .stdin(Stdio::null());
-    git
-}
-
-/// Git on the developer's repository at `cwd`, to read it: its settings and
-/// the person's, from `environment`, decide what is ignored. ⚠ It starts no hook
-/// or monitor and takes no lock there, but `status` runs a filter they name.
-pub(crate) fn theirs(cwd: impl AsRef<Path>, environment: &[(&str, OsString)]) -> Command {
-    let mut git = Command::new(GIT);
-    git.args(["-c", "core.fsmonitor=false"])
-        .args(["-c", "core.hooksPath=/dev/null"])
-        .current_dir(cwd)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .envs(environment.iter().map(|(key, value)| (*key, value)))
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .stdin(Stdio::null());
-    git
-}
-
-/// [`theirs`] listing the files in the folder, each name ended with a zero
-/// byte: those tracked, and those untracked that no ignore rule leaves out.
-pub(crate) fn listing(cwd: impl AsRef<Path>, environment: &[(&str, OsString)]) -> Command {
-    let mut git = theirs(cwd, environment);
-    git.args([
-        "ls-files",
-        "--cached",
-        "--others",
-        "--exclude-standard",
-        "--deduplicate",
-        "-z",
-        "--",
-        ".",
-    ]);
-    git
-}
-
 /// Why `git` could not be started, naming what was.
 fn starting(git: &Command) -> String {
     format!("starting {}", Path::new(git.get_program()).display())
@@ -1167,13 +1120,6 @@ fn tabbed(row: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((row.get(..at)?, row.get(at + 1..)?))
 }
 
-/// The names in a list Git ended each with a zero byte.
-pub(crate) fn names(listed: &[u8]) -> impl Iterator<Item = &[u8]> {
-    listed
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-}
-
 /// `names`, each ended with a zero byte, as Git reads a list.
 fn joined<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut list = Vec::new();
@@ -1184,22 +1130,10 @@ fn joined<'a>(names: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
     list
 }
 
-/// Whether a file named `name` may hold a secret, which no snapshot or
-/// review copy takes: `.env*` and `credentials.json`.
-pub(crate) fn secret(name: &[u8]) -> bool {
-    name.starts_with(b".env") || name == b"credentials.json"
-}
-
 /// Whether a snapshot covers the file `name`. ⚠ Never a [`secret`] one.
 fn covered(name: &[u8]) -> bool {
     name.split(|byte| *byte == b'/')
         .all(|part| !secret(part) && !part.starts_with(UNFINISHED.as_bytes()))
-}
-
-/// Whether `path` only goes down: no root, `.` or `..` in it.
-pub(crate) fn downward(path: &Path) -> bool {
-    path.components()
-        .all(|part| matches!(part, Component::Normal(_)))
 }
 
 /// What Git `said` as a path.

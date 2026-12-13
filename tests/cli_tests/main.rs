@@ -380,11 +380,21 @@ impl OnATerminal {
         self.master.write_all(keys).unwrap();
     }
 
-    /// Wait for the editor to accept answers before confirming a preview.
     fn confirm(&mut self, done: &[u8]) {
         self.until(b"yes or no? ");
+        self.answer_yes(b"yes\r", done);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn confirm_check(&mut self) {
+        self.until(b"? Start this check?");
+        self.answer_yes(b"yes\n", b"(check \xc2\xb7 opencode \xc2\xb7 starting)");
+    }
+
+    /// The CLI rejects answers typed before the question could be read.
+    fn answer_yes(&mut self, keys: &[u8], done: &[u8]) {
         loop {
-            self.keys(b"yes\r");
+            self.keys(keys);
             if self.until_one_of(&[done, b"answer it again)"]) == 0 {
                 break;
             }

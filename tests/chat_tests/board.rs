@@ -11,10 +11,7 @@ const BOARD_HEAD: &str = "Board · Up and Down pick · Enter opens one · q goes
 // turns; `q` goes back to the list, then to the chat, and nothing was sent.
 #[test]
 fn the_board_lists_the_writer_and_each_run_and_opens_one() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
 
     let mut runner = opening_as("Runner", json!(null));
     runner.extend([
@@ -126,10 +123,7 @@ fn the_board_lists_the_writer_and_each_run_and_opens_one() {
 // chat, where a line answers it.
 #[test]
 fn a_permission_request_made_while_the_board_shows_waits_on_it() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let release = checkout.0.join("release");
     support::fifo(&release);
 
@@ -216,10 +210,7 @@ fn a_permission_request_made_while_the_board_shows_waits_on_it() {
 // the files it changed, without the board being opened again.
 #[test]
 fn a_run_that_ends_while_the_board_shows_is_listed_with_its_files() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let release = checkout.0.join("release");
     support::fifo(&release);
 
@@ -291,10 +282,7 @@ fn a_run_that_ends_while_the_board_shows_is_listed_with_its_files() {
 // at the chat; a key pressed as the board went acts on nothing.
 #[test]
 fn a_question_takes_the_screen_back_from_the_board() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let mut writer = opening();
     writer.push(Step::UntilInputCloses);
     let mut frames = Vec::new();
@@ -517,10 +505,7 @@ fn the_board_shows_a_reviews_plan_and_its_answer_as_it_comes() {
 // The writer opened on the board: what it was sent and what it answered.
 #[test]
 fn the_board_opens_the_writer_on_its_turns() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let mut writer = opening();
     writer.extend([
         prompt("go"),

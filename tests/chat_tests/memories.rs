@@ -541,10 +541,7 @@ fn a_review_opens_with_the_folders_memories() {
 // given the same.
 #[test]
 fn runs_open_with_the_folders_memories() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let got = |name: &str| checkout.0.join(name);
     remembered(&checkout, &["Tests run with make check"]);
     let block = memories_block(&[(1, "Tests run with make check")]);
@@ -603,10 +600,7 @@ fn runs_open_with_the_folders_memories() {
         "{hints}"
     );
 
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let got = |name: &str| checkout.0.join(name);
     remembered(&checkout, &["Tests run with make check"]);
     let mut small = opening_as("Runner", offering("small", &MODELS));

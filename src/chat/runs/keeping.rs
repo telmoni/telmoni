@@ -2,7 +2,7 @@
 //! discarded.
 
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use serde_json::json;
@@ -12,55 +12,13 @@ use super::{Keeping, among};
 use crate::chat::changes::{drawn, most, paths, shown, some};
 use crate::chat::snapshots::{Change, How, Merged, Store};
 use crate::chat::testing::STOPPED;
-use crate::chat::{Asked, Chat, Pending, Screen, changes, lines};
+use crate::chat::{Asked, Chat, Pending, Screen, changes, lines, record};
 use crate::output::{printable, printable_error};
 
 /// The most files a run's conflicts are shown in, and the most lines of each.
 const CONFLICTS: usize = 10;
 
 const MARKED: usize = 30;
-
-/// Deletes the folder `home`, a run's own or all of a chat's runs, with
-/// what is in it; one that is not there is deleted already. ⚠ Only once no
-/// agent is left that could write there: a folder an agent left closed to
-/// its owner is opened first, and no link is followed.
-pub(crate) fn delete(home: &Path) -> std::io::Result<()> {
-    let gone = |deleted: std::io::Result<()>| match deleted {
-        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        deleted => deleted,
-    };
-    match gone(std::fs::remove_dir_all(home)) {
-        Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => {
-            open_up(home);
-            gone(std::fs::remove_dir_all(home))
-        }
-        deleted => deleted,
-    }
-}
-
-/// Lets their owner list, enter and change each folder under `folder`,
-/// and it: what cannot be changed is left, for the deleting to name.
-fn open_up(folder: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Ok(found) = folder.symlink_metadata() else {
-            return;
-        };
-        // ⚠ A link is no folder here: what it names is not this run's.
-        if !found.is_dir() {
-            return;
-        }
-        let mut allowed = found.permissions();
-        allowed.set_mode(allowed.mode() | 0o700);
-        let _ = std::fs::set_permissions(folder, allowed);
-        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-            open_up(&entry.path());
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = folder;
-}
 
 /// The lines `change` added and removed, in brackets after a space, where
 /// it is of text.
@@ -387,7 +345,7 @@ impl Chat<'_> {
             line.push_str(&format!("; not kept: {}", most(&not)));
         }
         let row = json!({ "keep": id, "signed": by, "asked": task, "was": was });
-        let row = changes::with(row, "snapshot", now.as_deref());
+        let row = record::with(row, "snapshot", now.as_deref());
         self.tell(screen, line, row)?;
         if let Some(run) = among(&mut self.runs, id) {
             run.kept = true;
@@ -456,7 +414,7 @@ impl Chat<'_> {
             run.began = None;
         }
         self.asks.retain(|(asking, _)| *asking != id);
-        if let Err(why) = delete(&home) {
+        if let Err(why) = crate::storage::delete_tree(&home) {
             return screen.note(&format!(
                 "(run #{id} is stopped, but its copy could not be deleted: {}; it is in {})",
                 printable(&why.to_string()),

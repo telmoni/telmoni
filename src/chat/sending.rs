@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde_json::json;
 
 use super::handoff::Stage;
-use super::record::{Entry, told};
+use super::record::{self, Entry, told};
 use super::screen::Screen;
 use super::usage::count;
 use super::{
@@ -213,8 +213,6 @@ impl Chat<'_> {
             if !self.journal_ready(screen, approved)? {
                 return Ok(None);
             }
-            self.record
-                .write(json!({ "approved": self.seat(slot)?.id }));
             // The files may have changed while the question stood.
             self.look(screen)?;
             self.missed(screen)?;
@@ -323,8 +321,8 @@ impl Chat<'_> {
         // check: each agent is told that, and not that they wrote it.
         let told = self.check.as_ref().map(|check| check.sent(&title));
         let row = json!({ "by": "developer", "to": id, "text": message });
-        let row = changes::with(row, "told", told.as_deref());
-        let row = changes::with(row, "snapshot", self.files.quiet());
+        let row = record::with(row, "told", told.as_deref());
+        let row = record::with(row, "snapshot", self.files.quiet());
         self.files.heed(&row);
         let entry = match told {
             Some(told) => Entry::Told(told),
@@ -381,11 +379,11 @@ impl Chat<'_> {
         let row = json!({ "by": id, "signed": signed, "text": turn.said, "files": turn.files, "stopped": stopped });
         let working = self
             .before
-            .filter(|_| result.is_err() || turn.not_inserted)
+            .filter(|_| !turn.delivered(result))
             .and_then(|slot| self.seat(slot).ok())
             .map(|previous| previous.id.as_str());
-        let row = changes::with(row, "working", working);
-        let row = changes::with(row, "snapshot", after);
+        let row = record::with(row, "working", working);
+        let row = record::with(row, "snapshot", after);
         let changed = self.files.heed(&row);
         let index = self.record.entries.len();
         self.record.push(

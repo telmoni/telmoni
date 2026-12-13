@@ -2,27 +2,76 @@
 
 use super::*;
 
-// `/usage` says what each agent said it used in the chat, how full its
-// context is, and its plan's limit with when that was said. A turn that
-// said nothing is named as not counted; before any has ended, that is said.
-#[test]
-fn usage_is_what_each_agent_said_and_names_what_none_said() {
+fn plan_limit(used: u64, size: u64) -> Step {
+    // Leave half an hour either side so the displayed hour stays stable.
     let resets = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_secs()
         + 50 * 3600
         + 1800;
+    update(
+        "usage_update",
+        json!({ "used": used, "size": size, "_meta": { "_claude/rateLimit": {
+            "status": "allowed", "rateLimitType": "seven_day",
+            "unifiedWindows": { "seven_day": { "utilization": 0.11, "resetsAt": resets } },
+        } } }),
+    )
+}
+
+// Turn usage follows an answer only at a terminal.
+#[test]
+fn a_turn_is_followed_by_what_the_agent_says_it_used() {
+    let steps = || {
+        let mut steps = opening();
+        steps.extend([
+            prompt("one"),
+            chunk("first"),
+            ended_using(
+                3,
+                "end_turn",
+                json!({ "totalTokens": 17202, "inputTokens": 3501, "outputTokens": 5,
+                    "cachedReadTokens": 13696, "cachedWriteTokens": 0 }),
+            ),
+            prompt("two"),
+            plan_limit(5, 10),
+            chunk("second"),
+            ended_using(
+                4,
+                "end_turn",
+                json!({ "totalTokens": 999, "inputTokens": 990, "outputTokens": 9 }),
+            ),
+            prompt("three"),
+            chunk("third"),
+            done(5, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        steps
+    };
+    let typed = || vec![line("one"), line("two"), line("three"), Event::InputClosed];
+    let (held, drawn, hints) = chat_at_a_terminal(steps(), typed(), vec![], Some(vec![]));
+    held.unwrap();
+    assert_eq!(drawn, "Fake 1.0\nfirst\nsecond\nthird\n");
+    assert_eq!(
+        hints,
+        "(17.2k tokens: 3.5k in, 5 out, 13.7k cached · 17.2k this chat)\n\
+         (999 tokens: 990 in, 9 out · 18.2k this chat · \
+         plan: 11% of the seven day limit, resets in 2d 2h)\n"
+    );
+    let (held, drawn) = chat(steps(), typed(), vec![]);
+    held.unwrap();
+    assert_eq!(drawn, "Fake 1.0\nfirst\nsecond\nthird\n");
+}
+
+// `/usage` says what each agent said it used in the chat, how full its
+// context is, and its plan's limit with when that was said. A turn that
+// said nothing is named as not counted; before any has ended, that is said.
+#[test]
+fn usage_is_what_each_agent_said_and_names_what_none_said() {
     let mut steps = opening();
     steps.extend([
         prompt("one"),
-        update(
-            "usage_update",
-            json!({ "used": 45200, "size": 200_000, "_meta": { "_claude/rateLimit": {
-                "status": "allowed", "rateLimitType": "seven_day",
-                "unifiedWindows": { "seven_day": { "utilization": 0.11, "resetsAt": resets } },
-            } } }),
-        ),
+        plan_limit(45200, 200_000),
         chunk("first"),
         ended_using(
             3,

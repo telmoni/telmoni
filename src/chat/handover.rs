@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use super::{Chat, Entry, Seat, Seen, board, snapshots};
+use super::{Chat, Entry, Seat, Seen, board};
+use crate::checkout;
 
 /// At most `limit` characters of `text`, saying when more was left out.
 pub(super) fn cut(text: &str, limit: usize) -> String {
@@ -69,7 +70,7 @@ pub(super) fn happened(entries: &[&Entry]) -> String {
 
 /// An unavailable status cannot establish that a checkout is clean.
 fn uncommitted(cwd: &Path, environment: &[(&str, std::ffi::OsString)]) -> Option<Vec<String>> {
-    let listed = snapshots::theirs(cwd, environment)
+    let listed = checkout::theirs(cwd, environment)
         .args(["status", "--short", "--untracked-files=normal"])
         .stderr(std::process::Stdio::null())
         .output();
@@ -240,7 +241,7 @@ mod tests {
             .unwrap();
         let dir = PathBuf::from(std::str::from_utf8(&made.stdout).unwrap().trim());
         assert!(uncommitted(&dir, &[]).is_none());
-        let init = snapshots::sealed(snapshots::GIT, &dir)
+        let init = checkout::sealed(checkout::GIT, &dir)
             .args(["init", "--quiet"])
             .output();
         assert_eq!(uncommitted(&dir, &[]), Some(Vec::new()));

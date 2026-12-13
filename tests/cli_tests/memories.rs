@@ -102,14 +102,7 @@ fn check_at_a_terminal_sends_the_folders_memories_first() {
     );
     terminal.until(b"  | #1: a.txt holds one word");
     terminal.until(b"  | (From Telmoni");
-    terminal.until(b"? Start this check?");
-    loop {
-        terminal.keys(b"yes\n");
-        let starting: &[u8] = b"(check \xc2\xb7 opencode \xc2\xb7 starting)";
-        if terminal.until_one_of(&[starting, b"answer it again)"]) == 0 {
-            break;
-        }
-    }
+    terminal.confirm_check();
     let (status, written) = terminal.ended_with();
     let written = String::from_utf8_lossy(&written).replace("\r\n", "\n");
     assert!(

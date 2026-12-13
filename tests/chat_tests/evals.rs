@@ -74,8 +74,7 @@ fn untimed(mut rows: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
 // no file of the developer's changed.
 #[test]
 fn an_evaluation_runs_each_from_the_same_files_tests_them_and_compares_them() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     checkout.write(
         ".telmoni/settings.json",
         &json!({ "test": MADE_TESTS }).to_string(),
@@ -339,10 +338,7 @@ fn an_evaluation_runs_each_from_the_same_files_tests_them_and_compares_them() {
 // as its record left it.
 #[test]
 fn keeping_a_run_of_an_evaluation_is_recorded_and_the_others_can_go() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let second = checkout.0.join("second");
     support::fifo(&second);
 
@@ -494,10 +490,7 @@ fn keeping_a_run_of_an_evaluation_is_recorded_and_the_others_can_go() {
 // without a yes. A chat that is not recorded starts none.
 #[test]
 fn an_evaluation_is_asked_for_plainly_and_starts_only_on_a_yes() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let mut writer = opening();
     writer.extend([
         prompt("make it"),
@@ -597,10 +590,7 @@ fn an_evaluation_is_asked_for_plainly_and_starts_only_on_a_yes() {
 // runs, none kept, records that none was.
 #[test]
 fn an_evaluation_whose_runs_are_all_discarded_records_that_none_was_kept() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let mut small = opening_as("Runner", offering("small", &MODELS));
     small.extend([
         prompt("try it"),

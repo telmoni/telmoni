@@ -1377,7 +1377,7 @@ fn a_runs_checkout_read_as_the_chat_reads_it_gives_the_same_snapshots() {
     let base = store.take(&mut || ()).unwrap();
     let (plain, tree) = world.run("run", &store, "sub");
     let own = world.0.join("run").join("own");
-    let view = crate::acp::checkout_view(&tree, &store.dir, &own).unwrap();
+    let view = View::new(&tree, &store.dir, &own).unwrap();
     let closed = Store::apart(&store.dir, &tree, Path::new("sub"), &own, view).unwrap();
     closed.lay_out(&base).unwrap();
     assert_eq!(

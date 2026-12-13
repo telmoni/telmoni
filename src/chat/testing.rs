@@ -72,6 +72,18 @@ pub struct Tests {
     pub took: Duration,
 }
 
+pub(crate) fn tests_apart(
+    command: &str,
+    tree: &Path,
+    within: &Path,
+) -> Result<(Command, Box<dyn Send>)> {
+    let mut start = Command::new("/bin/sh");
+    start
+        .args(["-c", command])
+        .current_dir(crate::checkout::folder(tree, within)?);
+    Ok((start, Box::new(())))
+}
+
 /// Tests at work: stopped or dropped, they are ended, and their folder goes.
 pub struct Worker {
     job: usize,
@@ -99,7 +111,7 @@ impl Worker {
             let ended = tests_in(&start, made, view, &stopped);
             // ⚠ Nothing of theirs is running by now: what they left goes
             // with their folder, or with the chat's runs when it is forgotten.
-            let _ = runs::delete(&start.home);
+            let _ = crate::storage::delete_tree(&start.home);
             let ended = match ended {
                 Ok(Some(tests)) => Ok(tests),
                 Ok(None) => Err(STOPPED.to_owned()),
@@ -149,7 +161,7 @@ fn tests_in(
     stopped: &AtomicBool,
 ) -> Result<Option<Tests>> {
     // What a chat ended in the middle of tests left is theirs, and goes.
-    runs::delete(&start.home).context("deleting what earlier tests left")?;
+    crate::storage::delete_tree(&start.home).context("deleting what earlier tests left")?;
     let origin = Origin {
         top: &start.top,
         head: start.head.as_deref(),

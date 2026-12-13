@@ -10,10 +10,12 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
+use super::record::with;
 use super::snapshots::{Change, How, Store};
 use super::{Asked, Chat, Entry, Pending, Screen, diff, lines};
-use crate::acp::{copied, text};
+use crate::acp::copied;
 use crate::output::{clipped, printable, printable_error};
+use crate::text;
 
 /// The most of a file that is read to show how it changed, in bytes.
 pub(super) const SHOWN: u64 = 1 << 20;
@@ -868,14 +870,6 @@ pub(super) fn told_of(
 pub(super) fn lines_at(store: &Store, tree: &str, path: &Path, at: usize) -> Option<Vec<String>> {
     let text = String::from_utf8(store.read(tree, path, SHOWN).ok()??).ok()?;
     around(&text, at)
-}
-
-/// `row` with `key` set to `value`, when there is one.
-pub(super) fn with(mut row: Value, key: &str, value: Option<&str>) -> Value {
-    if let (Some(fields), Some(value)) = (row.as_object_mut(), value) {
-        fields.insert(key.to_owned(), json!(value));
-    }
-    row
 }
 
 /// The lines around line `at` of `text`, numbered: none where it has no

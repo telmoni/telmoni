@@ -193,11 +193,94 @@ impl AcpEditor {
     }
 }
 
+/// Overlapping IDs force the editor to distinguish workers and reused sessions.
+#[cfg(unix)]
+fn editor_agent(name: &str) -> Vec<support::Step> {
+    use serde_json::json;
+    use support::{Step, chunk, done, expect, expect_all, offering, shell, update};
+
+    let fast = format!("{name} Fast");
+    let slow = format!("{name} Slow");
+    let unavailable = format!("{name} Unavailable");
+    let options = |current| {
+        offering(
+            current,
+            &[
+                ("fast", &fast),
+                ("slow", &slow),
+                ("unavailable", &unavailable),
+            ],
+        )
+    };
+    let reply = |result| Step::Send(json!({"jsonrpc": "2.0", "id": 1, "result": result}));
+    let mut capabilities = json!({"sessionCapabilities": {"options": {}}});
+    if name == "Primary" {
+        capabilities["auth"] = json!({"status": {}});
+    }
+    vec![
+        expect("initialize"),
+        reply(
+            json!({"protocolVersion": 1, "agentInfo": {"name": name, "version": "1"},
+            "agentCapabilities": capabilities}),
+        ),
+        shell("while IFS= read -r line; do"),
+        shell(r#"eval "id1=\$id$asked"; case "$line" in"#),
+        shell(r#"*'"method":"auth/status"'*)"#),
+        reply(json!({"state": "not_required"})),
+        shell(r#";; *'"method":"session/options"'*)"#),
+        reply(json!({"configOptions": options("fast")})),
+        shell(r#";; *'"method":"session/new"'*) seen= ;"#),
+        shell(&format!("printf '%s\\n' \"$$\" >> '{name}.pids'")),
+        shell(&format!("printf '%s\\n' \"$line\" > '{name}.session'")),
+        reply(json!({"sessionId": "s1", "configOptions": options("fast")})),
+        shell(r#";; *'"method":"session/set_config_option"'*) case "$line" in"#),
+        shell(r#"*'"value":"slow"'*)"#),
+        reply(json!({"configOptions": options("slow")})),
+        shell(r#";; *'"value":"fast"'*)"#),
+        reply(json!({"configOptions": options("fast")})),
+        shell(r#";; *'"value":"unavailable"'*)"#),
+        Step::Send(
+            json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "Model unavailable"}}),
+        ),
+        shell(";; *) exit 12;; esac"),
+        shell(r#";; *'"method":"session/prompt"'*)"#),
+        shell(&format!("printf '%s\\n' \"$line\" >> '{name}.prompts'")),
+        shell(r#"case "$line" in *'"text":"wait here"'*)"#),
+        chunk("Ready for cancel"),
+        expect_all(&[r#""method":"session/cancel""#, r#""sessionId":"s1""#]),
+        done(1, "cancelled"),
+        shell(r#";; *'"text":"ask permission"'*)"#),
+        update(
+            "tool_call",
+            json!({"toolCallId": "tool", "title": "Read fixture", "status": "pending"}),
+        ),
+        Step::Send(
+            json!({"jsonrpc": "2.0", "id": "ask", "method": "session/request_permission",
+            "params": {"sessionId": "s1", "toolCall": {"toolCallId": "tool", "title": "Read fixture"},
+                "options": [{"optionId": "allow-local", "name": "Read", "kind": "allow_once"}]}}),
+        ),
+        expect_all(&[r#""id":"ask""#, r#""optionId":"allow-local""#]),
+        update(
+            "tool_call_update",
+            json!({"toolCallId": "tool", "status": "completed"}),
+        ),
+        chunk("Permission received"),
+        done(1, "end_turn"),
+        shell(r#";; *) if [ -z "$seen" ]; then"#),
+        chunk(&format!("{name} first")),
+        shell("else"),
+        chunk(&format!("{name} continuing")),
+        shell("fi; seen=yes"),
+        done(1, "end_turn"),
+        shell(";; esac ;; *) exit 13;; esac; done"),
+    ]
+}
+
 #[cfg(unix)]
 fn two_editor_agents(sandbox: &Sandbox) -> String {
-    let path = added_agent(sandbox, &support::editor_agent("Primary"));
+    let path = added_agent(sandbox, &editor_agent("Primary"));
     let other = sandbox.root.join("other");
-    support::plant_agent(&other, &support::editor_agent("Other"));
+    support::plant_agent(&other, &editor_agent("Other"));
     let added = sandbox.run(
         &[
             "agent",
@@ -595,7 +678,7 @@ fn acp_editor_permissions_and_cancellation_reach_the_active_agent() {
         protocol::{PermissionOptionKind::AllowOnce, StopReason},
     };
     let sandbox = Sandbox::new();
-    let path = added_agent(&sandbox, &support::editor_agent("Primary"));
+    let path = added_agent(&sandbox, &editor_agent("Primary"));
     let (mut editor, _, _) = AcpEditor::open(&sandbox, &path);
     assert_eq!(
         editor.turn("ask permission", Some(AllowOnce), None),
@@ -628,7 +711,7 @@ fn acp_keeps_concurrent_editor_sessions_and_their_records_separate() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
     let sandbox = Sandbox::new();
-    let path = added_agent(&sandbox, &support::editor_agent("Primary"));
+    let path = added_agent(&sandbox, &editor_agent("Primary"));
     let mut child = Ended(
         sandbox
             .command(&["acp"], &[("PATH", &path)])

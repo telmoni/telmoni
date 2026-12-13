@@ -9,8 +9,9 @@ use serde_json::Value;
 use tracing::debug;
 
 use super::{Ask, Ended, Name, Question, TOO_SOON, Terminal, YES_OR_NO, check, yes_or_no};
-use crate::acp::{self, protocol, text};
+use crate::acp::{self, protocol};
 use crate::output::printable;
+use crate::text;
 
 /// A tool call as far as its updates have described it.
 #[derive(Default)]
@@ -32,35 +33,6 @@ impl Tool {
             protocol::ToolCallStatus::Completed | protocol::ToolCallStatus::Failed
         )
     }
-}
-
-/// Keeps in `said` the text `update` adds to a turn.
-pub(super) fn said_in(said: &mut String, update: &protocol::SessionUpdate) {
-    match update {
-        protocol::SessionUpdate::AgentMessageChunk(chunk) => {
-            if let protocol::ContentBlock::Text(chunk) = &chunk.content {
-                said.push_str(&chunk.text);
-            }
-        }
-        // Text either side of a tool is two things said.
-        protocol::SessionUpdate::ToolCall(_) | protocol::SessionUpdate::ToolCallUpdate(_)
-            if !said.is_empty() && !said.ends_with('\n') =>
-        {
-            said.push('\n');
-        }
-        _ => {}
-    }
-}
-
-/// The text of an answer its agent revised, which replaces what the turn kept.
-pub(super) fn revised_text(chunks: &[protocol::ContentChunk]) -> String {
-    chunks
-        .iter()
-        .filter_map(|chunk| match &chunk.content {
-            protocol::ContentBlock::Text(part) => Some(part.text.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// What an update says of a tool call, whichever of the protocol's two

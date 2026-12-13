@@ -2,14 +2,20 @@
 
 use super::*;
 
+fn snapshot_coverage(rows: &[serde_json::Value]) -> Vec<bool> {
+    rows.iter()
+        .filter(|row| row.get("by").is_some())
+        .map(|row| row.get("snapshot").is_some())
+        .collect()
+}
+
 // A turn's changes to the files are shown, put back on a yes, and that taken
 // back on another: the person's index, branch and commits are never touched,
 // and their uncommitted work, staged, unstaged and never seen by Git, is as
 // it was once the turn is undone.
 #[test]
 fn a_turns_changes_are_shown_put_back_and_that_taken_back() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     checkout.write("gone.txt", "going\n");
     checkout.git(&["add", "."]);
     checkout.git(&["commit", "--quiet", "-m", "first"]);
@@ -146,8 +152,7 @@ fn a_turns_changes_are_shown_put_back_and_that_taken_back() {
 fn a_change_outside_a_turn_is_said_and_told_to_the_agent() {
     const OUTSIDE: &str = "Files here changed outside any agent's turn, by the developer or a \
                            program of theirs: changed a.txt, changed b.txt, added dev.txt";
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     checkout.write("b.txt", "b\n");
     let mut steps = opening();
     steps.extend([
@@ -352,8 +357,7 @@ fn undo_goes_back_a_turn_at_a_time_and_a_new_change_ends_what_redo_takes_back() 
 // left as they are: the yes was to what was shown.
 #[test]
 fn files_that_change_after_they_were_shown_are_not_put_back() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("go"),
@@ -400,8 +404,7 @@ fn files_that_change_after_they_were_shown_are_not_put_back() {
 // they were when what the agent would be sent was shown.
 #[test]
 fn a_reopened_chat_keeps_what_can_be_put_back_and_says_what_changed_meanwhile() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("go"),
@@ -540,8 +543,7 @@ fn a_reopened_chat_keeps_what_can_be_put_back_and_says_what_changed_meanwhile() 
 // changed since then, and can be put back.
 #[test]
 fn a_turn_that_never_finished_is_said_and_can_be_put_back_when_the_chat_is_reopened() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("edit"),
@@ -610,8 +612,7 @@ fn a_turn_that_never_finished_is_said_and_can_be_put_back_when_the_chat_is_reope
 // chat is reopened.
 #[test]
 fn a_turn_that_never_finished_and_changed_nothing_is_not_blamed_for_what_changes_later() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([prompt("idle"), Step::Exit(1)]);
     let (held, _, _, _) = chat_in(&checkout, steps, vec![typing("> ", "idle")]);
@@ -723,11 +724,9 @@ fn a_folder_in_no_working_tree_says_so_when_a_snapshot_is_asked_for() {
 // turns not covered; one is taken again as soon as it can be.
 #[test]
 fn a_snapshot_that_cannot_be_taken_is_said_once_and_tried_again() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let large = checkout.work().join("large.bin");
-    let made = std::fs::File::create(&large).unwrap();
-    made.set_len((1 << 28) + 1).unwrap();
+    checkout.exceed_snapshot_limit();
     let mut steps = opening();
     steps.extend([
         prompt("one"),
@@ -777,11 +776,7 @@ fn a_snapshot_that_cannot_be_taken_is_said_once_and_tried_again() {
          > "
     );
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(
         covered,
         [false, false, false, false, true, true],
@@ -793,8 +788,7 @@ fn a_snapshot_that_cannot_be_taken_is_said_once_and_tried_again() {
 // instead, and the list of what is going says what the question is.
 #[test]
 fn quitting_leaves_the_files_shown_for_a_yes_as_they_are() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("go"),
@@ -1029,8 +1023,7 @@ fn a_folder_that_becomes_a_working_tree_is_snapshotted_from_then_on() {
 fn a_file_no_snapshot_covers_now_is_not_said_to_be_deleted_and_stays_as_it_is() {
     const OUTSIDE: &str = "Files here changed outside any agent's turn, by the developer or a \
                            program of theirs: added .gitignore, no longer snapshotted out/a.txt";
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("make"),
@@ -1299,8 +1292,7 @@ fn a_file_that_cannot_be_put_back_is_left_and_named() {
 #[test]
 fn files_that_change_while_a_question_stands_are_not_the_turns() {
     const ASKED: &str = "second, which goes on for long enough that the turn is named by its start";
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([prompt("first"), done(3, "end_turn"), Step::UntilInputCloses]);
     let (held, ..) = chat_in(
@@ -1366,8 +1358,7 @@ fn an_undo_is_told_to_an_agent_that_joins_later_and_to_the_one_gone_back_to() {
                          file back as before it: a.txt\\n";
     const SECOND: &str = "- The developer undid Other's turn (\\\"hello\\\") in the files, putting \
                           1 file back as before it: b.txt\\n";
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("first"),
@@ -1435,16 +1426,11 @@ fn an_undo_is_told_to_an_agent_that_joins_later_and_to_the_one_gone_back_to() {
 fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
     const UNSEEN: &str = "Files here changed in an agent's turn or outside one, with no snapshot \
                           of them taken then to say which: ";
-    const LARGE: &str = "the files here are more than 256 MiB together";
     let checkout = Checkout::new();
     for name in ["a", "b", "c", "d", "e", "f", "g"] {
         checkout.write(&format!("{name}.txt"), "one\n");
     }
     let large = checkout.work().join("large.bin");
-    let grow = || {
-        let made = std::fs::File::create(&large).unwrap();
-        made.set_len((1 << 28) + 1).unwrap();
-    };
     let told = |files: &str| format!("- {UNSEEN}{files}\\n");
     let mut steps = opening();
     steps.extend([
@@ -1486,7 +1472,7 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
         vec![
             typing("> ", "one"),
             then("> ", || {
-                grow();
+                checkout.exceed_snapshot_limit();
                 checkout.write("b.txt", "mine\n");
                 vec![line("/changes")]
             }),
@@ -1504,14 +1490,14 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
                 vec![line("/changes")]
             }),
             then("files back.\n> ", || {
-                grow();
+                checkout.exceed_snapshot_limit();
                 vec![line("five")]
             }),
             then("> ", || vec![Event::InputClosed]),
         ],
     );
     held.unwrap();
-    let missed = format!("(no snapshot of the files here could be taken: {LARGE})\n");
+    let missed = format!("(no snapshot of the files here could be taken: {TOO_LARGE})\n");
     assert_eq!(
         counted(&drawn),
         format!(
@@ -1533,7 +1519,7 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
         hints,
         format!(
             "> (this turn changed 1 file; /changes shows it and /undo puts it back)\n\
-             > (no snapshot of the files here: {LARGE})\n\
+             > (no snapshot of the files here: {TOO_LARGE})\n\
              > > (this turn changed 1 file; /changes shows it and /undo puts it back)\n\
              > To put back what Fake's turn (\"three\") changed:\n\
              \x20 e.txt  goes back to how it was\n\
@@ -1558,11 +1544,7 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
     // Only the first and third turns were seen at both their ends, and the
     // third began from the files as they were when what had changed was told.
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(
         covered,
         [
@@ -1633,7 +1615,6 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
 // taken again.
 #[test]
 fn an_undo_with_no_snapshot_after_it_cannot_be_taken_back() {
-    const LARGE: &str = "the files here are more than 256 MiB together";
     let checkout = Checkout::new();
     // With this file, exactly what a snapshot covers.
     checkout.write("a.txt", "aaaaaaaaaaaaaaaaaaa\n");
@@ -1671,7 +1652,7 @@ fn an_undo_with_no_snapshot_after_it_cannot_be_taken_back() {
              theirs: added b.txt)\n\
              (The developer undid Fake's turn (\"shrink\") in the files, putting 1 file back as \
              before it: a.txt)\n\
-             (no snapshot of the files here could be taken: {LARGE})\n"
+             (no snapshot of the files here could be taken: {TOO_LARGE})\n"
         )
     );
     assert_eq!(
@@ -1683,7 +1664,7 @@ fn an_undo_with_no_snapshot_after_it_cannot_be_taken_back() {
              \x20 a.txt  goes back to how it was\n\
              ? Put this file back? yes does; no leaves every file as it is\n\
              yes or no? (no snapshot could be taken after: this cannot be taken back)\n\
-             > (no snapshot of the files here: {LARGE})\n\
+             > (no snapshot of the files here: {TOO_LARGE})\n\
              > "
         )
     );
@@ -1730,8 +1711,7 @@ fn an_undo_with_no_snapshot_after_it_cannot_be_taken_back() {
 #[test]
 fn a_folder_that_is_no_working_tree_any_longer_is_said_when_a_message_is_sent() {
     const NONE: &str = "this folder is not in a Git working tree";
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("go"),
@@ -1781,11 +1761,7 @@ fn a_folder_that_is_no_working_tree_any_longer_is_said_when_a_message_is_sent() 
         "{hints}"
     );
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(covered, [true, true, false, false], "{record}");
     assert!(checkout.0.join("chats").join("one.files").is_dir());
 }
@@ -1794,8 +1770,7 @@ fn a_folder_that_is_no_working_tree_any_longer_is_said_when_a_message_is_sent() 
 // they changed in the files shown and put back like any other.
 #[test]
 fn a_turn_that_failed_or_was_stopped_has_its_changes_shown_and_put_back() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     checkout.write("b.txt", "one\n");
     let mut steps = opening();
     steps.extend([
@@ -1866,10 +1841,7 @@ fn a_turn_that_failed_or_was_stopped_has_its_changes_shown_and_put_back() {
 // files back leaves that commit as it is.
 #[test]
 fn a_commit_between_turns_is_nothing_to_tell_and_is_left_as_it_is() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    checkout.git(&["add", "."]);
-    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let checkout = committed_one();
     let mut steps = opening();
     steps.extend([
         prompt("edit"),
@@ -1915,8 +1887,7 @@ fn a_commit_between_turns_is_nothing_to_tell_and_is_left_as_it_is() {
 // from the files as they are then.
 #[test]
 fn a_turn_with_no_snapshot_that_changes_nothing_leaves_nothing_to_tell() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let large = checkout.work().join("large.bin");
     let mut steps = opening();
     steps.extend([
@@ -1936,8 +1907,7 @@ fn a_turn_with_no_snapshot_that_changes_nothing_leaves_nothing_to_tell() {
         vec![
             typing("> ", "one"),
             then("> ", || {
-                let made = std::fs::File::create(&large).unwrap();
-                made.set_len((1 << 28) + 1).unwrap();
+                checkout.exceed_snapshot_limit();
                 vec![line("two")]
             }),
             then("> ", || {
@@ -1998,8 +1968,7 @@ fn a_chat_that_is_not_recorded_keeps_no_snapshots_and_says_so() {
 // nothing to say that it did.
 #[test]
 fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     checkout.write("b.txt", "one\n");
     let mut steps = opening();
     steps.extend([
@@ -2015,7 +1984,6 @@ fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
     );
     held.unwrap();
 
-    let large = checkout.work().join("large.bin");
     let mut steps = opening();
     steps.extend([
         expect_all(&[r#""method":"session/prompt""#, r#""text":"next""#]),
@@ -2031,8 +1999,7 @@ fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
         vec![
             typing("> ", "next"),
             then("yes or no? ", || {
-                let made = std::fs::File::create(&large).unwrap();
-                made.set_len((1 << 28) + 1).unwrap();
+                checkout.exceed_snapshot_limit();
                 vec![line("yes")]
             }),
             typing("> ", "/undo"),
@@ -2064,11 +2031,7 @@ fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
         "{hints}"
     );
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(covered, [true, true, false, true], "{record}");
 }
 
@@ -2078,9 +2041,7 @@ fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
 fn a_turn_begun_unseen_that_ends_as_the_files_were_last_seen_hides_nothing() {
     const OUTSIDE: &str = "Files here changed outside any agent's turn, by the developer or a \
                            program of theirs: added c.txt";
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
-    let large = checkout.work().join("large.bin");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("one"),
@@ -2103,8 +2064,7 @@ fn a_turn_begun_unseen_that_ends_as_the_files_were_last_seen_hides_nothing() {
         vec![
             typing("> ", "one"),
             then("> ", || {
-                let made = std::fs::File::create(&large).unwrap();
-                made.set_len((1 << 28) + 1).unwrap();
+                checkout.exceed_snapshot_limit();
                 vec![line("two")]
             }),
             then("> ", || {
@@ -2127,11 +2087,7 @@ fn a_turn_begun_unseen_that_ends_as_the_files_were_last_seen_hides_nothing() {
     );
     assert_eq!(hints.matches("(this turn changed ").count(), 1, "{hints}");
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(covered, [true, true, false, true, true, true], "{record}");
 }
 
@@ -2150,8 +2106,7 @@ fn lose(checkout: &Checkout, tree: &str) {
 fn snapshots_that_can_no_longer_be_read_are_said_and_nothing_is_put_back_from_them() {
     const OUTSIDE: &str = "Files here changed outside any agent's turn, by the developer or a \
                            program of theirs: which ones could not be read";
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let mut steps = opening();
     steps.extend([
         prompt("go"),
@@ -2236,8 +2191,7 @@ fn snapshots_that_can_no_longer_be_read_are_said_and_nothing_is_put_back_from_th
 // is said with why, once; they are put back when one can be.
 #[test]
 fn files_are_not_put_back_when_no_snapshot_of_them_can_be_taken_first() {
-    let checkout = Checkout::new();
-    checkout.write("a.txt", "one\n");
+    let checkout = says_one();
     let large = checkout.work().join("large.bin");
     let mut steps = opening();
     steps.extend([
@@ -2255,8 +2209,7 @@ fn files_are_not_put_back_when_no_snapshot_of_them_can_be_taken_first() {
             typing("> ", "go"),
             typing("> ", "/undo"),
             then("yes or no? ", || {
-                let made = std::fs::File::create(&large).unwrap();
-                made.set_len((1 << 28) + 1).unwrap();
+                checkout.exceed_snapshot_limit();
                 vec![line("yes")]
             }),
             then("> ", || {

@@ -91,8 +91,16 @@ impl Record {
             .map(|c| c.id)
     }
 
-    pub(super) fn finish_handoff(&mut self, success: bool) -> Result<()> {
-        let stage = if success {
+    pub(super) fn finish_handoff(
+        &mut self,
+        turn: &Turn,
+        result: &super::Ended,
+        replied: bool,
+    ) -> Result<()> {
+        if !turn.handoff || !replied {
+            return Ok(());
+        }
+        let stage = if turn.delivered(result) {
             Stage::Received
         } else if self
             .change
@@ -118,6 +126,10 @@ impl Record {
         self.checkpoint(json!({"change": change.id, "stage": stage, "working": working}))?;
         if let Some(change) = &mut self.change {
             change.stage = stage;
+            if stage == Stage::Approved {
+                let approval = json!({"approved": change.recipient});
+                self.write(approval);
+            }
         }
         Ok(())
     }

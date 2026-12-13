@@ -11,15 +11,15 @@ use std::time::Duration;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::acp::text;
 use crate::output::{printable, printable_error};
+use crate::text;
 
 use super::ledger::Ledger;
 use super::reviews::Approval;
 use super::runs::{self, AT_ONCE, Measures, REACH, Run};
 use super::testing::{self, Tests};
 use super::{
-    Asked, Chat, Entry, Pending, Screen, Target, addressed, board, changes, lines, now, settings,
+    Asked, Chat, Entry, Pending, Screen, Target, addressed, board, lines, now, record, settings,
     some,
 };
 
@@ -324,7 +324,7 @@ impl Chat<'_> {
         };
         let row = json!({ "eval": number, "evalTask": wanted.task, "evalBase": begins.0,
             "evalRuns": ids });
-        let row = changes::with(row, "evalTest", wanted.test.as_deref());
+        let row = record::with(row, "evalTest", wanted.test.as_deref());
         if self.record.checkpoint(row).is_err() {
             self.evaluated(
                 screen,

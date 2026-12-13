@@ -6,13 +6,14 @@ use std::sync::mpsc::{Receiver, Sender};
 use anyhow::{Result, bail};
 use clap::Args;
 
-use crate::acp::{Agent, protocol, text};
+use crate::acp::{Agent, protocol};
 use crate::agents::{Roots, scan, sign_in_with};
 use crate::chat::{Event, Gone, Other, Place, Stopped, Terminal, now, record_lines, run, some};
 use crate::commands::agent::{ADD_ONE, asked};
 use crate::config::Config;
 use crate::output::{clipped, printable};
 use crate::storage::{io_step, private_dir, private_file};
+use crate::text;
 
 /// Arguments for `telmoni chat`.
 #[derive(Debug, Args, Default)]
@@ -222,7 +223,7 @@ pub fn forget(chat: &str, chats: &Path) -> Result<()> {
     // What is kept beside the record goes first: while any of it is left
     // the chat can be forgotten again.
     let runs = path.with_extension(RUNS);
-    crate::chat::runs::delete(&runs).map_err(|why| deleting(&runs, why))?;
+    crate::storage::delete_tree(&runs).map_err(|why| deleting(&runs, why))?;
     let files = path.with_extension(SNAPSHOTS);
     if files.symlink_metadata().is_ok() {
         std::fs::remove_dir_all(&files).map_err(|why| deleting(&files, why))?;
@@ -310,8 +311,7 @@ fn summary(path: &Path) -> Option<Held> {
     }
     let id = path.file_stem()?.to_str()?.to_owned();
     let read = std::fs::read(path).ok()?;
-    let end = read.iter().rposition(|&b| b == b'\n')?;
-    let lines = record_lines(&String::from_utf8_lossy(read.get(..end)?));
+    let lines = record_lines(&read);
     let opening = lines.first()?;
     let field = |line: &serde_json::Value, key: &str| text(line, key).map(str::to_owned);
     let mut held = Held {
@@ -415,8 +415,8 @@ fn hold(
         Ok(crate::chat::testing::Worker::start(
             start,
             sender.clone(),
-            crate::acp::tests_apart,
-            crate::acp::checkout_view,
+            crate::chat::testing::tests_apart,
+            crate::chat::runs::View::new,
         ))
     };
     let first = start(id, 0)?;
@@ -433,7 +433,7 @@ fn hold(
         start: &start,
         review: &review,
         run: &begin,
-        view: &crate::acp::checkout_view,
+        view: &crate::chat::runs::View::new,
         test: &test,
         runs: record.as_ref().map(|record| record.with_extension(RUNS)),
         evaluations: edge.evaluations.clone(),
@@ -533,7 +533,7 @@ fn run_begun(
         move |tree, within, _cancelled, sink| {
             Agent::apart_program(command, (tree, within), watch.as_deref(), sink)
         },
-        crate::acp::checkout_view,
+        crate::chat::runs::View::new,
     )
 }
 

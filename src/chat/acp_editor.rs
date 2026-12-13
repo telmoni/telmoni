@@ -79,12 +79,7 @@ pub fn run(
     let mut sink = std::io::sink();
     let mut screen = Screen::new(&mut sink, None);
     loop {
-        let Some(event) = editor
-            .chat
-            .deferred_updates
-            .pop_front()
-            .or_else(|| events.recv().ok())
-        else {
+        let Some(event) = editor.chat.next_event() else {
             return Ok(());
         };
         match event {
@@ -445,9 +440,6 @@ impl Editor<'_> {
                     .prepare(slot, &message, context.as_deref(), false)?;
                 if switched {
                     self.chat.record.mark(Stage::Approved)?;
-                    self.chat
-                        .record
-                        .write(serde_json::json!({"approved": self.chat.seat(slot)?.id}));
                 }
             }
             self.chat
@@ -512,16 +504,14 @@ impl Editor<'_> {
         slot: usize,
         incoming: Incoming,
     ) -> Result<()> {
-        if !matches!(incoming, Incoming::Inserted(_))
-            && !self.chat.seat(slot).is_ok_and(|seat| !seat.stopped)
-        {
+        if !self.chat.accepts(slot, &incoming) {
             return Ok(());
         }
         match incoming {
             Incoming::Update(update) => self.update(slot, *update)?,
             Incoming::Revised(chunks) => {
                 if let Some(active) = self.active.as_mut().filter(|a| a.turn.slot == slot) {
-                    active.turn.said = super::screen::revised_text(&chunks);
+                    active.turn.said = super::turn::revised_text(&chunks);
                     self.note("\n(the agent revised its answer)\n".to_owned());
                     for chunk in chunks {
                         (self.output)(Output::Update(p::SessionUpdate::AgentMessageChunk(chunk)));
@@ -582,8 +572,8 @@ impl Editor<'_> {
                     .active
                     .take_if(|a| a.turn.slot == slot && a.turn.request == id)
                 {
-                    active.turn.not_inserted = matches!(result, Ok(acp::Answer::NotInserted));
-                    self.finish(screen, active, acp::turn(result), true)?;
+                    let result = active.turn.response(result);
+                    self.finish(screen, active, result, true)?;
                 }
             }
             Incoming::Closed => self.stopped(screen, slot)?,
@@ -649,13 +639,17 @@ impl Editor<'_> {
                 let _ = agent.respond(&id, acp::cancelled());
             }
         }
-        let delivered = result.is_ok() && !active.turn.not_inserted;
-        if active.turn.handoff && replied && self.chat.record.finish_handoff(delivered).is_err() {
+        if self
+            .chat
+            .record
+            .finish_handoff(&active.turn, &result, replied)
+            .is_err()
+        {
             self.note("(the handover result could not be saved)\n".to_owned());
         }
         let after = self.chat.snapshot(screen)?;
         self.chat.ended(&active.turn, &result, after.as_deref());
-        if let Some(notice) = self.chat.back_after(delivered) {
+        if let Some(notice) = self.chat.back_after(active.turn.delivered(&result)) {
             if self.chat.seat(self.chat.current)?.stopped {
                 self.note(
                     "(the previous agent also stopped; select an agent to continue)\n".to_owned(),

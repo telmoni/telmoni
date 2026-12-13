@@ -1,6 +1,5 @@
 //! A run's agent on a thread of its own, in a clone made for it.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -11,12 +10,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::DISCONNECTED;
+use super::{DISCONNECTED, Start, Update, View};
 use crate::acp::{self, Agent, Answer, Incoming, RpcError, called, models, protocol};
 use crate::chat::reviews::{asked, failed, refuse};
-use crate::chat::snapshots::{GIT, RULES, Store};
+use crate::chat::snapshots::{RULES, Store};
 use crate::chat::testing::STOPPED;
 use crate::chat::{Event, START_LIMIT, snapshots};
+use crate::checkout::{GIT, sealed};
 use crate::output::{printable, printable_error};
 use crate::storage::private_dir;
 
@@ -37,71 +37,29 @@ const NAME: &str = "Telmoni run";
 
 const EMAIL: &str = "run@telmoni.invalid";
 
-/// How Git is started to read a run's checkout, and where it then finds
-/// the chat's store, the checkout and the run's own folder.
-#[derive(Debug, Clone)]
-pub struct View {
-    /// The program, then its first arguments.
-    pub start: Vec<OsString>,
-    pub store: PathBuf,
-    pub work: PathBuf,
-    pub own: PathBuf,
-}
-
-/// What a run is started with.
-#[derive(Debug, Clone)]
-pub struct Start {
-    /// Its number among what works beside the chat.
-    pub id: usize,
-    /// Its agent, by id, and the model the person named, by its id.
-    pub agent: String,
-    pub model: Option<String>,
-    /// Its first message: the task, opened by the memories it is given.
-    pub task: String,
-    /// The snapshot of the chat's folder that its checkout begins as.
-    pub base: String,
-    /// The run's own folder, which its checkout is made in.
-    pub home: PathBuf,
-    /// The chat's store of snapshots.
-    pub store: PathBuf,
-    /// The developer's repository: the top of its working tree, the chat's
-    /// folder from there, and the commit it is at, once it has one.
-    pub top: PathBuf,
-    pub within: PathBuf,
-    pub head: Option<String>,
-    /// The ignore rules the checkout is listed by, beyond its own files'.
-    pub rules: Vec<u8>,
-}
-
-/// What a run says of itself.
-#[derive(Debug)]
-pub enum Update {
-    /// Its agent has opened a session: its name, and its model's when it
-    /// says.
-    Working {
-        title: String,
-        model: Option<String>,
-    },
-    /// One update of its session, as its agent sent it.
-    Heard(Box<protocol::SessionUpdate>),
-    IncompleteUsage(Option<protocol::Meta>),
-    Revised(Vec<protocol::ContentChunk>),
-    Withdrawn(Value),
-    /// Its agent asks permission: the request's id, and what it asks.
-    Asks(Value, Box<protocol::RequestPermissionRequest>),
-    /// Its turn ended, with its agent's answer or refusal; and its files
-    /// then, by their snapshot, or why none was taken.
-    Ended {
-        result: Result<protocol::PromptResponse, RpcError>,
-        files: Result<String, String>,
-        retired: bool,
-    },
-    /// Its agent is gone, and how the run stands for it; and its files as
-    /// that left them, where its checkout had been made.
-    Gone {
-        state: String,
-        files: Option<Result<String, String>>,
-    },
+impl View {
+    /// An agent can change its checkout, so bound Git's read time where possible.
+    pub(crate) fn new(tree: &Path, store: &Path, own: &Path) -> Result<Self> {
+        const READING: u32 = 300;
+        const TIMEOUT: &str = "/usr/bin/timeout";
+        let start = if Path::new(TIMEOUT).is_file() {
+            vec![
+                TIMEOUT.into(),
+                "-k".into(),
+                "5".into(),
+                READING.to_string().into(),
+                GIT.into(),
+            ]
+        } else {
+            vec![GIT.into()]
+        };
+        Ok(Self {
+            start,
+            store: store.canonicalize()?,
+            work: tree.canonicalize()?,
+            own: own.canonicalize()?,
+        })
+    }
 }
 
 /// What a run's thread is sent.
@@ -371,7 +329,7 @@ fn checkout(origin: &Origin<'_>, tree: &Path, own: &Path) -> Result<()> {
         bail!("its checkout is already there");
     }
     let git = |cwd: &Path| {
-        let mut git = snapshots::sealed(GIT, cwd);
+        let mut git = sealed(GIT, cwd);
         git.env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_TERMINAL_PROMPT", "0")
             .args(["-c", "core.hooksPath=/dev/null"]);
@@ -457,8 +415,7 @@ fn request(
     let id = asked(agent, asking, DISCONNECTED)?;
     let until = Instant::now() + START_LIMIT;
     loop {
-        let left = until.saturating_duration_since(Instant::now());
-        match received.recv_timeout(left) {
+        match acp::receive_before(received, until) {
             Ok(Mail::From(Incoming::Response { id: got, result })) if got == id => {
                 return result.map_err(|refusal| {
                     if refusal.wants_sign_in() {

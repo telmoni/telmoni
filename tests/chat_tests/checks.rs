@@ -1576,11 +1576,6 @@ fn a_question_asked_in_the_turn_on_what_a_check_found_is_answered() {
 // checker no second look at files nothing says the state of.
 #[test]
 fn a_check_does_not_go_on_without_a_snapshot_of_the_files() {
-    const LARGE: &str = "the files here are more than 256 MiB together";
-    let grow = |checkout: &Checkout| {
-        let made = std::fs::File::create(checkout.work().join("large.bin")).unwrap();
-        made.set_len((1 << 28) + 1).unwrap();
-    };
     let checkout = says_one();
     let mut writer = wrote_two();
     writer.extend(telling_if_sent(4));
@@ -1596,7 +1591,7 @@ fn a_check_does_not_go_on_without_a_snapshot_of_the_files() {
                 then("(the check did not start", || vec![Event::InputClosed]),
             ],
             answer: &mut |_| {
-                grow(&checkout);
+                checkout.exceed_snapshot_limit();
                 "yes"
             },
             before_end: Vec::new(),
@@ -1605,7 +1600,7 @@ fn a_check_does_not_go_on_without_a_snapshot_of_the_files() {
     held.unwrap();
     assert!(
         hints.ends_with(&format!(
-            "(the check did not start: no snapshot of the files here could be taken: {LARGE})\n"
+            "(the check did not start: no snapshot of the files here could be taken: {TOO_LARGE})\n"
         )),
         "{hints}"
     );
@@ -1626,7 +1621,7 @@ fn a_check_does_not_go_on_without_a_snapshot_of_the_files() {
     ]);
     let unseen = format!(
         "(Check by checker · Small not finished: no snapshot of the files could be taken after \
-         Fake's turn: {LARGE})\n"
+         Fake's turn: {TOO_LARGE})\n"
     );
     let unseen: &'static str = Box::leak(unseen.into_boxed_str());
     let (held, drawn, hints, _) = chat_checking(
@@ -1637,7 +1632,7 @@ fn a_check_does_not_go_on_without_a_snapshot_of_the_files() {
             looks: vec![look(&got("first"), FOUND)],
             drawn: vec![
                 then("Right.\n", || {
-                    grow(&checkout);
+                    checkout.exceed_snapshot_limit();
                     std::fs::write(got("release"), b"go\n").unwrap();
                     Vec::new()
                 }),
@@ -1661,7 +1656,6 @@ fn a_check_does_not_go_on_without_a_snapshot_of_the_files() {
 fn a_check_says_when_the_files_changed_while_its_checker_looked() {
     const OUTSIDE: &str =
         "Files here changed outside any agent's turn, by the developer or a program of theirs";
-    const LARGE: &str = "the files here are more than 256 MiB together";
 
     /// A check whose first look reports nothing, `meanwhile` done while it
     /// looks: what the chat drew, and what the working agent is sent next.
@@ -1778,20 +1772,17 @@ fn a_check_says_when_the_files_changed_while_its_checker_looked() {
     assert!(changed < checked, "{told}");
 
     // No snapshot can be taken when the first look ends: it is said once.
-    let (drawn, _) = first_look(&|checkout| {
-        let made = std::fs::File::create(checkout.work().join("large.bin")).unwrap();
-        made.set_len((1 << 28) + 1).unwrap();
-    });
+    let (drawn, _) = first_look(&Checkout::exceed_snapshot_limit);
     let unseen = format!(
         "\x20 | CHECK: none\n\
          (Check by checker · Small: it found nothing to report in what the turns changed \
          (1 file); no snapshot of the files could be taken to see whether they have changed \
-         since it began: {LARGE})\n\
+         since it began: {TOO_LARGE})\n\
          (Fake was sent N characters to catch it up)\n\
          heard\n"
     );
     assert!(drawn.ends_with(&unseen), "{drawn}");
-    assert_eq!(drawn.matches(LARGE).count(), 1, "{drawn}");
+    assert_eq!(drawn.matches(TOO_LARGE).count(), 1, "{drawn}");
 
     // A file appears while the second look goes, and it settles its finding.
     let (drawn, _) = second_look(
