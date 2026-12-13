@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 
 use crate::config::{ConfigKey, get_config_value, load_config, set_config_value};
-use crate::transport::printable;
+use crate::output::printable;
 
 /// Arguments for `telmoni config`.
 #[derive(Debug, Args)]

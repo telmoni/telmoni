@@ -12,7 +12,7 @@ use super::evals::numbers;
 use super::ledger::Ledger;
 use super::{Chat, Entry, Screen, changes, now};
 use crate::acp::text;
-use crate::transport::{one_line, printable, printable_error};
+use crate::output::{one_line, printable, printable_error};
 
 /// The most characters a memory holds: one fact, read in a breath.
 const LONGEST: usize = 500;
@@ -192,7 +192,7 @@ pub(crate) fn told_of(row: &Value) -> bool {
 /// Why `fact` looks as if it holds a secret, where it does: it would go to
 /// every agent.
 pub(crate) fn secret_like(fact: &str) -> Option<&'static str> {
-    if crate::transport::has_token(fact) {
+    if crate::output::has_token(fact) {
         return Some("a Telmoni token");
     }
     if fact.contains("-----BEGIN") {

@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 
 use super::Event;
 use super::runs::{self, Origin, View};
-use crate::transport::{printable, printable_error};
+use crate::output::{printable, printable_error};
 
 /// How long a project's tests are given in a checkout.
 pub(super) const LIMIT: Duration = Duration::from_secs(10 * 60);

@@ -11,7 +11,7 @@ use crate::agents::install::{Offered, Way, install, registry};
 use crate::agents::{Agent, ByHand, Roots, is_executable, scan, sign_in_with};
 use crate::client::{SLUG_MAX, is_slug};
 use crate::config::{add_agent, add_agent_by_hand, load_config, remove_agent};
-use crate::transport::{clipped, printable};
+use crate::output::{clipped, printable};
 
 /// Arguments for `telmoni agent`.
 #[derive(Debug, Args)]

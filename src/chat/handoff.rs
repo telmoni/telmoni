@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Asked, Chat, Pending, Recipient, Record, Screen, Target, Turn};
-use crate::transport::printable;
+use crate::output::printable;
 use anyhow::Result;
 use serde_json::{Value, json};
 

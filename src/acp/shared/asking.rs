@@ -11,7 +11,7 @@ use tracing::debug;
 
 use crate::acp::protocol::{self, ClientRequest};
 use crate::acp::{Agent, Answer, Incoming, Modes, Offer, initialize, models, program, started};
-use crate::transport::printable;
+use crate::output::printable;
 
 /// Whether an agent is signed in, as the agent says. ⚠ Only its state is
 /// kept: the accounts beside it name the person.

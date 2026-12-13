@@ -3,4 +3,4 @@
 pub mod device;
 pub mod storage;
 
-pub use storage::{CredentialsStore, NotSignedIn, SavedSession, SessionEnded};
+pub use storage::{CredentialsStore, NotSignedIn, SessionEnded};

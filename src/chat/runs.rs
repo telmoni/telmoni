@@ -13,7 +13,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::acp::{self, protocol, text};
-use crate::transport::{printable, printable_error};
+use crate::output::{printable, printable_error};
 
 use super::changes::{self, some};
 use super::memories::Block;

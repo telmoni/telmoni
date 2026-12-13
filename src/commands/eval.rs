@@ -12,7 +12,7 @@ use crate::acp::text;
 use crate::chat::evals::{Evaluations, Held, tests_said};
 use crate::chat::now;
 use crate::commands::chat::{RUNS, record_of};
-use crate::transport::{clipped, one_line, printable};
+use crate::output::{clipped, one_line, printable};
 
 use super::chat::ago;
 

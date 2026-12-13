@@ -5,7 +5,7 @@ use anyhow::Result;
 use super::screen::Screen;
 use super::{COMMANDS, Chat, Name, chat_command, in_a_line, short};
 use crate::acp::Choice;
-use crate::transport::printable;
+use crate::output::printable;
 
 /// What a line that names an agent or a model asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]

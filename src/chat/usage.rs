@@ -8,7 +8,7 @@ use serde_json::Value;
 use super::changes::some;
 use super::{Chat, Ended, Screen};
 use crate::acp::{protocol, text};
-use crate::transport::printable;
+use crate::output::printable;
 
 /// What an agent's use is counted as: each is counted apart.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]

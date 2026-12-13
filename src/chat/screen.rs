@@ -10,7 +10,7 @@ use tracing::debug;
 
 use super::{Ask, Ended, Name, Question, TOO_SOON, Terminal, YES_OR_NO, check, yes_or_no};
 use crate::acp::{self, protocol, text};
-use crate::transport::printable;
+use crate::output::printable;
 
 /// A tool call as far as its updates have described it.
 #[derive(Default)]

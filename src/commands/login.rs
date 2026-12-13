@@ -11,7 +11,8 @@ use crate::auth::storage::{CredentialsStore, SavedSession, SessionEnded};
 use crate::client;
 use crate::commands::or_session_ended;
 use crate::config::{Config, resolve_endpoint_or_saved};
-use crate::transport::{Transport, loggable_url, printable};
+use crate::output::printable;
+use crate::transport::{Transport, loggable_url};
 
 /// Arguments for `telmoni login`.
 #[derive(Debug, Args)]

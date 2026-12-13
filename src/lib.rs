@@ -16,4 +16,6 @@ pub mod commands;
 pub mod config;
 #[cfg(unix)]
 mod editor;
+mod output;
+mod storage;
 pub mod transport;

@@ -7,7 +7,7 @@ use super::screen::Screen;
 use super::{Asked, Chat, Recipient, Target, board};
 use crate::acp;
 use crate::acp::{Agent, Modes, Offer, SignIn, called, models};
-use crate::transport::{printable, printable_error};
+use crate::output::{printable, printable_error};
 
 /// An agent the chat has started, and its session.
 pub(super) struct Seat {

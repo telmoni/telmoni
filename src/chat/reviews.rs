@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::acp::{self, Agent, Answer, Incoming, models, protocol, text};
-use crate::transport::printable;
+use crate::output::printable;
 
 use super::testing::{STOPPED, STOPPING};
 use super::{Event, START_LIMIT, lines};

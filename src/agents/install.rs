@@ -14,10 +14,10 @@ use super::{
     Agent, MANIFEST, Source, confined, from_npm, inside, is_executable, platform, strings,
 };
 use crate::acp::text;
-use crate::auth::storage::{private_dir, private_file, write_replacing};
 use crate::chat::runs::delete;
 use crate::client::is_slug;
 use crate::config::{add_agent, load_config};
+use crate::storage::{private_dir, private_file, write_replacing};
 use crate::transport::{check_reached_from, download, download_into, printable};
 
 /// The protocol's registry of agents, the one an editor reads.

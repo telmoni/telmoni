@@ -4,7 +4,7 @@
 //! sends no agent anything.
 
 use crate::acp::protocol;
-use crate::transport::printable;
+use crate::output::printable;
 use anyhow::Result;
 
 use super::changes::most;

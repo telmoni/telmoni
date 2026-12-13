@@ -8,11 +8,11 @@ use clap::Args;
 
 use crate::acp::{Agent, protocol, text};
 use crate::agents::{Roots, scan, sign_in_with};
-use crate::auth::storage::{io_step, private_dir, private_file};
 use crate::chat::{Event, Gone, Other, Place, Stopped, Terminal, now, record_lines, run, some};
 use crate::commands::agent::{ADD_ONE, asked};
 use crate::config::Config;
-use crate::transport::{clipped, printable};
+use crate::output::{clipped, printable};
+use crate::storage::{io_step, private_dir, private_file};
 
 /// Arguments for `telmoni chat`.
 #[derive(Debug, Args, Default)]

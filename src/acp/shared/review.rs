@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 use nix::libc;
 
-use crate::auth::storage::fresh_dir;
 use crate::chat::snapshots;
+use crate::storage::fresh_dir;
 
 /// How a copy's folder is named under `/tmp`, and the copy inside it.
 const PREFIX: &str = "telmoni-review";

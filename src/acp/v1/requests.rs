@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 
 use super::protocol::{self, ClientNotification, ClientRequest};
 use crate::acp::{Answer, RpcError};
-use crate::transport::printable;
+use crate::output::printable;
 
 /// The version of the protocol the chat reads an agent in: one that
 /// selects the second is handed to it as this one (`acp::v2`).

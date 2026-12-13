@@ -3,7 +3,7 @@
 use super::{Chat, Event, Gone, Place, Screen, Seen, Stage, Stopped, Target, Turn, memories};
 use crate::acp::{self, Agent, Incoming, Offer, RpcError, protocol as p};
 use crate::acp_editor::{Command, Notify, Output};
-use crate::transport::printable;
+use crate::output::printable;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures::channel::oneshot;
 use std::collections::HashMap;
@@ -348,7 +348,7 @@ impl Editor<'_> {
                 anyhow!(
                     "{} could not be started: {}; {} stays selected",
                     target.name,
-                    crate::transport::printable_error(&why),
+                    crate::output::printable_error(&why),
                     self.chat.working()
                 )
             })?,

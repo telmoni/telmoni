@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use super::snapshots::{Change, How, Store};
 use super::{Asked, Chat, Entry, Pending, Screen, diff, lines};
 use crate::acp::{copied, text};
-use crate::transport::{clipped, printable, printable_error};
+use crate::output::{clipped, printable, printable_error};
 
 /// The most of a file that is read to show how it changed, in bytes.
 pub(super) const SHOWN: u64 = 1 << 20;

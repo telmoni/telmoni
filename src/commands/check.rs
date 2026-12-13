@@ -20,7 +20,7 @@ use crate::chat::{Event, TOO_SOON, YES_OR_NO, lines, named_among, short, some, y
 use crate::commands::agent::ADD_ONE;
 use crate::commands::chat::{SETTLE, no_longer_found, reviewer};
 use crate::config::Config;
-use crate::transport::printable;
+use crate::output::printable;
 
 /// Arguments for `telmoni check`.
 #[derive(Debug, Args, Default)]

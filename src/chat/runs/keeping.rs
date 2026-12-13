@@ -13,7 +13,7 @@ use crate::chat::changes::{drawn, most, paths, shown, some};
 use crate::chat::snapshots::{Change, How, Merged, Store};
 use crate::chat::testing::STOPPED;
 use crate::chat::{Asked, Chat, Pending, Screen, changes, lines};
-use crate::transport::{printable, printable_error};
+use crate::output::{printable, printable_error};
 
 /// The most files a run's conflicts are shown in, and the most lines of each.
 const CONFLICTS: usize = 10;

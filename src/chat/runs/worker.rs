@@ -13,12 +13,12 @@ use serde_json::Value;
 
 use super::DISCONNECTED;
 use crate::acp::{self, Agent, Answer, Incoming, RpcError, called, models, protocol};
-use crate::auth::storage::private_dir;
 use crate::chat::reviews::{asked, failed, refuse};
 use crate::chat::snapshots::{GIT, RULES, Store};
 use crate::chat::testing::STOPPED;
 use crate::chat::{Event, START_LIMIT, snapshots};
-use crate::transport::{printable, printable_error};
+use crate::output::{printable, printable_error};
+use crate::storage::private_dir;
 
 /// A run's checkout, in its own folder, and the folder beside it that
 /// holds what is kept of it: its index and the ignore rules it began with.

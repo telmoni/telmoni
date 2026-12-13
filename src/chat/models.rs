@@ -7,7 +7,7 @@ use super::{
     Chat, Gone, Screen, Stopped, Target, Turn, Wanted, by_number, in_a_line, named, nickname, short,
 };
 use crate::acp::{self, Answer, Choice, Modes, Offer, RpcError, models, protocol};
-use crate::transport::printable;
+use crate::output::printable;
 
 /// `offer`'s choices as a list shows them, numbered, the one in use marked.
 fn numbered(offer: &Offer) -> impl Iterator<Item = (&Choice, String)> {

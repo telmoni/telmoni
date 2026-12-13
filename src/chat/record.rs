@@ -11,7 +11,7 @@ use tracing::debug;
 use super::handoff::Change;
 use super::{Beside, changes, evals, memories, now, number_at, restore};
 use crate::acp::text;
-use crate::auth::storage::{private_dir, private_file};
+use crate::storage::{private_dir, private_file};
 
 /// One thing that happened in the chat, as a hand-over tells it.
 pub(super) enum Entry {

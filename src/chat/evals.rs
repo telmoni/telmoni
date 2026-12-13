@@ -12,7 +12,7 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::acp::text;
-use crate::transport::{printable, printable_error};
+use crate::output::{printable, printable_error};
 
 use super::ledger::Ledger;
 use super::reviews::Approval;

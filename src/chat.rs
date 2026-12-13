@@ -53,7 +53,7 @@ use serde_json::Value;
 use tracing::debug;
 
 use crate::acp::{self, Agent, Answer, Incoming, RpcError, Said, SignIn, protocol, unanswered};
-use crate::transport::{one_line, printable};
+use crate::output::{one_line, printable};
 
 /// What a chat waits on: its agents, each by the slot it was started in,
 /// and the person.

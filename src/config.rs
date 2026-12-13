@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use crate::agents::ByHand;
-use crate::auth::storage::{io_step, lock_for, write_replacing};
-use crate::transport::{has_token, is_loopback_host, loggable_url};
+use crate::output::has_token;
+use crate::storage::{io_step, lock_for, write_replacing};
+use crate::transport::{is_loopback_host, loggable_url};
 
 /// CLI configuration file structure (`config.json` in the configuration directory).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

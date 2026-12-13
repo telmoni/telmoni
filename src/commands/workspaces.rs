@@ -6,7 +6,8 @@ use crate::auth::storage::{CredentialsStore, NotSignedIn};
 use crate::client::{self, Workspace};
 use crate::commands::or_session_ended;
 use crate::config::Config;
-use crate::transport::{Transport, printable};
+use crate::output::printable;
+use crate::transport::Transport;
 
 /// Executes `telmoni workspaces`, marking the one `config` chose.
 pub async fn execute(

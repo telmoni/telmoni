@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::auth::storage::{private_dir, private_file};
+use crate::storage::{private_dir, private_file};
 
 /// One such record: the file at `path`, whose lines are numbered by `key`.
 pub(crate) struct Ledger {

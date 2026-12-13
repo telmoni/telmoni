@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 
 use super::runs::View;
-use crate::auth::storage::private_dir;
-use crate::transport::printable;
+use crate::output::printable;
+use crate::storage::private_dir;
 
 pub(crate) const GIT: &str = "/usr/bin/git";
 

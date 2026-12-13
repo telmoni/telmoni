@@ -3,9 +3,8 @@
 use anyhow::Result;
 use serde::Deserialize;
 
-use crate::transport::{
-    LaneError, LaneRequest, REDACTED, Transport, expect_json, parse_lane_error, printable,
-};
+use crate::output::{REDACTED, printable};
+use crate::transport::{LaneError, LaneRequest, Transport, expect_json, parse_lane_error};
 
 /// A sign-in the CLI started, as `POST /cli/v1/device` answers it: the code
 /// the person confirms in the browser, and the one the CLI polls with.

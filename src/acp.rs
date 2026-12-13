@@ -111,7 +111,7 @@ impl From<agent_client_protocol::Error> for RpcError {
 impl RpcError {
     /// A worker's diagnostic can reach the terminal, the editor and a saved handover.
     fn reported(code: i32, message: &str) -> Self {
-        let message = crate::transport::one_line(message);
+        let message = crate::output::one_line(message);
         let message = if crate::chat::memories::secret_like(&message).is_some() {
             "the agent reported an error containing a possible credential".to_owned()
         } else {

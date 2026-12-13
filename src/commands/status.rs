@@ -8,7 +8,8 @@ use crate::auth::storage::{CredentialsStore, NotSignedIn};
 use crate::client::{self, Person};
 use crate::commands::or_session_ended;
 use crate::config::{Config, resolve_endpoint};
-use crate::transport::{Transport, loggable_url, printable};
+use crate::output::printable;
+use crate::transport::{Transport, loggable_url};
 
 /// Arguments for `telmoni status` and `telmoni whoami`.
 #[derive(Debug, Args)]

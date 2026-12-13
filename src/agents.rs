@@ -14,7 +14,7 @@ use tracing::debug;
 
 use crate::acp::text;
 use crate::client::is_slug;
-use crate::transport::printable;
+use crate::output::printable;
 
 /// Where a scan looks, as `main` read them from the environment.
 #[derive(Debug, Clone, Default)]

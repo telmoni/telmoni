@@ -17,7 +17,7 @@ use super::snapshots::{Change, Store};
 use super::testing::STOPPING;
 use super::{Beside, Chat, Entry, Screen, Turn, cut, happened, short};
 use crate::acp::protocol;
-use crate::transport::{printable, printable_error};
+use crate::output::{printable, printable_error};
 
 /// The most findings of a check that are passed on.
 pub const FINDINGS: usize = 20;
@@ -633,7 +633,7 @@ struct Kept(PathBuf);
 impl Kept {
     fn new() -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = crate::auth::storage::fresh_dir(&std::env::temp_dir(), "telmoni-check", &NEXT)?;
+        let dir = crate::storage::fresh_dir(&std::env::temp_dir(), "telmoni-check", &NEXT)?;
         Ok(Self(dir))
     }
 }
