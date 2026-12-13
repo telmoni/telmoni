@@ -5,9 +5,9 @@ use std::time::Instant;
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{Chat, Screen, TOO_SOON, Tool, Turn, by_number};
-use crate::acp::protocol::PermissionOptionKind;
-use crate::acp::{protocol, tool_command};
+use super::screen::tool_label;
+use super::{Chat, Drawing, Screen, TOO_SOON, Turn, by_number};
+use crate::acp::protocol::{self, PermissionOptionKind};
 
 /// An agent's request for permission, with the answers it offers.
 pub(super) struct Ask {
@@ -21,30 +21,20 @@ pub(super) struct Ask {
 }
 
 impl Ask {
-    /// The request `id` in `params`, named by the command it would run when
-    /// that is known, from the request or from `called`, the tool call it is
-    /// about as the chat has seen it; a title can be as bare as "Terminal".
+    /// Prefer the command because the title can be as bare as "Terminal".
     pub(super) fn new(
         id: Value,
         request: &protocol::RequestPermissionRequest,
-        called: Option<&Tool>,
+        drawing: &mut Drawing,
     ) -> Self {
-        let call = &request.tool_call.fields;
-        let command = match call.raw_input.as_ref() {
-            Some(input) => tool_command(input),
-            None => called.and_then(|tool| tool.command.as_deref()),
-        };
-        let named = call
-            .title
-            .as_deref()
-            .or_else(|| called.map(|tool| tool.title.as_str()))
-            .filter(|title| !title.is_empty());
-        let title = match (command, named) {
+        let tool = drawing.tool_called(&request.tool_call);
+        let named = (!tool.title.is_empty()).then_some(tool.title.as_str());
+        let title = match (tool.command.as_deref(), named) {
             (Some(command), Some(title)) if title.ends_with(&format!(" · $ {command}")) => {
-                title.to_owned()
+                tool_label(title)
             }
-            (Some(command), _) => format!("$ {command}"),
-            (None, Some(title)) => title.to_owned(),
+            (Some(command), _) => format!("$ {}", tool_label(command)),
+            (None, Some(title)) => tool_label(title),
             (None, None) => "something it did not name".to_owned(),
         };
         Self {
@@ -158,7 +148,7 @@ mod tests {
                 { "optionId": "always", "name": "Always", "kind": "allow_always" },
                 { "optionId": "no", "name": "Reject", "kind": "reject_once" },
             ]})),
-            None,
+            &mut Drawing::default(),
         );
         assert_eq!(ask.title, "$ rm x");
         assert_eq!(ask.chosen(" 2 "), Some("always"));
@@ -180,7 +170,7 @@ mod tests {
                 {"optionId":"second","kind":"allow_once","name":"Yes"}
             ]
         }));
-        let ask = Ask::new(json!(1), &request, None);
+        let ask = Ask::new(json!(1), &request, &mut Drawing::default());
         assert_eq!(ask.options, request.options);
         assert_eq!(ask.chosen("yes"), Some("first"));
         assert_eq!(ask.chosen("3"), Some("second"));
@@ -194,21 +184,22 @@ mod tests {
         let mut request = asking(json!({
             "sessionId":"s", "toolCall":{"toolCallId":"t","title":"Terminal"}, "options":[]
         }));
-        let mut tool = Tool::default();
-        tool.command = Some("previous".to_owned());
-        let prompt = |request: &protocol::RequestPermissionRequest| {
-            Ask::new(json!(1), request, Some(&tool)).title
+        let mut drawing = Drawing::default();
+        let mut prompt = |input| {
+            request.tool_call.fields.raw_input = input;
+            Ask::new(json!(1), &request, &mut drawing).title
         };
-        assert_eq!(prompt(&request), "$ previous");
-        request.tool_call.fields.raw_input = Some(json!({"command":"current"}));
-        assert_eq!(prompt(&request), "$ current");
         for input in [
             Value::Null,
             json!({"command":""}),
             json!({"path":"notes.txt"}),
         ] {
-            request.tool_call.fields.raw_input = Some(input);
-            assert_eq!(prompt(&request), "Terminal");
+            assert_eq!(prompt(Some(json!({"command":"previous"}))), "$ previous");
+            assert_eq!(prompt(None), "$ previous");
+            assert_eq!(prompt(Some(json!({"command":"current"}))), "$ current");
+            assert_eq!(prompt(None), "$ current");
+            assert_eq!(prompt(Some(input)), "Terminal");
+            assert_eq!(prompt(None), "Terminal");
         }
     }
 }

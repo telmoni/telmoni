@@ -26,6 +26,24 @@ pub(super) struct Tool {
 }
 
 impl Tool {
+    /// An omitted field keeps its last value, including one supplied with a permission request.
+    fn describe(
+        &mut self,
+        title: Option<&str>,
+        kind: Option<protocol::ToolKind>,
+        input: Option<&Value>,
+    ) {
+        if let Some(title) = title {
+            title.clone_into(&mut self.title);
+        }
+        if let Some(kind) = kind {
+            self.kind = kind;
+        }
+        if let Some(input) = input {
+            self.command = acp::tool_command(input).map(str::to_owned);
+        }
+    }
+
     fn done(&self) -> bool {
         matches!(
             self.status,
@@ -91,15 +109,21 @@ pub(super) struct Drawing {
 }
 
 impl Drawing {
-    /// The tool call the permission `request` is about, as far as
-    /// its updates have described it.
-    pub(super) fn tool_called(
-        &self,
-        request: &protocol::RequestPermissionRequest,
-    ) -> Option<&Tool> {
-        self.tools
-            .get(&*request.tool_call.tool_call_id.0)
-            .filter(|tool| !tool.done())
+    /// A permission request can itself correct the tool's input before a retry.
+    pub(super) fn tool_called(&mut self, call: &protocol::ToolCallUpdate) -> &Tool {
+        let tool = self
+            .tools
+            .entry(call.tool_call_id.0.to_string())
+            .or_default();
+        if tool.done() {
+            *tool = Tool::default();
+        }
+        tool.describe(
+            call.fields.title.as_deref(),
+            call.fields.kind,
+            call.fields.raw_input.as_ref(),
+        );
+        tool
     }
 }
 
@@ -272,15 +296,7 @@ impl<'a, 'b> Screen<'a, 'b> {
     /// what it printed, and whether it failed.
     fn tool(&mut self, called: &Called<'_>) -> Result<()> {
         let tool = self.drawing.tools.entry(called.id.to_owned()).or_default();
-        if let Some(title) = called.title {
-            title.clone_into(&mut tool.title);
-        }
-        if let Some(kind) = called.kind {
-            tool.kind = kind;
-        }
-        if let Some(input) = called.input {
-            tool.command = acp::tool_command(input).map(str::to_owned);
-        }
+        tool.describe(called.title, called.kind, called.input);
         let was_failed = tool.status == protocol::ToolCallStatus::Failed;
         if let Some(status) = called.status {
             tool.status = status;
@@ -294,11 +310,11 @@ impl<'a, 'b> Screen<'a, 'b> {
         let failed = tool.status == protocol::ToolCallStatus::Failed;
         let done = tool.done();
         let heading = match (&tool.command, tool.kind) {
-            (Some(command), _) => Some(format!("$ {}", printable(command))),
+            (Some(command), _) => Some(format!("$ {}", tool_label(command))),
             // A command not yet named: wait for the update that names it.
             (None, protocol::ToolKind::Execute) if !done => None,
             (None, _) if tool.title.is_empty() && !done => None,
-            (None, _) => Some(format!("· {}", printable(&tool.title))),
+            (None, _) => Some(format!("· {}", tool_label(&tool.title))),
         };
         let takes_in = tool.command.is_none()
             && matches!(
@@ -387,7 +403,7 @@ impl<'a, 'b> Screen<'a, 'b> {
             .options
             .iter()
             .enumerate()
-            .map(|(index, option)| format!("{}) {}", index + 1, printable(&option.name)))
+            .map(|(index, option)| format!("{}) {}", index + 1, tool_label(&option.name)))
             .collect();
         self.aside(&format!(
             "? {}\n  {}",
@@ -418,6 +434,16 @@ impl<'a, 'b> Screen<'a, 'b> {
                 printable(&refusal.message)
             )),
         }
+    }
+}
+
+/// Dropping a newline can turn two commands into one misleading prompt.
+pub(super) fn tool_label(text: &str) -> String {
+    let shown = printable(text);
+    if shown.len() == text.len() {
+        shown
+    } else {
+        printable(&format!("{text:?}"))
     }
 }
 

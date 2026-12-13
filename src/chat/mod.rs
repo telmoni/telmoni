@@ -33,7 +33,7 @@ use handover::{cut, happened};
 use leaving::{Leaving, quits};
 use names::{Target, addressed, answers_to, named};
 use record::{Entry, Record};
-use screen::{Drawing, Screen, Tool, diff};
+use screen::{Drawing, Screen, diff};
 use seats::{Seat, Seen};
 use sending::{Asked, Pending, Recipient};
 use turn::Turn;
@@ -799,7 +799,7 @@ impl Chat<'_> {
     ) -> Result<()> {
         match turn {
             Some(turn) if turn.slot == slot && !turn.cancelling && !self.input_closed => {
-                let mut ask = Ask::new(id, request, screen.drawing.tool_called(request));
+                let mut ask = Ask::new(id, request, &mut screen.drawing);
                 if ask.options.is_empty() {
                     // Nothing the person could pick.
                     self.agent(slot)?.respond(&ask.id, acp::cancelled())?;

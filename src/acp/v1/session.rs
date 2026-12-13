@@ -116,6 +116,12 @@ impl Session {
                     let Some((id, _)) = turns.pop_front() else {
                         continue;
                     };
+                    // An idle worker may wait for these answers before taking another prompt.
+                    if turns.is_empty() {
+                        for (_, responder) in self.asks.drain() {
+                            responder.respond(crate::acp::cancelled())?;
+                        }
+                    }
                     send_response(&self.sink, id, turn.map(Answer::Turn));
                 }
                 Err(None) | Ok(_) => return Ok(()),

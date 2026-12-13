@@ -909,7 +909,7 @@ impl Chat<'_> {
                 }
             }
             Update::Asks(request, params) => {
-                let mut ask = Ask::new(request, &params, run.drawing.tool_called(&params));
+                let mut ask = Ask::new(request, &params, &mut run.drawing);
                 let answerable = !ask.options.is_empty() && !closed && run.state != STOPPING;
                 if !answerable {
                     // Nothing the person could pick, or nobody to pick it.

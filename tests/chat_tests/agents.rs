@@ -339,6 +339,35 @@ fn a_line_that_is_not_text_is_skipped() {
     assert_eq!(drawn, "Fake 1.0\nfine\n");
 }
 
+/// A line break between commands must remain visible when the user approves them.
+#[test]
+fn a_permission_request_shows_command_boundaries() {
+    let mut steps = opening();
+    steps.extend([
+        prompt("go"),
+        update(
+            "tool_call",
+            json!({"toolCallId":"t9","kind":"execute","title":"Terminal",
+                "rawInput":{"command":"printf one\nprintf\ttwo"}}),
+        ),
+        permission("p", "Terminal"),
+        answered("p", "selected", Some("reject")),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![line("go")],
+        vec![("3) Reject\n", vec![line("no"), Event::InputClosed])],
+    );
+    held.unwrap();
+    assert_eq!(
+        drawn.matches(r"printf one\nprintf\ttwo").count(),
+        2,
+        "{drawn}"
+    );
+}
+
 /// A broken write must end the connection even while the agent keeps stdout open.
 #[test]
 fn an_agent_that_only_closes_its_input_is_noticed_on_the_next_write() {
@@ -362,6 +391,40 @@ fn an_agent_that_only_closes_its_input_is_noticed_on_the_next_write() {
     assert_eq!(next(), Incoming::Closed);
     agent.stop();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A permission may be the only update identifying a file read.
+#[test]
+fn a_read_identified_by_its_permission_keeps_the_contents_off_screen() {
+    let Step::Send(mut request) = permission("p", "Read file") else {
+        unreachable!();
+    };
+    request["params"]["toolCall"]["kind"] = json!("read");
+    let mut steps = opening();
+    steps.extend([
+        prompt("go"),
+        update("tool_call", json!({"toolCallId":"t9","title":"Read file"})),
+        Step::Send(request),
+        answered("p", "selected", Some("allow")),
+        update(
+            "tool_call_update",
+            json!({"toolCallId":"t9","status":"completed","rawOutput":"private text"}),
+        ),
+        chunk("done"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![line("go")],
+        vec![
+            ("3) Reject\n", vec![line("yes")]),
+            ("done", vec![Event::InputClosed]),
+        ],
+    );
+    held.unwrap();
+    assert!(drawn.contains("? Read file"), "{drawn}");
+    assert!(!drawn.contains("private text"), "{drawn}");
 }
 
 // A permission request is named by the command it would run, known from the
@@ -414,6 +477,41 @@ fn a_permission_request_names_its_command_and_is_never_left_unanswered() {
     );
 }
 
+/// A finished prompt cannot leave the agent waiting for a reply before the next prompt.
+#[test]
+fn v1_cancels_an_unanswered_permission_before_the_next_prompt() {
+    let mut steps = opening();
+    steps.extend([
+        prompt("first"),
+        permission("p", "Build"),
+        done(3, "end_turn"),
+        answered("p", "cancelled", None),
+        prompt("again"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let dir = scratch();
+    let (mut agent, events) = stand_in(&dir, &steps);
+    let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+    for request in [acp::initialize(), acp::new_session(&dir)] {
+        let sent = agent.request(request).unwrap();
+        assert!(matches!(next(), Incoming::Response { id, result: Ok(_) } if id == sent));
+    }
+    for text in ["first", "again"] {
+        let sent = agent.request(acp::prompt("s1", [text])).unwrap();
+        if text == "first" {
+            assert!(matches!(next(), Incoming::Permission { .. }));
+        }
+        let event = next();
+        assert!(
+            matches!(event, Incoming::Response { id, result: Ok(_) } if id == sent),
+            "{event:?}"
+        );
+    }
+    agent.stop();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A null input clears the command whether it arrives before the question or with it.
 #[test]
 fn a_permission_request_respects_an_explicit_input_clear() {
@@ -442,8 +540,10 @@ fn a_permission_request_respects_an_explicit_input_clear() {
         steps.extend([
             Step::Send(request),
             answered("p", "selected", Some("reject")),
-            chunk("done"),
+            permission("retry", "Write notes.txt"),
             done(3, "end_turn"),
+            answered("retry", "cancelled", None),
+            chunk("done"),
             Step::UntilInputCloses,
         ]);
         let (held, drawn) = chat(
@@ -456,6 +556,7 @@ fn a_permission_request_respects_an_explicit_input_clear() {
         );
         held.unwrap();
         assert!(drawn.contains("$ previous\n? Write notes.txt\n"), "{drawn}");
+        assert_eq!(drawn.matches("? Write notes.txt\n").count(), 2, "{drawn}");
     }
 }
 
