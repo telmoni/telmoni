@@ -530,6 +530,59 @@ fn the_second_version_records_the_authoritative_answer() {
     assert!(!record.contains("First and second"), "{record}");
 }
 
+/// A correction keeps the breaks introduced by a permission's tool and late terminal output.
+#[test]
+fn second_version_revisions_keep_tool_breaks() {
+    let mut steps = opening_second(&json!([]));
+    steps.extend([
+        prompt("go"),
+        taken(3),
+        update(
+            "tool_call_update",
+            json!({"toolCallId":"build","title":"Build","status":"completed",
+                "content":[{"type":"terminal","terminalId":"x"}]}),
+        ),
+        chunk_second("first"),
+        Step::Send(
+            json!({"jsonrpc":"2.0","id":"p","method":"session/request_permission",
+                "params":{"sessionId":"s1","title":"Check",
+                    "subject":{"type":"tool_call","toolCall":{"toolCallId":"check","title":"Check"}},
+                    "options":[{"optionId":"yes","name":"Allow","kind":"allow_once"}]}}),
+        ),
+        answered("p", "cancelled", None),
+        chunk_for("a2", "second"),
+        update(
+            "terminal_output_chunk",
+            json!({"terminalId":"x","data":"QQ=="}),
+        ),
+        chunk_for("a3", "third"),
+        update(
+            "agent_message",
+            json!({"messageId":"a1","content":[{"type":"text","text":"corrected"}]}),
+        ),
+        state("idle", json!({"stopReason":"end_turn"})),
+        Step::UntilInputCloses,
+    ]);
+    let (result, shown, _, record) = chat_among(
+        steps,
+        Among {
+            seconds: vec![],
+            others: &Vec::new,
+            recorded: true,
+        },
+        vec![line("go"), Event::InputClosed],
+        vec![],
+        None,
+        (Duration::ZERO, false),
+    );
+    result.unwrap();
+    let expected = "corrected\nsecond\nthird";
+    assert!(shown.ends_with(&format!("{expected}\n")), "{shown}");
+    let rows = lines_of_record(&record);
+    let answer = rows.iter().find(|row| row["by"] == "fake").unwrap();
+    assert_eq!(answer["text"], expected);
+}
+
 // A repeated idle after insertion or a foreign session's output cannot conclude this turn.
 #[test]
 fn the_second_version_scopes_updates_to_the_active_session_and_foreground() {
@@ -548,10 +601,10 @@ fn the_second_version_scopes_updates_to_the_active_session_and_foreground() {
     steps.extend([
         prompt("go"),
         taken(3),
-        state("idle", json!({})),
+        state("idle", json!({"stopReason":"max_tokens"})),
         foreign("agent_message_chunk", json!({"messageId":"wrong","content":{"type":"text","text":"foreign"}})),
         foreign("state_update", json!({"state":"running"})),
-        foreign("state_update", json!({"state":"idle"})),
+        foreign("state_update", json!({"state":"idle","stopReason":"cancelled"})),
         Step::Send(json!({"jsonrpc":"2.0","id":"elsewhere","method":"session/request_permission",
             "params":{"sessionId":"elsewhere","title":"foreign permission","options":[{"optionId":"yes","kind":"allow_once","name":"Yes"}]}})),
         answered("elsewhere","cancelled",None),
@@ -1045,6 +1098,63 @@ fn a_second_version_handover_distinguishes_rejection_from_a_failed_inserted_turn
     }
 }
 
+/// A terminal belongs to its first turn even if it kept no output.
+#[test]
+fn second_version_terminals_without_output_retire_with_their_turn() {
+    let mut steps = opening_second(&json!([]));
+    steps.extend([
+        prompt("one"),
+        taken(3),
+        update(
+            "tool_call_update",
+            json!({"toolCallId":"first","title":"Setup","status":"completed",
+                "content":[{"type":"terminal","terminalId":"referenced"}]}),
+        ),
+        update("terminal_update", json!({"terminalId":"silent"})),
+        update(
+            "terminal_update",
+            json!({"terminalId":"cleared","output":{"data":"QQ=="}}),
+        ),
+        update(
+            "terminal_update",
+            json!({"terminalId":"cleared","output":null}),
+        ),
+        chunk_second("one\n"),
+        state("idle", json!({})),
+        prompt("two"),
+        taken(4),
+        update(
+            "terminal_output_chunk",
+            json!({"terminalId":"silent","data":"Qg=="}),
+        ),
+        update(
+            "terminal_update",
+            json!({"terminalId":"cleared","output":{"data":"Qw=="}}),
+        ),
+        update(
+            "terminal_output_chunk",
+            json!({"terminalId":"referenced","data":"RA=="}),
+        ),
+        update(
+            "tool_call_update",
+            json!({"toolCallId":"tool","title":"Output","status":"completed","content":[
+                {"type":"terminal","terminalId":"silent"},{"type":"terminal","terminalId":"cleared"},
+                {"type":"terminal","terminalId":"referenced"}
+            ]}),
+        ),
+        chunk_for("a2", "two"),
+        state("idle", json!({})),
+        Step::UntilInputCloses,
+    ]);
+    let (result, shown) = chat(
+        steps,
+        vec![line("one"), line("two"), Event::InputClosed],
+        vec![],
+    );
+    result.unwrap();
+    assert_eq!(shown, "Fake 2.0\n· Setup\none\n· Output\ntwo\n");
+}
+
 /// A detached tool cannot supply the next turn's activity or ask for permission on its behalf.
 #[test]
 fn detached_second_version_tools_do_not_end_the_next_turn() {
@@ -1105,6 +1215,57 @@ fn second_version_text_after_the_turn_is_drawn() {
     );
     held.unwrap();
     assert_eq!(drawn, "Fake 2.0\nanswer\nlate\n");
+}
+
+/// The writer's board follows one v2 checklist through replacement and removal.
+#[test]
+fn the_second_version_updates_and_removes_the_writers_plan_on_the_board() {
+    let plan = |write, test| {
+        update(
+            "plan_update",
+            json!({"plan":{"type":"items","planId":"work","entries":[
+                {"content":"read","priority":"high","status":"completed"},
+                {"content":"write","priority":"medium","status":write},
+                {"content":"test","priority":"low","status":test}
+            ]}}),
+        )
+    };
+    let mut writer = opening_second(&json!([]));
+    writer.extend([
+        prompt("go"),
+        taken(3),
+        state("running", json!({})),
+        plan("in_progress", "pending"),
+        plan("completed", "completed"),
+        update("plan_removed", json!({"planId":"work"})),
+        chunk_second("finished"),
+        state("idle", json!({"stopReason":"end_turn"})),
+        Step::UntilInputCloses,
+    ]);
+    let mut frames = Vec::new();
+    let (held, _, _, _) = chat_running(
+        &Checkout::plain(),
+        writer,
+        vec![line("/board"), line("go")],
+        Running {
+            runs: Vec::new(),
+            models: &[],
+            drawn: vec![then("finished", || vec![Event::InputClosed])],
+            beside: Vec::new(),
+            answer: &mut yes,
+            settle: Duration::ZERO,
+            recorded: false,
+            asked: None,
+            board: Some((&mut frames, Vec::new())),
+        },
+    );
+    held.unwrap();
+    let mut shown = frames.iter().flatten().map(|frame| frame.join("\n"));
+    assert!(shown.any(|frame| frame.contains("plan: 1 of 3 done, now: write")));
+    assert!(shown.any(|frame| frame.contains("plan: 3 of 3 done")));
+    assert!(
+        shown.any(|frame| frame.contains("Writer · Fake · working") && !frame.contains("plan:"))
+    );
 }
 
 // Usage that loses its size is no longer said to fill the context.

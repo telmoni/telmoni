@@ -153,6 +153,12 @@ fn decoded(text: &str) -> Option<Vec<u8>> {
 }
 
 impl Heard {
+    /// A terminal can outlive its preview or appear in a tool before sending output.
+    pub(super) fn old_terminal(&mut self, id: &schema::TerminalId) -> bool {
+        let turn = self.turn.as_ref().map(|turn| turn.id);
+        *self.terminal_turns.entry(id.clone()).or_insert(turn) != turn
+    }
+
     fn printed(&mut self, id: schema::TerminalId, data: &str, more: bool) {
         if self.terminals.len() >= TERMINALS && !self.terminals.contains_key(&id) {
             return;
@@ -198,6 +204,7 @@ impl Heard {
         };
         let mut meta = protocol::Meta::new();
         meta.insert(TERMINAL_CHANGE.into(), Value::String(preview));
+        self.tool_break();
         for call in calls.iter().filter_map(|id| self.tools.get(id)) {
             let parts = tool_content(call, &self.terminals, &self.cwd);
             let fields = protocol::ToolCallUpdateFields::new().content(parts);
@@ -226,6 +233,11 @@ impl Heard {
         &mut self,
         patch: schema::ToolCallUpdate,
     ) -> Option<protocol::SessionUpdate> {
+        for part in patch.content.value().into_iter().flatten() {
+            if let schema::ToolCallContent::Terminal(terminal) = part {
+                self.old_terminal(&terminal.terminal_id);
+            }
+        }
         let id = patch.tool_call_id.clone();
         let first = !self.tools.contains_key(&id);
         let changed_content = !patch.content.is_undefined();
@@ -238,14 +250,14 @@ impl Heard {
         if changed_content || (update.fields.status.is_some() && tool_done(stored)) {
             update.fields.content = Some(tool_content(stored, &self.terminals, &self.cwd));
         }
-        if first {
+        let event = if first {
             update.fields.title.get_or_insert_with(String::new);
-            protocol::ToolCall::try_from(update)
-                .ok()
-                .map(protocol::SessionUpdate::ToolCall)
+            protocol::SessionUpdate::ToolCall(protocol::ToolCall::try_from(update).ok()?)
         } else {
-            Some(protocol::SessionUpdate::ToolCallUpdate(update))
-        }
+            protocol::SessionUpdate::ToolCallUpdate(update)
+        };
+        self.tool_break();
+        Some(event)
     }
 }
 

@@ -3,13 +3,24 @@
 
 use agent_client_protocol::v2::schema;
 
-use super::same;
+use super::{Heard, same};
 use crate::acp::{Incoming, Sink, protocol};
 
 /// Append-only consumers receive a replacement only when the agent revises earlier content.
 #[derive(Default)]
 pub(super) struct Transcript {
-    pub(super) parts: Vec<Option<protocol::ContentChunk>>,
+    parts: Vec<Option<protocol::ContentChunk>>,
+}
+
+impl Heard {
+    /// Revisions must preserve the same text breaks as streamed tool updates.
+    pub(super) fn tool_break(&mut self) {
+        if let Some(turn) = &mut self.turn
+            && turn.messages.parts.last().is_some_and(Option::is_some)
+        {
+            turn.messages.parts.push(None);
+        }
+    }
 }
 
 impl Transcript {

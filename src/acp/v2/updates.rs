@@ -93,15 +93,7 @@ pub(super) fn update(update: schema::SessionUpdate, sink: &Sink, heard: &Mutex<H
         _ => None,
     };
     match first {
-        Some(update) => {
-            if matches!(update, First::ToolCall(_) | First::ToolCallUpdate(_))
-                && let Some(turn) = &mut held(heard).turn
-                && turn.messages.parts.last().is_some_and(Option::is_some)
-            {
-                turn.messages.parts.push(None);
-            }
-            sink(Incoming::Update(Box::new(update)));
-        }
+        Some(update) => sink(Incoming::Update(Box::new(update))),
         None => debug!("an update the chat has no reading for, skipped"),
     }
 }
@@ -144,12 +136,8 @@ impl Heard {
             Second::ToolCallContentChunk(chunk) => {
                 return self.old_tools.contains(&chunk.tool_call_id);
             }
-            Second::TerminalUpdate(terminal) => {
-                return self.old_terminals.contains(&terminal.terminal_id);
-            }
-            Second::TerminalOutputChunk(chunk) => {
-                return self.old_terminals.contains(&chunk.terminal_id);
-            }
+            Second::TerminalUpdate(update) => return self.old_terminal(&update.terminal_id),
+            Second::TerminalOutputChunk(chunk) => return self.old_terminal(&chunk.terminal_id),
             _ => return false,
         };
         let turn = self.turn.as_ref().map(|turn| turn.id);
@@ -248,7 +236,8 @@ fn state_changed(state: schema::StateUpdate, sink: &Sink, heard: &Mutex<Heard>) 
                 held.old_tools.insert(call.tool_call_id.clone());
             }
             schema::BackgroundWork::Terminal(terminal) => {
-                held.old_terminals.insert(terminal.terminal_id.clone());
+                held.terminal_turns
+                    .insert(terminal.terminal_id.clone(), None);
             }
             _ => {}
         }

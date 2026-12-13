@@ -81,7 +81,7 @@ struct Heard {
     message_turns: HashMap<schema::MessageId, Option<u64>>,
     thought_turns: HashMap<schema::MessageId, Option<u64>>,
     old_tools: HashSet<schema::ToolCallId>,
-    old_terminals: HashSet<schema::TerminalId>,
+    terminal_turns: HashMap<schema::TerminalId, Option<u64>>,
     limits: Limits,
 }
 
@@ -128,8 +128,7 @@ impl Heard {
     fn retire_tools(&mut self) {
         self.old_tools.extend(self.tools.drain().map(|(id, _)| id));
         self.old_tools.extend(self.command_tools.drain());
-        self.old_terminals
-            .extend(self.terminals.drain().map(|(id, _)| id));
+        self.terminals.clear();
     }
 
     /// Only an outstanding permission can extend the active turn's deadline.
