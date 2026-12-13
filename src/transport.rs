@@ -354,15 +354,8 @@ fn client_builder() -> reqwest::ClientBuilder {
 /// The longest a download for `agent install` may take: a build is large.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Reads the registry into memory within its smaller byte limit.
-pub async fn download(url: &str, most: usize) -> anyhow::Result<Vec<u8>> {
-    let mut body = Vec::new();
-    download_into(url, most, &mut body).await?;
-    Ok(body)
-}
-
 /// Use the same address policy when listing builds and when following their redirects.
-pub(crate) fn check_download_url(url: &reqwest::Url) -> anyhow::Result<()> {
+fn check_download_url(url: &reqwest::Url) -> anyhow::Result<()> {
     if !url.username().is_empty() || url.password().is_some() {
         anyhow::bail!("refusing credentials in a download address");
     }

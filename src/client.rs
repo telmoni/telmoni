@@ -247,19 +247,3 @@ pub async fn workspaces(
     .await?;
     Ok(answer.workspaces)
 }
-
-/// Bounds the agent IDs accepted from a registry or at the terminal.
-pub(crate) const SLUG_MAX: usize = 48;
-
-/// Agent IDs must also be safe as single directory names.
-#[must_use]
-pub(crate) fn is_slug(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= SLUG_MAX
-        && s.split('-').all(|run| {
-            !run.is_empty()
-                && run
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        })
-}

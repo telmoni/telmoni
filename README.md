@@ -27,7 +27,7 @@ You can also build the published crate with `cargo install --locked telmoni`. To
 
 ## Start your first chat
 
-From the project folder you want the agents to work in, run `telmoni agent scan`. It finds compatible agents and adapters on your `PATH` and among those you installed with Telmoni. Add the IDs you want from its output.
+From the project folder you want the agents to work in, run `telmoni agent scan`. It finds compatible agents and adapters on your `PATH` and among those you installed with Telmoni. Add the IDs you want from its output. If several commands share an ID, the scan shows the one Telmoni will start. A valid command you supplied with `--command` takes priority, followed by the program on `PATH`, then the copy installed by Telmoni.
 
 To get an agent's ACP adapter, run `telmoni agent registry` to list the agents in the public [ACP registry](https://agentclientprotocol.com/get-started/registry), then `telmoni agent install <ID>` to install one and add it. Telmoni downloads the agent's build and checks it against the registry's checksum, or installs its npm package with npm. Each agent goes into Telmoni's own configuration directory. For example, to install Codex and OpenCode, run these commands in your shell.
 

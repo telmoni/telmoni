@@ -8,10 +8,9 @@ use serde_json::{Value, json};
 
 use crate::acp::{Offer, PATIENCE, Said, SignIn, ask_programs};
 use crate::agents::install::{Offered, Way, install, registry};
-use crate::agents::{Agent, ByHand, Roots, is_executable, scan, sign_in_with};
-use crate::client::{SLUG_MAX, is_slug};
+use crate::agents::{Agent, ByHand, Roots, scan, shown, sign_in_with};
 use crate::config::{add_agent, add_agent_by_hand, load_config, remove_agent};
-use crate::output::{clipped, printable};
+use crate::output::clipped;
 
 /// Arguments for `telmoni agent`.
 #[derive(Debug, Args)]
@@ -148,29 +147,13 @@ pub async fn execute(
             command: Some(command),
             args,
         }) => {
-            if !is_slug(&id) {
-                bail!(
-                    "an agent's id is lowercase letters and digits in runs joined by single hyphens, at most {SLUG_MAX} characters"
-                );
-            }
-            // Never one resolved against the working directory.
-            if !command.is_absolute() {
-                bail!("--command takes an absolute path");
-            }
-            if !is_executable(&command) {
-                bail!(
-                    "{} is not a program this machine can run",
-                    command.display()
-                );
-            }
-            add_agent_by_hand(
-                path,
-                ByHand {
-                    id: id.clone(),
-                    command,
-                    args,
-                },
-            )?;
+            let named = ByHand {
+                id: id.clone(),
+                command,
+                args,
+            };
+            named.validate()?;
+            add_agent_by_hand(path, named)?;
             say!("✓ Added {id}");
         }
         AgentCommand::Add(Added { id, .. }) => {
@@ -179,11 +162,11 @@ pub async fn execute(
                 bail!(
                     "no agent `{}` found on this machine: telmoni agent scan lists what is here, \
                      and --command names one it does not find",
-                    printable(&id)
+                    shown(&id)
                 );
             };
             if add_agent(path, &agent.id)? {
-                say!("✓ Added {} ({})", agent.id, printable(&agent.name));
+                say!("✓ Added {} ({})", agent.id, shown(&agent.name));
             } else {
                 say!("{} is already added", agent.id);
             }
@@ -192,10 +175,10 @@ pub async fn execute(
             if !remove_agent(path, &id)? {
                 bail!(
                     "`{}` is not one of your agents: telmoni agent list shows them",
-                    printable(&id)
+                    shown(&id)
                 );
             }
-            say!("✓ Removed {}", printable(&id));
+            say!("✓ Removed {}", shown(&id));
         }
     }
     Ok(())
@@ -214,8 +197,8 @@ fn listed_in_registry(offered: &[Offered], added: &[String]) -> impl Iterator<It
     let rows = table(offered.iter().map(|agent| {
         vec![
             agent.id.clone(),
-            clipped(&printable(&agent.name)),
-            clipped(&printable(&agent.version)),
+            clipped(&shown(&agent.name)),
+            clipped(&shown(&agent.version)),
             added_state(added, &agent.id).to_owned(),
             agent.way.label().to_owned(),
         ]
@@ -238,14 +221,18 @@ pub async fn install_listed(
     let Some(agent) = offered.iter().find(|agent| agent.id == id) else {
         bail!(
             "no agent `{}` in the ACP registry: telmoni agent registry lists them",
-            printable(id)
+            shown(id)
         );
     };
     let Some(home) = &roots.installed else {
         bail!("no folder to install agents in");
     };
     if matches!(agent.way, Way::Build { .. } | Way::Npm { .. }) {
-        eprintln!("Installing {} {} ...", agent.id, printable(&agent.version));
+        eprintln!(
+            "Installing {} {} ...",
+            shown(&agent.id),
+            shown(&agent.version)
+        );
     }
     let (placed, added) = install(agent, home, npm(&roots.path).as_deref(), path).await?;
     let added = if added {
@@ -256,8 +243,8 @@ pub async fn install_listed(
     let mut lines = vec![format!(
         "✓ Installed {} {} ({}), {added}",
         placed.id,
-        printable(&agent.version),
-        printable(&placed.name)
+        shown(&agent.version),
+        shown(&placed.name)
     )];
     if let Some(command) = sign_in_with(&placed.id) {
         lines.push(format!("If it needs a sign-in, sign in with: {command}"));
@@ -322,7 +309,7 @@ impl Listed<'_> {
     /// Its row, with [`Self::version`].
     fn row(&self) -> Vec<String> {
         let Some((agent, said)) = &self.agent else {
-            let mut gone = vec![printable(self.id)];
+            let mut gone = vec![shown(self.id)];
             gone.resize(5, String::new());
             gone.push("no longer found on this machine".to_owned());
             return gone;
@@ -345,7 +332,7 @@ impl Listed<'_> {
         };
         let said = match said {
             Ok(said) => said,
-            Err(why) => return vec![printable(why)],
+            Err(why) => return vec![shown(why)],
         };
         let mut lines = Vec::new();
         if said.sign_in == SignIn::SignedOut {
@@ -364,15 +351,14 @@ impl Listed<'_> {
         lines
     }
 
-    /// It as an object for `--json`. ⚠ What an agent or a file on disk said
-    /// passes through `printable`: JSON escapes the controls alone.
+    /// Keep the same redactions in structured output as in the terminal table.
     fn json(&self) -> Value {
         let (agent, said) = match &self.agent {
             Some((agent, said)) => (Some(*agent), said.as_ref().ok()),
             None => (None, None),
         };
         let problem = match &self.agent {
-            Some((_, Err(why))) => Some(printable(why)),
+            Some((_, Err(why))) => Some(shown(why)),
             _ => None,
         };
         let offered = |offer: Option<&Offer>| {
@@ -380,7 +366,7 @@ impl Listed<'_> {
                 offer
                     .choices
                     .iter()
-                    .map(|choice| json!({ "id": printable(&choice.id), "name": printable(&choice.name) }))
+                    .map(|choice| json!({ "id": shown(&choice.id), "name": shown(&choice.name) }))
                     .collect::<Vec<_>>()
             })
         };
@@ -388,13 +374,13 @@ impl Listed<'_> {
         let modes = said.and_then(|said| said.modes.as_ref());
         let signed_out = said.is_some_and(|said| said.sign_in == SignIn::SignedOut);
         json!({
-            "id": printable(self.id),
+            "id": shown(self.id),
             "found": agent.is_some(),
-            "name": agent.map(|agent| printable(&agent.name)),
-            "version": self.version().map(printable),
+            "name": agent.map(|agent| shown(&agent.name)),
+            "version": self.version().map(shown),
             "source": agent.map(|agent| agent.source.label()),
-            "command": agent.map(|agent| printable(&agent.command.to_string_lossy())),
-            "args": agent.map(|agent| agent.args.iter().map(|arg| printable(arg)).collect::<Vec<_>>()),
+            "command": agent.map(|agent| shown(&agent.command.to_string_lossy())),
+            "args": agent.map(|agent| agent.args.iter().map(|arg| shown(arg)).collect::<Vec<_>>()),
             "signIn": said.map(|said| match said.sign_in {
                 SignIn::SignedIn => "signedIn",
                 SignIn::SignedOut => "signedOut",
@@ -405,9 +391,9 @@ impl Listed<'_> {
                 .filter(|_| signed_out)
                 .and_then(|agent| sign_in_with(&agent.id)),
             "problem": problem,
-            "model": models.map(|models| printable(&models.current)),
+            "model": models.map(|models| shown(&models.current)),
             "models": offered(models),
-            "mode": modes.map(|modes| printable(&modes.current)),
+            "mode": modes.map(|modes| shown(&modes.current)),
             "modes": offered(modes),
         })
     }
@@ -420,21 +406,19 @@ fn names(offer: &Offer) -> String {
         .iter()
         .map(|choice| {
             let mark = if choice.id == offer.current { "*" } else { "" };
-            format!("{mark}{}", printable(&choice.name))
+            format!("{mark}{}", shown(&choice.name))
         })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
-/// An agent as a row: id, name, version, state, where it was found, and the
-/// command that starts it. ⚠ The name, version and arguments come from files
-/// on disk, so each passes through `printable`.
+/// A scan and a listing show the same command and source.
 fn row(agent: &Agent, version: Option<&str>, state: &str) -> Vec<String> {
     let command = agent.command_line();
     vec![
         agent.id.clone(),
-        printable(&agent.name),
-        version.map_or_default(printable),
+        shown(&agent.name),
+        version.map_or_default(shown),
         state.to_owned(),
         agent.source.label().to_owned(),
         command,

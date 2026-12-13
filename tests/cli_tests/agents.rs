@@ -193,8 +193,31 @@ fn a_registry_install_is_added_and_respects_discovery_order() {
     assert!(added.status.success(), "{}", stderr(&added));
     let by_hand = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
     assert!(stdout(&by_hand).contains("added  you"));
+    let path_to_config = sandbox.telmoni_dir().join("config.json");
+    let mut config: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path_to_config).unwrap()).unwrap();
+    let mut invalid = config.clone();
+    invalid["agent_commands"][0]["args"] = serde_json::json!(["bad\0argument"]);
+    std::fs::write(&path_to_config, invalid.to_string()).unwrap();
+    let fallback = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
+    assert!(fallback.status.success(), "{}", stderr(&fallback));
+    assert!(stdout(&fallback).contains("added  PATH"));
+
+    let commands = config["agent_commands"].as_array_mut().unwrap();
+    commands.extend_from_within(..);
+    std::fs::write(&path_to_config, config.to_string()).unwrap();
+    let repeated = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
+    assert_eq!(stdout(&repeated).matches("  opencode ").count(), 1);
+
     std::fs::remove_file(custom).unwrap();
-    std::fs::remove_file(bin.join("opencode")).unwrap();
+    let candidate = bin.join("opencode");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o601)).unwrap();
+    let can_run = std::process::Command::new(&candidate).status().is_ok();
+    let source = if can_run { "PATH" } else { "registry" };
+    let fallback = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
+    assert!(stdout(&fallback).contains(&format!("added  {source}")));
+    std::fs::remove_file(candidate).unwrap();
     let installed = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
     assert!(stdout(&installed).contains("added  registry"));
 }
@@ -209,7 +232,9 @@ fn an_agent_no_scan_finds_is_added_by_its_command() {
     use support::{Step, chunk, done, expect, opening};
     let sandbox = Sandbox::new();
     let program = sandbox.root.join("elsewhere").join("my-agent");
-    let mut steps = vec![support::shell("[ \"$1\" = --stdio ] || exit 8")];
+    let mut steps = vec![support::shell(
+        r#"[ "$1" = --stdio ] && [ "$2" = tmc_display_fixture ] || exit 8"#,
+    )];
     steps.extend(opening());
     steps.extend([
         expect(r#""text":"hello""#),
@@ -242,6 +267,10 @@ fn an_agent_no_scan_finds_is_added_by_its_command() {
             stderr(&refused)
         );
     }
+    let unknown = sandbox.run(&["agent", "remove", "tmc_display_fixture"], &[]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(!stderr(&unknown).contains("tmc_display_fixture"));
+    assert!(stderr(&unknown).contains("<redacted>"));
     let added = sandbox.run(
         &[
             "agent",
@@ -251,6 +280,7 @@ fn an_agent_no_scan_finds_is_added_by_its_command() {
             program,
             "--",
             "--stdio",
+            "tmc_display_fixture",
         ],
         &[],
     );
@@ -258,8 +288,16 @@ fn an_agent_no_scan_finds_is_added_by_its_command() {
     let listed = stdout(&sandbox.run(&["agent", "list"], &[]));
     assert!(
         listed.contains("  mine  mine  1.0  sign-in unknown  you  ")
-            && listed.contains("/my-agent --stdio\n"),
+            && listed.contains("/my-agent --stdio <redacted>\n"),
         "{listed}"
+    );
+    assert!(!listed.contains("tmc_display_fixture"));
+    let json = sandbox.run(&["agent", "list", "--json"], &[]);
+    assert!(json.status.success());
+    let data: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(
+        data["agents"][0]["args"],
+        serde_json::json!(["--stdio", "<redacted>"])
     );
     let scanned = stdout(&sandbox.run(&["agent", "scan"], &[]));
     assert!(

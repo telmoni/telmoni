@@ -19,3 +19,7 @@ mod editor;
 mod output;
 mod storage;
 pub mod transport;
+
+pub(crate) fn text<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key)?.as_str()
+}

@@ -150,3 +150,42 @@ pub(crate) fn remove_stale_siblings(path: &Path) {
         let _ = std::fs::remove_file(stale);
     }
 }
+
+/// Only delete after the last writer stops. A child can leave unreadable directories.
+pub(crate) fn delete_tree(home: &Path) -> std::io::Result<()> {
+    let gone = |deleted: std::io::Result<()>| match deleted {
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        deleted => deleted,
+    };
+    match gone(std::fs::remove_dir_all(home)) {
+        Err(why) if why.kind() == std::io::ErrorKind::PermissionDenied => {
+            open_up(home);
+            gone(std::fs::remove_dir_all(home))
+        }
+        deleted => deleted,
+    }
+}
+
+/// Lets their owner list, enter and change each folder under `folder`,
+/// and it: what cannot be changed is left, for the deleting to name.
+fn open_up(folder: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(found) = folder.symlink_metadata() else {
+            return;
+        };
+        // Never change permissions through a link left by a child.
+        if !found.is_dir() {
+            return;
+        }
+        let mut allowed = found.permissions();
+        allowed.set_mode(allowed.mode() | 0o700);
+        let _ = std::fs::set_permissions(folder, allowed);
+        for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+            open_up(&entry.path());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+}
