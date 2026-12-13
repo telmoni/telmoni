@@ -23,7 +23,7 @@ use telmoni::transport::ReqwestTransport;
     about = "Work with your coding agents in one conversation",
     long_about = "Work with your installed coding agents in one conversation, in the terminal or in an ACP editor.\n\n\
                   Find agents with `telmoni agent scan`, choose one with `telmoni agent add <ID>` \
-                  or install one from the ACP registry with `telmoni agent install <ID>`, then run `telmoni` in your project folder to start chatting. Your agents use their \
+                  or install one from the ACP registry with `telmoni agent install <ID>` (`telmoni agent registry` lists them), then run `telmoni` in your project folder to start chatting. Your agents use their \
                   existing sign-ins."
 )]
 struct Cli {

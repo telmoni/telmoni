@@ -23,7 +23,7 @@ pub struct Roots {
     pub path: Vec<PathBuf>,
     /// The folder `agent install` puts agents in.
     pub installed: Option<PathBuf>,
-    /// The registry `agent install` reads.
+    /// The registry `agent registry` and `agent install` read.
     pub registry: String,
 }
 

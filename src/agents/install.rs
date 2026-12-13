@@ -62,7 +62,7 @@ pub enum Way {
 }
 
 impl Way {
-    /// The way as `agent install` lists it.
+    /// The way as `agent registry` lists it.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Build { .. } => "download",

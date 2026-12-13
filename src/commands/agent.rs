@@ -24,8 +24,9 @@ pub struct AgentArgs {
 pub enum AgentCommand {
     /// Look for agents on this machine: on PATH and among those `agent install` put here.
     Scan,
-    /// Install an agent from the ACP registry, and add it; with no ID, list
-    /// what the registry offers this machine.
+    /// List the agents in the ACP registry, and how each installs on this machine.
+    Registry,
+    /// Install an agent from the ACP registry, and add it.
     Install(Installed),
     /// Show the agents you have added, and what each says it can do.
     List(Listing),
@@ -50,8 +51,8 @@ pub struct Id {
 
 #[derive(Debug, Args)]
 pub struct Installed {
-    /// The agent's id, as `telmoni agent install` lists it.
-    pub id: Option<String>,
+    /// The agent's id, as `telmoni agent registry` lists it.
+    pub id: String,
 }
 
 #[derive(Debug, Args)]
@@ -70,7 +71,7 @@ pub struct Added {
 
 /// How a person with no agent added finds and adds one.
 pub(crate) const ADD_ONE: &str = "telmoni agent scan shows what is on this machine, and \
-     telmoni agent add <ID> adds one; telmoni agent install lists what the ACP registry offers";
+     telmoni agent add <ID> adds one; telmoni agent registry lists what the ACP registry offers";
 
 /// Executes `telmoni agent` over what `roots` holds and the configuration
 /// file at `path`. `binary` is this program, for the process that watches
@@ -88,25 +89,32 @@ pub async fn execute(
             if found.is_empty() {
                 say!(
                     "No agents found on this machine, on PATH or among those telmoni agent install put here. \
-                     telmoni agent install lists what the ACP registry offers."
+                     telmoni agent registry lists what the ACP registry offers."
                 );
                 return Ok(());
             }
-            let added = config.agents;
             say!("Agents found on this machine");
             for line in table(found.iter().map(|agent| {
-                let state = if added.contains(&agent.id) {
-                    "added"
-                } else {
-                    "-"
-                };
+                let state = added_state(&config.agents, &agent.id);
                 row(agent, agent.version.as_deref(), state)
             })) {
                 say!("{line}");
             }
             say!("Add one with: telmoni agent add <ID>");
         }
-        AgentCommand::Install(Installed { id }) => installed(id, roots, path).await?,
+        AgentCommand::Registry => {
+            let offered = registry(&roots.registry).await?;
+            let added = load_config(path)?.agents;
+            for line in listed_in_registry(&offered, &added) {
+                say!("{line}");
+            }
+        }
+        AgentCommand::Install(Installed { id }) => {
+            let offered = registry(&roots.registry).await?;
+            for line in install_listed(&offered, &id, roots, path).await? {
+                say!("{line}");
+            }
+        }
         AgentCommand::List(Listing { json }) => {
             let config = load_config(path)?;
             if config.agents.is_empty() && !json {
@@ -193,36 +201,30 @@ pub async fn execute(
     Ok(())
 }
 
-/// `agent install`: with `id`, that agent installed from the registry and
-/// added; without, what the registry offers this machine.
-async fn installed(id: Option<String>, roots: &Roots, path: &Path) -> Result<()> {
-    let offered = registry(&roots.registry).await?;
-    let Some(id) = id else {
-        let added = load_config(path)?.agents;
-        say!("Agents in the ACP registry");
-        for line in table(offered.iter().map(|agent| {
-            let state = if added.contains(&agent.id) {
-                "added"
-            } else {
-                "-"
-            };
-            vec![
-                agent.id.clone(),
-                clipped(&printable(&agent.name)),
-                clipped(&printable(&agent.version)),
-                state.to_owned(),
-                agent.way.label().to_owned(),
-            ]
-        })) {
-            say!("{line}");
-        }
-        say!("Install one with: telmoni agent install <ID>");
-        return Ok(());
-    };
-    for line in install_listed(&offered, &id, roots, path).await? {
-        say!("{line}");
+fn added_state(added: &[String], id: &str) -> &'static str {
+    if added.iter().any(|known| known == id) {
+        "added"
+    } else {
+        "-"
     }
-    Ok(())
+}
+
+/// `agent registry`: what the registry offers this machine, and which are added.
+fn listed_in_registry(offered: &[Offered], added: &[String]) -> impl Iterator<Item = String> {
+    let rows = table(offered.iter().map(|agent| {
+        vec![
+            agent.id.clone(),
+            clipped(&printable(&agent.name)),
+            clipped(&printable(&agent.version)),
+            added_state(added, &agent.id).to_owned(),
+            agent.way.label().to_owned(),
+        ]
+    }));
+    std::iter::once("Agents in the ACP registry".to_owned())
+        .chain(rows)
+        .chain(std::iter::once(
+            "Install one with: telmoni agent install <ID>".to_owned(),
+        ))
 }
 
 /// Installs `id` from the registry's `offered` and adds it, and says what
@@ -235,7 +237,7 @@ pub async fn install_listed(
 ) -> Result<Vec<String>> {
     let Some(agent) = offered.iter().find(|agent| agent.id == id) else {
         bail!(
-            "no agent `{}` in the ACP registry: telmoni agent install lists them",
+            "no agent `{}` in the ACP registry: telmoni agent registry lists them",
             printable(id)
         );
     };
@@ -461,4 +463,28 @@ fn table(rows: impl Iterator<Item = Vec<String>>) -> impl Iterator<Item = String
         }
         line.trim_end().to_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each registry row shows its printable name, how it installs and whether it is added.
+    #[test]
+    fn registry_rows_show_the_install_method_and_added_state() {
+        let offered = crate::agents::install::offered(&json!({"agents":[
+            {"id":"beta","version":"2.0.0","distribution":{"uvx":{}}},
+            {"id":"alpha","name":"A\nB","version":"1.0.0","distribution":{"npx":{"package":"alpha"}}}
+        ]}));
+        let lines: Vec<_> = listed_in_registry(&offered, &["beta".to_owned()]).collect();
+        assert_eq!(
+            lines,
+            [
+                "Agents in the ACP registry",
+                "  alpha  AB    1.0.0  -      npm",
+                "  beta   beta  2.0.0  added  uvx only",
+                "Install one with: telmoni agent install <ID>",
+            ]
+        );
+    }
 }

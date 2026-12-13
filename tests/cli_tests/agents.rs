@@ -140,6 +140,27 @@ fn agent_commands_find_add_list_and_remove() {
     assert!(saved.get("agents").is_none(), "{saved}");
     let empty = stdout(&sandbox.run(&["agent", "list"], &[]));
     assert!(empty.starts_with("No agents added."), "{empty}");
+    assert!(empty.contains("telmoni agent registry lists"), "{empty}");
+}
+
+/// `agent registry` and `agent install` have their own help, and a bare install is a usage error.
+#[test]
+fn agent_registry_and_install_have_distinct_usage() {
+    let sandbox = Sandbox::new();
+    let help = stdout(&sandbox.run(&["agent", "--help"], &[]));
+    assert!(
+        help.contains("registry") && help.contains("List the agents in the ACP registry"),
+        "{help}"
+    );
+    let bare = sandbox.run(&["agent", "install"], &[]);
+    assert_eq!(bare.status.code(), Some(2));
+    assert!(bare.stdout.is_empty());
+    assert!(stderr(&bare).contains("<ID>"), "{}", stderr(&bare));
+    let install_help = stdout(&sandbox.run(&["agent", "install", "--help"], &[]));
+    assert!(
+        install_help.contains("as `telmoni agent registry` lists it"),
+        "{install_help}"
+    );
 }
 
 /// Chat uses the installed worker, and explicit and PATH choices override that copy in order.

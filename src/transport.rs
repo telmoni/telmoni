@@ -1,5 +1,5 @@
 //! HTTP transport and error handling for requests to the user's Telmoni
-//! server, and the downloads `agent install` makes.
+//! server, and the downloads `agent registry` and `agent install` make.
 
 use hyper_rustls::ConfigBuilderExt as _;
 use std::future::Future;
