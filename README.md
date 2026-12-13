@@ -1,6 +1,6 @@
 # Telmoni
 
-Telmoni is a CLI for working with several coding agents in one conversation, in your terminal or in Zed. Ask one agent to fix a bug, hand the next turn to another to write a regression test, then return to the first agent’s session. Telmoni shows you the context it will pass along and keeps a local chat record you can reopen from your project folder.
+Telmoni is a CLI for working with several coding agents in one conversation, in your terminal or in an editor that speaks the Agent Client Protocol (ACP). Ask one agent to fix a bug, hand the next turn to another to write a regression test, then return to the first agent’s session. Telmoni shows you the context it will pass along and keeps a local chat record you can reopen from your project folder.
 
 Telmoni starts the agents you already use through the Agent Client Protocol (ACP). Each agent uses its own tools, its existing sign-in and its own connection to its provider.
 
@@ -27,16 +27,18 @@ You can also build the published crate with `cargo install --locked telmoni`. To
 
 ## Start your first chat
 
-From the project folder you want the agents to work in, run `telmoni agent scan`. It finds compatible agents and adapters on your `PATH` and among those Zed installed. Add the IDs you want from its output. For example, if the scan finds Codex and OpenCode, run these commands in your shell.
+From the project folder you want the agents to work in, run `telmoni agent scan`. It finds compatible agents and adapters on your `PATH` and among those you installed with Telmoni. Add the IDs you want from its output.
+
+To get an agent's ACP adapter, run `telmoni agent install` to list the agents in the public [ACP registry](https://agentclientprotocol.com/get-started/registry), then `telmoni agent install <ID>` to install one and add it. Telmoni downloads the agent's build and checks it against the registry's checksum, or installs its npm package with npm. Each agent goes into Telmoni's own configuration directory. For example, to install Codex and OpenCode, run these commands in your shell.
 
 ```sh
-telmoni agent add codex-acp
-telmoni agent add opencode
+telmoni agent install codex-acp
+telmoni agent install opencode
 telmoni agent list
 telmoni chat --agent codex-acp
 ```
 
-One agent is enough to start. `telmoni` on its own opens a chat with the first agent you added. If the scan is empty, install an ACP-compatible agent or adapter and sign in through the agent’s own program if it needs a sign-in. For a custom adapter, use `telmoni agent add <ID> --command <ABSOLUTE_PATH> -- <ARGS>`.
+One agent is enough to start. `telmoni` on its own opens a chat with the first agent you added. Sign in through the agent’s own program if it needs a sign-in. If the registry lists an agent as `npm`, Telmoni can install its package even when its build has no checksum. Install agents marked `no checksum` or `uvx only` yourself. For a custom adapter, use `telmoni agent add <ID> --command <ABSOLUTE_PATH> -- <ARGS>`.
 
 In the chat, send the first message and wait for the reply. The remaining lines show how to preview a handover, change agents, and return to Codex.
 
@@ -51,26 +53,13 @@ The first time you hand the conversation to another agent, Telmoni shows the han
 
 Type `/model` to see the available models or `/usage` for the token counts agents reported. Ctrl-C asks the agent to stop. For agents using ACP v2, the turn fails after ten minutes without progress or five seconds after cancellation. Waiting for your permission pauses the ten-minute timer. If a turn times out, Telmoni stops that worker. You can continue in the same chat. The next time you message that agent, Telmoni starts a fresh session and asks you to approve the catch-up from the chat record. A plain message keeps the previously reported model. If the fresh session cannot select it, the message stays unsent. Telmoni leaves the timed-out request in the record and never resends it automatically. A piped chat exits with status 1 if a turn timed out. Use `/quit` to leave the chat or `/help` for the full set of commands.
 
-## Use several agents in one Zed thread
+## Use several agents in one editor thread
 
-Add your agents with the CLI as above. In Zed, open **Agent Settings → External Agents → Add Agent → Add Custom Agent**. Merge this entry into your settings and replace the example path with the absolute path printed by `command -v telmoni`. [Zed custom agents](https://zed.dev/docs/ai/external-agents#custom-agents)
+Add your agents with the CLI as above. In an ACP v1 editor with a picker for session configuration options, add a custom agent server named **Telmoni**. Set its command to the absolute path printed by `command -v telmoni`, and its arguments to `acp`.
 
-```json
-{
-  "agent_servers": {
-    "Telmoni": {
-      "type": "custom",
-      "command": "/absolute/path/to/telmoni",
-      "args": ["acp"],
-      "env": {}
-    }
-  }
-}
-```
+Open your project and start a **Telmoni** thread in the editor's agent panel. Its model picker lists models with the agent that runs them. Changing models within one agent keeps its session. Choosing another agent opens a permission card with the handover. Approve it to send that context with your next message, or decline to keep talking to the current agent. If the working agent exits or its turn times out, use the picker to restart it with a fresh handover or return to another agent in the same thread.
 
-Open your project and start a **Telmoni** thread in the Agent Panel. Its model picker lists models with the agent that runs them. Changing models within one agent keeps its session. Choosing another agent opens a permission card with the handover. Approve it to send that context with your next message, or decline to keep talking to the current agent. If the working agent exits or its turn times out, use the picker to restart it with a fresh handover or return to another agent in the same thread.
-
-Zed handles tool approvals and cancellation. Each thread works in one project folder, accepts text and resource links, and forwards Zed’s configured stdio MCP servers. An ACP v2 agent must advertise stdio support to open a thread with those servers. After closing the thread, you can reopen its record from the terminal. The slash commands below are for terminal chats.
+The editor handles tool approvals and cancellation. Open the thread with one project folder and its stdio MCP servers. Leave additional folders, a custom system prompt and initial configuration options unset. Each thread accepts text and resource links and forwards those servers. An ACP v2 agent must advertise stdio support to open a thread with those servers. After closing the thread, you can reopen its record from the terminal. The slash commands below are for terminal chats.
 
 ## Review, run and compare changes
 
@@ -113,7 +102,7 @@ telmoni workspaces
 telmoni status
 ```
 
-Use `telmoni config set workspace <ID>` to select a workspace from the list and `telmoni logout` to end the session. Terminal chats, Zed threads, reviews and evaluations work without a Telmoni account. [Sign-in and configuration](ARCHITECTURE.md#signing-in)
+Use `telmoni config set workspace <ID>` to select a workspace from the list and `telmoni logout` to end the session. Terminal chats, editor threads, reviews and evaluations work without a Telmoni account. [Sign-in and configuration](ARCHITECTURE.md#signing-in)
 
 ## Contributing
 
