@@ -70,7 +70,7 @@ The editor handles tool approvals and cancellation. Open the thread with one pro
 | Give an agent a separate implementation task | `/run opencode = Add cancellation to the retry loop` starts a run in its own Git clone. |
 | Compare approaches to the same task | `/eval codex,opencode = Add a retry limit` starts both from the same files and compares their changes, test results, time and reported token use. |
 
-Reviewers and checkers work in copies of your files and currently require Linux and a Git working tree. Runs and evaluations require a recorded chat in a Git working tree and can run up to three agents or models at once. You see what each task will send before it starts. Agents and project tests run with your normal access to files and the network.
+Telmoni runs Git as `/usr/bin/git`. Reviewers and checkers work in copies of your files and currently require Linux and a Git working tree. Runs and evaluations require a recorded chat in a Git working tree and can run up to three agents or models at once. You see what each task will send before it starts. Agents and project tests run with your normal access to files and the network.
 
 Use `/board` to see who is working or waiting for permission. `/runs` lists the run numbers. If a run times out, its worker stops and its clone stays available for inspection. For run 2, `/diff 2` lists the changed files and `/diff 2 <file>` shows a patch. Use `/keep 2` to preview and approve a merge into your working files, or `/discard 2` to delete its clone after confirmation. Keeping changes requires Git 2.38 or later.
 
@@ -83,7 +83,7 @@ telmoni check --with opencode
 telmoni eval "Add a retry limit" --models codex,opencode
 ```
 
-`telmoni check` reviews the current uncommitted changes. Its exit status is 0 for a clean check or an empty change, 3 for findings, and 5 if the change was not checked. Use `telmoni eval list` and `telmoni eval show <EVALUATION>` to revisit comparisons for this folder.
+`telmoni check` reviews the current uncommitted changes. It exits 0 for a clean review or an empty change, 3 for findings and 5 for a declined or incomplete review. Setup errors such as a missing agent exit 1. Invalid command syntax exits 2. Use `telmoni eval list` and `telmoni eval show <EVALUATION>` to revisit comparisons for this folder.
 
 ## Pick up where you left off
 
