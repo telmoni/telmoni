@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::{Context, Result, bail};
 
 use super::runs::View;
-use crate::checkout::{GIT, downward, listing, names, sealed, secret, theirs};
+use crate::checkout::{
+    GIT, downward, failed, listing, names, run, sealed, secret, starting, theirs,
+};
 use crate::output::printable;
 use crate::storage::private_dir;
 
@@ -635,7 +637,7 @@ impl Store {
             }
             // How Git ends when it knows no such way to merge.
             (Some(129), _) => bail!("merging snapshots needs Git 2.38 or later"),
-            _ => Err(failed(&done.stderr)),
+            _ => Err(failed(done.status, &done.stderr)),
         }
     }
 
@@ -841,7 +843,7 @@ impl Store {
         if whole {
             let done = child.wait_with_output()?;
             if !done.status.success() {
-                return Err(failed(&done.stderr));
+                return Err(failed(done.status, &done.stderr));
             }
         } else {
             let _ = child.kill();
@@ -1062,56 +1064,6 @@ fn own(dir: &Path, cwd: &Path) -> Option<PathBuf> {
 /// The folder `path` is in, when that is not the chat's own.
 fn above(path: &Path) -> Option<&Path> {
     path.parent().filter(|above| !above.as_os_str().is_empty())
-}
-
-/// Why `git` could not be started, naming what was.
-fn starting(git: &Command) -> String {
-    format!("starting {}", Path::new(git.get_program()).display())
-}
-
-/// Runs `git`, given `input` if any, and returns what it printed: an error
-/// with its first line of complaint when it fails.
-pub(super) fn run(git: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
-    git.stdout(Stdio::piped()).stderr(Stdio::piped());
-    if input.is_some() {
-        git.stdin(Stdio::piped());
-    }
-    let mut child = git.spawn().with_context(|| starting(git))?;
-    let stdin = child.stdin.take();
-    let done = std::thread::scope(|scope| {
-        // Written beside the read, so neither side waits on a full pipe.
-        if let (Some(mut stdin), Some(input)) = (stdin, input) {
-            scope.spawn(move || {
-                let _ = stdin.write_all(input);
-            });
-        }
-        child.wait_with_output()
-    })?;
-    if !done.status.success() {
-        // How a Git that reads a run's checkout ends when it is stopped
-        // for taking longer than it is given.
-        if done.status.code() == Some(TOOK_TOO_LONG) && done.stderr.is_empty() {
-            bail!("git: it took longer than it is given");
-        }
-        return Err(failed(&done.stderr));
-    }
-    Ok(done.stdout)
-}
-
-/// The status of a command that `timeout` stopped.
-const TOOK_TOO_LONG: i32 = 124;
-
-/// Why Git failed, from what it `said`: its first line of complaint.
-fn failed(said: &[u8]) -> anyhow::Error {
-    let said = String::from_utf8_lossy(said);
-    let why: String = said
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(200)
-        .collect();
-    anyhow::anyhow!("git: {}", printable(&why))
 }
 
 /// A row Git printed as `<head><TAB><name>`, split at its tab.

@@ -1,7 +1,6 @@
 //! A project's run settings: what `.telmoni/settings.json` in the chat's
 //! folder names. ⚠ Whoever can write the repository chose them: a command
-//! named there is shown to the person before it runs, and runs only closed
-//! off as a run's agent is.
+//! named there is shown before it runs, and runs in a checkout, not closed off.
 
 use std::io::Read;
 use std::path::Path;

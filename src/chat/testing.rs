@@ -13,11 +13,11 @@ use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
 use super::Event;
 use super::runs::{self, Origin, View};
-use crate::output::{printable, printable_error};
+use crate::output::{printable, printable_error, spent};
 
 /// How long a project's tests are given in a checkout.
 pub(super) const LIMIT: Duration = Duration::from_secs(10 * 60);
@@ -209,7 +209,7 @@ fn tested(
     });
     let status = loop {
         match waited.recv_timeout(LOOKED) {
-            Ok(status) => break Some(status.context("the tests could not be waited for")?),
+            Ok(status) => break Some(status),
             Err(RecvTimeoutError::Timeout)
                 if stopped.load(Ordering::Acquire) || began.elapsed() >= limit =>
             {
@@ -221,12 +221,17 @@ fn tested(
                 break None;
             }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => bail!("the tests could not be waited for"),
+            Err(RecvTimeoutError::Disconnected) => {
+                break Some(Err(std::io::Error::other("the waiting stopped")));
+            }
         }
     };
     let took = began.elapsed();
     // What they started may have outlived them, in their group.
     crate::acp::end_group(group);
+    let status = status
+        .transpose()
+        .context("the tests could not be waited for")?;
     drop(kept);
     // Something they left behind may hold their output open: not waited on.
     let last = read
@@ -241,10 +246,7 @@ fn tested(
                 None => "failed (ended by a signal)".to_owned(),
             },
         ),
-        None => (
-            None,
-            format!("did not finish within {}", super::evals::spent(limit)),
-        ),
+        None => (None, format!("did not finish within {}", spent(limit))),
     };
     Ok(Some(Tests {
         passed,

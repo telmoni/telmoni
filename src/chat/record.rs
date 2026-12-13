@@ -8,10 +8,9 @@ use anyhow::Result;
 use serde_json::{Value, json};
 use tracing::debug;
 
-use super::board::first_line;
 use super::handoff::Change;
 use super::{Beside, changes, evals, memories, now, number_at, restore};
-use crate::output::{clipped, printable};
+use crate::output::{clipped, first_line, printable};
 use crate::storage::{private_dir, private_file};
 use crate::text;
 

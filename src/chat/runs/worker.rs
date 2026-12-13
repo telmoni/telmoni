@@ -12,11 +12,11 @@ use serde_json::Value;
 
 use super::{DISCONNECTED, Start, Update, View};
 use crate::acp::{self, Agent, Answer, Incoming, RpcError, called, models, protocol};
-use crate::chat::reviews::{asked, failed, refuse};
+use crate::chat::reviews::{asked, failed, refuse, refused};
 use crate::chat::snapshots::{RULES, Store};
 use crate::chat::testing::STOPPED;
-use crate::chat::{Event, START_LIMIT, snapshots};
-use crate::checkout::{GIT, sealed};
+use crate::chat::{Event, START_LIMIT};
+use crate::checkout::{self, GIT, sealed};
 use crate::output::{printable, printable_error};
 use crate::storage::private_dir;
 
@@ -335,7 +335,7 @@ fn checkout(origin: &Origin<'_>, tree: &Path, own: &Path) -> Result<()> {
             .args(["-c", "core.hooksPath=/dev/null"]);
         git
     };
-    let copied = snapshots::run(
+    let copied = checkout::run(
         git(own)
             .args(["clone", "--quiet", "--no-local", "--no-checkout"])
             .args(["--template=", "--"])
@@ -350,12 +350,12 @@ fn checkout(origin: &Origin<'_>, tree: &Path, own: &Path) -> Result<()> {
         // No commit yet: the branch is named, and holds nothing.
         None => vec!["checkout", "--quiet", "-b", branch],
     };
-    snapshots::run(git(tree).args(at), None).context("checking the copy out")?;
+    checkout::run(git(tree).args(at), None).context("checking the copy out")?;
     for (key, value) in [("user.name", NAME), ("user.email", EMAIL)] {
-        snapshots::run(git(tree).args(["config", key, value]), None)?;
+        checkout::run(git(tree).args(["config", key, value]), None)?;
     }
     // The copy has no way back to the repository it was made from.
-    let _ = snapshots::run(
+    let _ = checkout::run(
         git(tree).args(["config", "--unset", "remote.origin.url"]),
         None,
     );
@@ -417,18 +417,7 @@ fn request(
     loop {
         match acp::receive_before(received, until) {
             Ok(Mail::From(Incoming::Response { id: got, result })) if got == id => {
-                return result.map_err(|refusal| {
-                    if refusal.wants_sign_in() {
-                        anyhow::anyhow!(
-                            "its agent is not signed in: sign in to it with its own program"
-                        )
-                    } else {
-                        anyhow::anyhow!(
-                            "its agent refused {method}: {}",
-                            printable(&refusal.message)
-                        )
-                    }
-                });
+                return result.map_err(|refusal| refused("its agent", &method, &refusal));
             }
             Ok(Mail::From(other)) => refuse(agent, other, DISCONNECTED)?,
             Ok(Mail::Answer(..) | Mail::Prompt(_)) => {}

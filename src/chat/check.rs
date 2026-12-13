@@ -10,14 +10,14 @@ use std::sync::atomic::AtomicU64;
 use anyhow::Result;
 use serde_json::json;
 
-use super::changes::{self, some, unread};
+use super::changes::{self, unread};
 use super::memories::Block;
 use super::reviews::{Approval, FINISHED, NO_SUCH_AGENT, REACH};
 use super::snapshots::{Change, Store};
 use super::testing::STOPPING;
 use super::{Beside, Chat, Entry, Screen, Turn, cut, happened, short};
 use crate::acp::protocol;
-use crate::output::{printable, printable_error};
+use crate::output::{printable, printable_error, quote, some};
 
 /// The most findings of a check that are passed on.
 pub const FINDINGS: usize = 20;
@@ -30,12 +30,21 @@ const PASSED: usize = 2_000;
 const FIRST_LOOK: &str = "check of what the turns changed";
 const SECOND_LOOK: &str = "check, second look";
 
+/// What keeps a checker to reading, said alike in each of its briefs.
+macro_rules! in_a_copy {
+    () => {
+        "You are in a copy of the project's files as they are now, made for this check: read \
+         them, and run what you can, but change nothing, there or anywhere else."
+    };
+}
+
 /// How the brief for a first look begins.
-const FIRST_HEAD: &str = "(From Telmoni, a terminal chat a developer holds with their coding \
-    agents. They ask you to check a change made in it, before they read it themselves. You are \
-    in a copy of the project's files as they are now, made for this check: read them, \
-    and run what you can, but change nothing, there or anywhere else. What was said \
-    in the chat is told to you below: the agents' work is theirs, not yours.)\n";
+const FIRST_HEAD: &str = concat!(
+    "(From Telmoni, a terminal chat a developer holds with their coding agents. They ask you \
+     to check a change made in it, before they read it themselves. ",
+    in_a_copy!(),
+    " What was said in the chat is told to you below: the agents' work is theirs, not yours.)\n"
+);
 
 /// What a first look is asked for.
 const FIRST_ASK: &str = "\nCheck that change against what the developer asked for. Report what \
@@ -43,10 +52,12 @@ const FIRST_ASK: &str = "\nCheck that change against what the developer asked fo
     it breaks. Leave out style, and what you would only have done differently.\n\n";
 
 /// How a check outside a chat begins what its checker is sent.
-const OUTSIDE_HEAD: &str = "(From Telmoni, a program a developer runs their coding agents \
-    with. They ask you to check a change in their working files, before they commit it. You \
-    are in a copy of the project's files as they are now, made for this check: read them, \
-    and run what you can, but change nothing, there or anywhere else.)\n";
+const OUTSIDE_HEAD: &str = concat!(
+    "(From Telmoni, a program a developer runs their coding agents with. They ask you to check \
+     a change in their working files, before they commit it. ",
+    in_a_copy!(),
+    ")\n"
+);
 
 /// What the checker of a change no chat made is asked for: nothing says
 /// what the change is for.
@@ -618,7 +629,8 @@ impl Chat<'_> {
 /// kept in a folder of its own, deleted with it, and the developer's
 /// repository is only read.
 pub struct Outside {
-    kept: Kept,
+    /// Held only to be deleted with the look.
+    _kept: Kept,
     cwd: PathBuf,
     store: Store,
     /// The last commit's files, and the working ones, each as a snapshot.
@@ -654,7 +666,7 @@ impl Outside {
         let now = store.take(&mut || {})?;
         let changes = store.changes(&committed, &now)?;
         Ok(Self {
-            kept,
+            _kept: kept,
             cwd: cwd.to_owned(),
             store,
             committed,
@@ -679,7 +691,6 @@ impl Outside {
 
     /// Whether the files are still as they were when looked at.
     pub fn unchanged(&self) -> Result<bool> {
-        debug_assert!(self.kept.0.is_dir());
         Ok(self.store.take(&mut || {})? == self.now)
     }
 
@@ -714,16 +725,6 @@ pub fn findings(answer: &str) -> Option<Vec<(usize, String)>> {
             .map(|one| (one.number, one.text))
             .collect(),
     )
-}
-
-/// A line of quoted text, as a list shows it.
-pub(crate) fn quoted_line(line: &str) -> String {
-    format!("  | {}", printable(line))
-}
-
-/// `text` as the quoted lines of a list.
-pub(super) fn quote(lines: &mut Vec<(String, bool)>, text: &str) {
-    lines.extend(text.lines().map(|line| (quoted_line(line), false)));
 }
 
 /// `found` a line each, as a writer and a checker are told them.
@@ -770,8 +771,9 @@ fn again(check: &Check, writer: &str, said: &str, since: &str) -> String {
     let mut brief = format!(
         "(From Telmoni, a terminal chat a developer holds with their coding agents. In a \
          session before this one you checked a change made in it, and {writer}, the agent \
-         working there, was sent what you found. Its answer is below. You are in a copy of the project's files as they are now, made for this check: read them, \
-    and run what you can, but change nothing, there or anywhere else.)\n{}\nWhat you found:\n",
+         working there, was sent what you found. Its answer is below. {})\n{}\nWhat you \
+         found:\n",
+        in_a_copy!(),
         check.task
     );
     finding_lines(&mut brief, &check.findings);
@@ -908,7 +910,7 @@ mod tests {
         let look = Outside::look(&work.0, &[home, ("GIT_CONFIG_NOSYSTEM", "1".into())]).unwrap();
         assert_eq!(look.files(), 1);
         assert!(look.unchanged().unwrap());
-        let kept = look.kept.0.clone();
+        let kept = look._kept.0.clone();
         assert_ne!(kept, work.0);
         assert!(kept.join("files").join("HEAD").is_file());
         let mode = |dir: &Path| dir.metadata().unwrap().permissions().mode() & 0o777;

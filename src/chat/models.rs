@@ -4,7 +4,8 @@
 use anyhow::Result;
 
 use super::{
-    Chat, Gone, Screen, Stopped, Target, Turn, Wanted, by_number, in_a_line, named, nickname, short,
+    Chat, Gone, Screen, Stopped, Target, Turn, Wanted, answers_to, by_number, in_a_line, named,
+    short,
 };
 use crate::acp::{self, Answer, Choice, Modes, Offer, RpcError, models, protocol};
 use crate::output::printable;
@@ -328,9 +329,10 @@ impl Chat<'_> {
             return screen.aside("(this agent offers no choice of mode)");
         };
         let wanted = pick.to_lowercase();
-        let mut called = offer.choices.iter().filter(|choice| {
-            choice.id.to_lowercase() == wanted || nickname(&choice.name) == wanted
-        });
+        let mut called = offer
+            .choices
+            .iter()
+            .filter(|choice| answers_to(choice, &wanted));
         let found = match (picked(offer, pick), called.next(), called.next()) {
             (Some(choice), _, _) | (None, Some(choice), None) => choice,
             (None, None, _) => {

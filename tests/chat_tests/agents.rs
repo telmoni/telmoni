@@ -113,6 +113,7 @@ fn an_agent_that_exits_before_initialize_refuses_further_sends() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Only an accepted open's session is routed, not updates sent before it or for a refused open.
 #[test]
 fn v1_routes_only_the_session_that_opened_after_a_refusal() {
     let mut steps: Vec<_> = opening().into_iter().take(2).collect();
@@ -206,6 +207,7 @@ fn v1_routes_only_the_session_that_opened_after_a_refusal() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A late reply to an earlier open keeps the latest session, whose asks no old ticket answers.
 #[test]
 fn a_late_v1_open_cannot_replace_the_latest_session() {
     let mut steps = opening();
@@ -367,6 +369,51 @@ fn a_permission_request_names_its_command_and_is_never_left_unanswered() {
          (the agent asked permission and offered no answer: refused)\n\
          ? $ rm -rf build\n  1) Allow\n? $ rm -rf build\n  1) Allow\nafter\n"
     );
+}
+
+/// A null input clears the command whether it arrives before the question or with it.
+#[test]
+fn a_permission_request_respects_an_explicit_input_clear() {
+    for cleared_before in [false, true] {
+        let mut steps = opening();
+        let Step::Send(mut request) = permission("p", "Write notes.txt") else {
+            unreachable!();
+        };
+        let tool = &mut request["params"]["toolCall"];
+        steps.extend([
+            prompt("go"),
+            update(
+                "tool_call",
+                json!({ "toolCallId": tool["toolCallId"], "kind": "execute", "title": "Terminal",
+                    "status": "pending", "rawInput": { "command": "previous" } }),
+            ),
+        ]);
+        if cleared_before {
+            steps.push(update(
+                "tool_call_update",
+                json!({ "toolCallId": tool["toolCallId"], "rawInput": null }),
+            ));
+        } else {
+            tool["rawInput"] = json!(null);
+        }
+        steps.extend([
+            Step::Send(request),
+            answered("p", "selected", Some("reject")),
+            chunk("done"),
+            done(3, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        let (held, drawn) = chat(
+            steps,
+            vec![line("go")],
+            vec![
+                ("3) Reject\n", vec![line("n")]),
+                ("done", vec![Event::InputClosed]),
+            ],
+        );
+        held.unwrap();
+        assert!(drawn.contains("$ previous\n? Write notes.txt\n"), "{drawn}");
+    }
 }
 
 // At a terminal a permission request and its answer are shown beside the

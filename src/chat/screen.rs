@@ -8,10 +8,9 @@ use anyhow::Result;
 use serde_json::Value;
 use tracing::debug;
 
-use super::{Ask, Ended, Name, Question, TOO_SOON, Terminal, YES_OR_NO, check, yes_or_no};
+use super::{Ask, Ended, Name, Question, TOO_SOON, Terminal, YES_OR_NO, yes_or_no};
 use crate::acp::{self, protocol};
-use crate::output::printable;
-use crate::text;
+use crate::output::{lines, printable, quote};
 
 /// A tool call as far as its updates have described it.
 #[derive(Default)]
@@ -218,7 +217,7 @@ impl<'a, 'b> Screen<'a, 'b> {
     /// quoted: what an agent would be sent.
     pub(super) fn shown(&mut self, heading: &str, text: &str) -> Result<()> {
         let mut lines = vec![(heading.to_owned(), false)];
-        check::quote(&mut lines, text);
+        quote(&mut lines, text);
         self.listed(&lines)
     }
 
@@ -280,7 +279,7 @@ impl<'a, 'b> Screen<'a, 'b> {
             tool.kind = kind;
         }
         if let Some(input) = called.input {
-            tool.command = command(Some(input)).map(str::to_owned);
+            tool.command = acp::tool_command(input).map(str::to_owned);
         }
         let was_failed = tool.status == protocol::ToolCallStatus::Failed;
         if let Some(status) = called.status {
@@ -388,7 +387,7 @@ impl<'a, 'b> Screen<'a, 'b> {
             .options
             .iter()
             .enumerate()
-            .map(|(index, option)| format!("{}) {}", index + 1, printable(&option.1)))
+            .map(|(index, option)| format!("{}) {}", index + 1, printable(&option.name)))
             .collect();
         self.aside(&format!(
             "? {}\n  {}",
@@ -446,26 +445,6 @@ fn show_output(drawn: &mut Vec<String>, text: &str) {
     if more > 0 {
         drawn.push(format!("  ({more} more lines)"));
     }
-}
-
-/// The command a tool call's `input` says it runs, when it says.
-pub(super) fn command(input: Option<&Value>) -> Option<&str> {
-    input
-        .and_then(|input| text(input, "command"))
-        .filter(|command| !command.is_empty())
-}
-
-/// `text` made printable a line at a time, its newlines and tabs kept.
-pub(crate) fn lines(text: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            line.split('\t')
-                .map(printable)
-                .collect::<Vec<_>>()
-                .join("\t")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// The most lines a side of a change may have and still be compared line by
@@ -551,12 +530,5 @@ mod tests {
         let long = "x\n".repeat(DIFF_LIMIT + 1);
         let big = diff("big", Some(&long), "");
         assert_eq!(big, ["± big", "  (401 lines became 0)"]);
-    }
-
-    /// What an agent prints cannot move the cursor or hide text, and keeps
-    /// its own lines.
-    #[test]
-    fn printed_text_keeps_lines_and_loses_escapes() {
-        assert_eq!(lines("a\n\tb\u{1b}[2Jc\r\n"), "a\n\tb[2Jc\n");
     }
 }

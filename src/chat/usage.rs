@@ -5,10 +5,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::Result;
 use serde_json::Value;
 
-use super::changes::some;
 use super::{Chat, Ended, Screen};
 use crate::acp::protocol;
-use crate::output::printable;
+use crate::output::{count, printable, some};
 use crate::text;
 
 /// What an agent's use is counted as: each is counted apart.
@@ -180,21 +179,6 @@ pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs())
-}
-
-/// A count of tokens in a few characters: 999, 17.2k, 1.3M.
-pub(crate) fn count(tokens: u64) -> String {
-    match tokens {
-        0..1_000 => tokens.to_string(),
-        1_000..999_950 => {
-            let tenths = (tokens + 50) / 100;
-            format!("{}.{}k", tenths / 10, tenths % 10)
-        }
-        _ => {
-            let tenths = tokens.saturating_add(50_000) / 100_000;
-            format!("{}.{}M", tenths / 10, tenths % 10)
-        }
-    }
 }
 
 /// A length of time in its two largest units: 2d 3h, 3h 20m, 12m.

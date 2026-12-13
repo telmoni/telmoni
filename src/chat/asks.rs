@@ -5,15 +5,15 @@ use std::time::Instant;
 use anyhow::Result;
 use serde_json::Value;
 
-use super::{Chat, Screen, TOO_SOON, Tool, Turn, by_number, command};
-use crate::acp::protocol;
+use super::{Chat, Screen, TOO_SOON, Tool, Turn, by_number};
+use crate::acp::protocol::PermissionOptionKind;
+use crate::acp::{protocol, tool_command};
 
 /// An agent's request for permission, with the answers it offers.
 pub(super) struct Ask {
     pub(super) id: Value,
     pub(super) title: String,
-    /// Each option's id, name and kind.
-    pub(super) options: Vec<(String, String, String)>,
+    pub(super) options: Vec<protocol::PermissionOption>,
     /// When it was shown to the person, once it has been.
     pub(super) shown: Option<Instant>,
     /// Where it came among the requests the chat has taken in.
@@ -31,8 +31,8 @@ impl Ask {
     ) -> Self {
         let call = &request.tool_call.fields;
         let command = match call.raw_input.as_ref() {
-            Some(Value::Null) => None,
-            input => command(input).or_else(|| called.and_then(|tool| tool.command.as_deref())),
+            Some(input) => tool_command(input),
+            None => called.and_then(|tool| tool.command.as_deref()),
         };
         let named = call
             .title
@@ -47,25 +47,10 @@ impl Ask {
             (None, Some(title)) => title.to_owned(),
             (None, None) => "something it did not name".to_owned(),
         };
-        let kind = |option: &protocol::PermissionOption| match option.kind {
-            protocol::PermissionOptionKind::AllowOnce => "allow_once",
-            protocol::PermissionOptionKind::AllowAlways => "allow_always",
-            protocol::PermissionOptionKind::RejectOnce => "reject_once",
-            protocol::PermissionOptionKind::RejectAlways => "reject_always",
-            _ => "",
-        };
-        let options = request
-            .options
-            .iter()
-            .map(|option| {
-                let id = option.option_id.to_string();
-                (id, option.name.clone(), kind(option).to_owned())
-            })
-            .collect();
         Self {
             id,
             title,
-            options,
+            options: request.options.clone(),
             shown: None,
             order: 0,
         }
@@ -92,14 +77,14 @@ impl Ask {
     /// the first that allows once, allows always or rejects.
     fn chosen(&self, line: &str) -> Option<&str> {
         let line = line.trim().to_ascii_lowercase();
-        let by_kind = |kind: &str| self.options.iter().find(|option| option.2 == kind);
+        let by_kind = |kind| self.options.iter().find(|option| option.kind == kind);
         let option = match line.as_str() {
-            "y" | "yes" => by_kind("allow_once"),
-            "a" | "always" => by_kind("allow_always"),
-            "n" | "no" => by_kind("reject_once"),
+            "y" | "yes" => by_kind(PermissionOptionKind::AllowOnce),
+            "a" | "always" => by_kind(PermissionOptionKind::AllowAlways),
+            "n" | "no" => by_kind(PermissionOptionKind::RejectOnce),
             number => by_number(&self.options, number),
         };
-        option.map(|option| option.0.as_str())
+        option.map(|option| option.option_id.0.as_ref())
     }
 }
 
@@ -182,6 +167,48 @@ mod tests {
         assert_eq!(ask.chosen("no"), Some("no"));
         for other in ["", "0", "4", "maybe", "-1"] {
             assert_eq!(ask.chosen(other), None, "{other}");
+        }
+    }
+
+    /// A typed shortcut picks the first option of its kind and answers with the agent's own ID.
+    #[test]
+    fn shortcuts_use_the_first_matching_kind_and_keep_the_agents_option_ids() {
+        let request = asking(json!({
+            "sessionId":"s", "toolCall":{"toolCallId":"t"}, "options":[
+                {"optionId":"never","kind":"reject_always","name":"No"},
+                {"optionId":"first","kind":"allow_once","name":"Yes","_meta":{"test/key":1}},
+                {"optionId":"second","kind":"allow_once","name":"Yes"}
+            ]
+        }));
+        let ask = Ask::new(json!(1), &request, None);
+        assert_eq!(ask.options, request.options);
+        assert_eq!(ask.chosen("yes"), Some("first"));
+        assert_eq!(ask.chosen("3"), Some("second"));
+        assert_eq!(ask.chosen("no"), None);
+        assert_eq!(ask.chosen("1"), Some("never"));
+    }
+
+    /// Replacement input must never revive an old command.
+    #[test]
+    fn a_cleared_tool_input_cannot_revive_a_previous_command() {
+        let mut request = asking(json!({
+            "sessionId":"s", "toolCall":{"toolCallId":"t","title":"Terminal"}, "options":[]
+        }));
+        let mut tool = Tool::default();
+        tool.command = Some("previous".to_owned());
+        let prompt = |request: &protocol::RequestPermissionRequest| {
+            Ask::new(json!(1), request, Some(&tool)).title
+        };
+        assert_eq!(prompt(&request), "$ previous");
+        request.tool_call.fields.raw_input = Some(json!({"command":"current"}));
+        assert_eq!(prompt(&request), "$ current");
+        for input in [
+            Value::Null,
+            json!({"command":""}),
+            json!({"path":"notes.txt"}),
+        ] {
+            request.tool_call.fields.raw_input = Some(input);
+            assert_eq!(prompt(&request), "Terminal");
         }
     }
 }

@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::chat::evals::{Evaluations, Held, tests_said};
 use crate::chat::now;
 use crate::chat::record::{RUNS, chat_file, recorded_here};
-use crate::output::{ago, clipped, one_line, printable};
+use crate::output::{ago, clipped, count, one_line, printable, quoted_line, some, spent};
 use crate::text;
 
 /// Arguments for `telmoni eval`.
@@ -98,7 +98,7 @@ pub fn show(record: &Path, chats: &Path, cwd: &Path, number: usize) -> Result<()
     say!("Task:");
     let task = text(start, "task").unwrap_or_default();
     for line in task.lines() {
-        say!("{}", crate::chat::check::quoted_line(line));
+        say!("{}", quoted_line(line));
     }
     let copies = if let Some(chat) = text(start, "chat")
         && let Ok(path) = chat_file(chats, chat)
@@ -222,20 +222,20 @@ fn measures(row: &Value, before: Option<&Value>) -> String {
         (Some(0), ..) => "changed no file".to_owned(),
         (Some(files), Some(added), Some(removed)) => format!(
             "changed {}, +{added} -{removed}",
-            crate::chat::some(usize::try_from(files).unwrap_or(usize::MAX), "file")
+            some(usize::try_from(files).unwrap_or(usize::MAX), "file")
         ),
         _ => "what it changed was not read".to_owned(),
     };
-    let worked = crate::chat::evals::spent(std::time::Duration::from_secs(
+    let worked = spent(std::time::Duration::from_secs(
         number("worked").unwrap_or(0),
     ));
     let used = match number("tokens") {
-        Some(tokens) => format!("{} tokens", crate::chat::count(tokens)),
+        Some(tokens) => format!("{} tokens", count(tokens)),
         None => "no use reported".to_owned(),
     };
     let requests = usize::try_from(number("requests").unwrap_or(0)).unwrap_or(usize::MAX);
     format!(
         "{tests} · {size} · worked {worked} · {used} · {}",
-        crate::chat::some(requests, "permission request")
+        some(requests, "permission request")
     )
 }

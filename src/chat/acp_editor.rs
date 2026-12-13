@@ -3,7 +3,7 @@
 use super::{Chat, Event, Gone, Place, Screen, Seen, Stage, Stopped, Target, Turn, memories};
 use crate::acp::{self, Agent, Incoming, Offer, RpcError, protocol as p};
 use crate::acp_editor::{Command, Notify, Output};
-use crate::output::printable;
+use crate::output::{printable, printable_error};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use futures::channel::oneshot;
 use std::collections::HashMap;
@@ -546,12 +546,14 @@ impl Editor<'_> {
                 }
             }
             Incoming::Inserted(id) => {
-                if self
-                    .chat
-                    .inserted(self.active.as_ref().map(|a| &a.turn), slot, id)
-                    .is_err()
+                if let Err(why) =
+                    self.chat
+                        .inserted(self.active.as_ref().map(|a| &a.turn), slot, id)
                 {
-                    self.note("(the handover receipt could not be saved)\n".to_owned());
+                    self.note(format!(
+                        "(the handover receipt could not be saved: {})\n",
+                        printable_error(&why)
+                    ));
                 }
             }
             Incoming::Expired(id) => {
@@ -639,13 +641,15 @@ impl Editor<'_> {
                 let _ = agent.respond(&id, acp::cancelled());
             }
         }
-        if self
+        if let Err(why) = self
             .chat
             .record
             .finish_handoff(&active.turn, &result, replied)
-            .is_err()
         {
-            self.note("(the handover result could not be saved)\n".to_owned());
+            self.note(format!(
+                "(the handover result could not be saved: {})\n",
+                printable_error(&why)
+            ));
         }
         let after = self.chat.snapshot(screen)?;
         self.chat.ended(&active.turn, &result, after.as_deref());

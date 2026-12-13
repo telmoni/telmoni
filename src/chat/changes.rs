@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 
 use super::record::with;
 use super::snapshots::{Change, How, Store};
-use super::{Asked, Chat, Entry, Pending, Screen, diff, lines};
+use super::{Asked, Chat, Entry, Pending, Screen, diff};
 use crate::acp::copied;
-use crate::output::{clipped, printable, printable_error};
+use crate::output::{clipped, first_line, lines, printable, printable_error, some};
 use crate::text;
 
 /// The most of a file that is read to show how it changed, in bytes.
@@ -902,16 +902,8 @@ pub(super) fn run_named(by: &str, id: usize, task: &str) -> String {
 
 /// What the person asked, in a line short enough to name a turn by.
 fn quoted(asked: &str) -> String {
-    let line = super::board::first_line(asked);
+    let line = first_line(asked);
     format!("\"{}\"", clipped(&line))
-}
-
-/// `count` of `what`, in words.
-pub(crate) fn some(count: usize, what: &str) -> String {
-    match count {
-        1 => format!("1 {what}"),
-        _ => format!("{count} {what}s"),
-    }
 }
 
 /// A path as a line shows it.

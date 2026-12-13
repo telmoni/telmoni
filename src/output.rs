@@ -1,5 +1,7 @@
 //! Shared output rules keep untrusted text printable and credentials private.
 
+use std::time::Duration;
+
 /// What `Debug` shows in place of a secret.
 pub(crate) const REDACTED: &str = "<redacted>";
 
@@ -45,6 +47,66 @@ pub(crate) fn clipped(line: &str) -> String {
     shown
 }
 
+/// `text` made printable a line at a time, its newlines and tabs kept.
+pub(crate) fn lines(text: &str) -> String {
+    text.split('\n')
+        .map(|line| {
+            line.split('\t')
+                .map(printable)
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The first line of `text`, made printable.
+pub(crate) fn first_line(text: &str) -> String {
+    printable(text.lines().next().unwrap_or_default())
+}
+
+/// A line of quoted text, as a list shows it.
+pub(crate) fn quoted_line(line: &str) -> String {
+    format!("  | {}", printable(line))
+}
+
+/// `text` as the quoted lines of a list.
+pub(crate) fn quote(lines: &mut Vec<(String, bool)>, text: &str) {
+    lines.extend(text.lines().map(|line| (quoted_line(line), false)));
+}
+
+/// `count` of `what`, in words.
+pub(crate) fn some(count: usize, what: &str) -> String {
+    match count {
+        1 => format!("1 {what}"),
+        _ => format!("{count} {what}s"),
+    }
+}
+
+pub(crate) fn numbers(ids: &[usize]) -> String {
+    let named: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+    match named.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => String::new(),
+    }
+}
+
+/// A count of tokens in a few characters: 999, 17.2k, 1.3M.
+pub(crate) fn count(tokens: u64) -> String {
+    match tokens {
+        0..1_000 => tokens.to_string(),
+        1_000..999_950 => {
+            let tenths = (tokens + 50) / 100;
+            format!("{}.{}k", tenths / 10, tenths % 10)
+        }
+        _ => {
+            let tenths = tokens.saturating_add(50_000) / 100_000;
+            format!("{}.{}M", tenths / 10, tenths % 10)
+        }
+    }
+}
+
 /// How long ago, in its largest unit.
 pub(crate) fn ago(seconds: u64) -> String {
     match seconds {
@@ -52,6 +114,16 @@ pub(crate) fn ago(seconds: u64) -> String {
         60..3_600 => format!("{}m ago", seconds / 60),
         3_600..86_400 => format!("{}h ago", seconds / 3_600),
         _ => format!("{}d ago", seconds / 86_400),
+    }
+}
+
+/// How long something took, as a person reads it: 45s, 3m 05s, 1h 02m.
+pub(crate) fn spent(took: Duration) -> String {
+    let seconds = took.as_secs();
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3_600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3_600, seconds % 3_600 / 60),
     }
 }
 
@@ -189,6 +261,46 @@ const NAMES: &[&str] = &[
 mod tests {
     use super::*;
 
+    #[test]
+    fn durations_read_in_their_two_largest_units() {
+        assert_eq!(spent(Duration::from_secs(45)), "45s");
+        assert_eq!(spent(Duration::from_secs(185)), "3m 05s");
+        assert_eq!(spent(Duration::from_secs(3_725)), "1h 02m");
+        assert_eq!(spent(Duration::ZERO), "0s");
+    }
+
+    /// Runs and memories are listed by number in one style.
+    #[test]
+    fn lists_use_the_same_numbering_for_runs_and_memories() {
+        assert_eq!(numbers(&[3]), "#3");
+        assert_eq!(numbers(&[3, 4]), "#3 and #4");
+        assert_eq!(numbers(&[3, 4, 5]), "#3, #4 and #5");
+    }
+
+    /// An agent's output keeps line breaks without letting it move the cursor.
+    #[test]
+    fn printed_text_keeps_lines_and_loses_escapes() {
+        assert_eq!(lines("a\n\tb\u{1b}[2Jc\r\n"), "a\n\tb[2Jc\n");
+    }
+
+    /// A first line, one line and a quote break where the text does, its escapes dropped.
+    #[test]
+    fn lists_and_quotes_keep_their_line_boundaries() {
+        let text = "first\u{1b}\nsecond\r\n";
+        assert_eq!(first_line(text), "first");
+        assert_eq!(one_line(text), "first second");
+        let mut quoted = Vec::new();
+        quote(&mut quoted, text);
+        assert_eq!(
+            quoted,
+            [
+                ("  | first".to_owned(), false),
+                ("  | second".to_owned(), false)
+            ]
+        );
+    }
+
+    /// What reads as a key, a token or a password is named with why; a project's facts are not.
     #[test]
     fn what_looks_like_a_secret_is_named_and_a_projects_facts_are_not() {
         let refused = [

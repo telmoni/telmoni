@@ -18,8 +18,21 @@ pub(super) struct Target {
     pub(super) model: Option<String>,
 }
 
+/// Whether a line's `wanted`, in lower case, names `choice`: by its id, or
+/// by its name as a line can give it.
+pub(super) fn answers_to(choice: &Choice, wanted: &str) -> bool {
+    choice.id.to_lowercase() == wanted || nickname(&choice.name) == wanted
+}
+
+/// Whether `name` can be listed to be typed as `/name`: printable as it is,
+/// read back whole, and none of the chat's own commands.
+fn listable(name: &str) -> bool {
+    let line = format!("/{name}");
+    printable(name) == name && addressed(&line) == Some((name, "")) && !own(&line)
+}
+
 /// A model's name as a line can give it: lower case, spaces as hyphens.
-pub(super) fn nickname(name: &str) -> String {
+fn nickname(name: &str) -> String {
     name.trim()
         .to_lowercase()
         .split_whitespace()
@@ -146,7 +159,7 @@ impl Chat<'_> {
             }));
         for (id, title, offer) in offers.filter(|(id, _, _)| theirs(id)) {
             for choice in &offer.choices {
-                if choice.id.to_lowercase() == wanted || nickname(&choice.name) == wanted {
+                if answers_to(choice, wanted) {
                     add(Target {
                         id: id.to_owned(),
                         name: title.clone(),
@@ -188,10 +201,7 @@ impl Chat<'_> {
     /// The first of `tried` that a line can start with to reach `target`.
     fn name_for(&self, target: Target, tried: &[String], about: String, dim: bool) -> Option<Name> {
         let reaches = |name: &&String| {
-            let line = format!("/{name}");
-            printable(name) == **name
-                && addressed(&line) == Some((name.as_str(), ""))
-                && !own(&line)
+            listable(name)
                 && !self.theirs().iter().any(|(command, _)| command == *name)
                 && self.matching(name) == std::slice::from_ref(&target)
         };
@@ -297,10 +307,7 @@ impl Chat<'_> {
     fn names_theirs(&self) -> Vec<Name> {
         let working = self.seat(self.current).ok();
         let title = working.map_or_default(|seat| seat.title.as_str());
-        let reached = |(name, _): &&(String, String)| {
-            let line = format!("/{name}");
-            printable(name) == *name && addressed(&line) == Some((name.as_str(), "")) && !own(&line)
-        };
+        let reached = |(name, _): &&(String, String)| listable(name);
         let named = |(name, about): &(String, String)| {
             let about = in_a_line(about);
             Name {

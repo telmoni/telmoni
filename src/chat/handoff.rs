@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{Asked, Chat, Pending, Recipient, Record, Screen, Target, Turn};
-use crate::output::printable;
+use crate::output::{printable, printable_error};
 use anyhow::Result;
 use serde_json::{Value, json};
 
@@ -141,15 +141,16 @@ impl Chat<'_> {
         screen: &mut Screen<'_, '_>,
         recorded: Result<()>,
     ) -> Result<bool> {
-        if recorded.is_ok() {
+        let Err(why) = recorded else {
             return Ok(true);
-        }
+        };
         if let Some(previous) = self.before.take() {
             self.current = previous;
         }
-        screen.aside(
-            "(the handoff could not be saved; nothing was sent. The current chat can continue)",
-        )?;
+        screen.aside(&format!(
+            "(the handoff could not be saved: {}; nothing was sent. The current chat can continue)",
+            printable_error(&why)
+        ))?;
         Ok(false)
     }
 

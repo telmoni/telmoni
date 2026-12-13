@@ -58,8 +58,7 @@ fn a_chat_draws_text_commands_and_changes_in_order() {
     );
 }
 
-// A permission request is shown with its answers, asked again after an
-// answer that picks none, and answered with the option chosen.
+// While the writer waits for permission, /runs and /stop stay available and /memory cannot run.
 #[test]
 fn a_permission_request_waits_for_an_answer() {
     let mut steps = opening();
@@ -75,7 +74,15 @@ fn a_permission_request_waits_for_an_answer() {
         steps,
         vec![line("go")],
         vec![
-            ("3) Reject\n", vec![line("maybe")]),
+            (
+                "3) Reject\n",
+                vec![
+                    line("/runs"),
+                    line("/stop 1"),
+                    line("/memory"),
+                    line("maybe"),
+                ],
+            ),
             ("(answer with one of the numbers)\n", vec![line("2")]),
             ("written", vec![Event::InputClosed]),
         ],
@@ -84,6 +91,9 @@ fn a_permission_request_waits_for_an_answer() {
     assert_eq!(
         drawn,
         "Fake 1.0\n? Write notes.txt\n  1) Allow   2) Always allow   3) Reject\n\
+         Writer · Fake · needs permission  go\n\
+         (no active review or run with that number; /runs lists them)\n\
+         (answer with one of the numbers)\n\
          (answer with one of the numbers)\nwritten\n"
     );
 }

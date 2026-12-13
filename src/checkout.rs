@@ -1,10 +1,13 @@
 //! Shared Git and path rules keep reviews, runs and snapshots on the same working files.
 
 use std::ffi::{OsStr, OsString};
+use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+
+use crate::output::printable;
 
 pub(crate) const GIT: &str = "/usr/bin/git";
 
@@ -54,6 +57,60 @@ pub(crate) fn listing(cwd: impl AsRef<Path>, environment: &[(&str, OsString)]) -
     git
 }
 
+/// Why `git` could not be started, naming what was.
+pub(crate) fn starting(git: &Command) -> String {
+    format!("starting {}", Path::new(git.get_program()).display())
+}
+
+/// Runs `git`, given `input` if any, and returns what it printed: an error
+/// with its first line of complaint when it fails.
+pub(crate) fn run(git: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    git.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        git.stdin(Stdio::piped());
+    }
+    let mut child = git.spawn().with_context(|| starting(git))?;
+    let stdin = child.stdin.take();
+    let done = std::thread::scope(|scope| {
+        // Written beside the read, so neither side waits on a full pipe.
+        if let (Some(mut stdin), Some(input)) = (stdin, input) {
+            scope.spawn(move || {
+                let _ = stdin.write_all(input);
+            });
+        }
+        child.wait_with_output()
+    })?;
+    if !done.status.success() {
+        // How a Git that reads a run's checkout ends when it is stopped
+        // for taking longer than it is given.
+        if done.status.code() == Some(TOOK_TOO_LONG) && done.stderr.is_empty() {
+            bail!("git: it took longer than it is given");
+        }
+        return Err(failed(done.status, &done.stderr));
+    }
+    Ok(done.stdout)
+}
+
+/// The status of a command that `timeout` stopped.
+const TOOK_TOO_LONG: i32 = 124;
+
+/// Why Git failed, from what it `said`: its first line of complaint, or how
+/// it ended where it said nothing, as a Git killed does.
+pub(crate) fn failed(status: ExitStatus, said: &[u8]) -> anyhow::Error {
+    let said = String::from_utf8_lossy(said);
+    let why: String = said
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    if why.trim().is_empty() {
+        return anyhow::anyhow!("git: it ended with {status}");
+    }
+    anyhow::anyhow!("git: {}", printable(&why))
+}
+
 /// The names in a list Git ended each with a zero byte.
 pub(crate) fn names(listed: &[u8]) -> impl Iterator<Item = &[u8]> {
     listed
@@ -80,4 +137,19 @@ pub(crate) fn folder(tree: &Path, within: &Path) -> Result<PathBuf> {
         bail!("a run's folder must be inside its checkout");
     }
     Ok(tree.canonicalize()?.join(within))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Git that ends without a word of complaint is named by how it ended.
+    #[cfg(unix)]
+    #[test]
+    fn a_silent_failure_says_how_it_ended() {
+        let mut killed = Command::new("/bin/sh");
+        killed.args(["-c", "kill -KILL $$"]);
+        let why = run(&mut killed, None).unwrap_err().to_string();
+        assert!(why.contains("signal: 9"), "{why}");
+    }
 }

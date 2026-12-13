@@ -5,7 +5,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use super::screen::Screen;
-use super::{Asked, Beside, Chat, TOO_SOON, Turn, check, evals, not_discarded};
+use super::{Asked, Beside, Chat, NOT_KEPT, TOO_SOON, Turn, check, evals, not_discarded};
 use crate::acp;
 
 /// A chat told to end.
@@ -60,7 +60,7 @@ impl Chat<'_> {
                 screen.aside("(the message shown for a yes was not sent)")?;
             }
             Some(Asked::PutBack(_)) => screen.aside("(no file was put back)")?,
-            Some(Asked::Keep(_)) => screen.aside("(nothing was kept)")?,
+            Some(Asked::Keep(_)) => screen.aside(NOT_KEPT)?,
             Some(Asked::Discard(ids)) => screen.aside(&not_discarded(&ids))?,
             None => {}
         }

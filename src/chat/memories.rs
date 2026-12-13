@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::evals::numbers;
 use super::ledger::Ledger;
 use super::{Chat, Entry, Screen, now, record};
-use crate::output::{one_line, printable, printable_error, secret_like};
+use crate::output::{numbers, one_line, printable, printable_error, secret_like};
 use crate::text;
 
 /// The most characters a memory holds: one fact, read in a breath.

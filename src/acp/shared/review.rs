@@ -9,11 +9,11 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use nix::libc;
 
 use crate::checkout;
-use crate::storage::fresh_dir;
+use crate::storage::{delete_tree, fresh_dir};
 
 /// How a copy's folder is named under `/tmp`, and the copy inside it.
 const PREFIX: &str = "telmoni-review";
@@ -24,7 +24,8 @@ pub(in crate::acp) struct Review(PathBuf);
 
 impl Drop for Review {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        // A reviewer may leave folders it made read-only.
+        let _ = delete_tree(&self.0);
     }
 }
 
@@ -51,12 +52,10 @@ impl Review {
         let cwd = cwd.canonicalize()?;
         let top = File::open(&cwd)?;
         let open = format!("/proc/self/fd/{}", top.as_raw_fd());
-        let files = checkout::listing(open, git_environment).output()?;
-        if !files.status.success() {
-            bail!("a review needs a Git working directory");
-        }
+        let files = checkout::run(&mut checkout::listing(open, git_environment), None)
+            .map_err(|why| anyhow!("a review needs a Git working directory: {why:#}"))?;
         let tree = self.tree();
-        for name in checkout::names(&files.stdout) {
+        for name in checkout::names(&files) {
             check_cancelled(cancelled)?;
             let name = Path::new(OsStr::from_bytes(name));
             if name.components().all(shareable) {

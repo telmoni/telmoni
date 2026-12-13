@@ -4,7 +4,7 @@
 //! sends no agent anything.
 
 use crate::acp::protocol;
-use crate::output::printable;
+use crate::output::{first_line, printable};
 use anyhow::Result;
 
 use super::changes::most;
@@ -631,11 +631,6 @@ pub(super) fn signed_by(by: &str, title: &str) -> bool {
         || by
             .strip_prefix(title)
             .is_some_and(|rest| rest.starts_with(" · "))
-}
-
-/// The first line of `text`, made printable.
-pub(crate) fn first_line(text: &str) -> String {
-    printable(text.lines().next().unwrap_or_default())
 }
 
 #[cfg(test)]

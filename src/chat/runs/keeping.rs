@@ -9,11 +9,11 @@ use serde_json::json;
 
 use super::worker::made_in;
 use super::{Keeping, among};
-use crate::chat::changes::{drawn, most, paths, shown, some};
+use crate::chat::changes::{drawn, most, paths, shown};
 use crate::chat::snapshots::{Change, How, Merged, Store};
 use crate::chat::testing::STOPPED;
-use crate::chat::{Asked, Chat, Pending, Screen, changes, lines, record};
-use crate::output::{printable, printable_error};
+use crate::chat::{Asked, Chat, Pending, Screen, changes, record};
+use crate::output::{lines, printable, printable_error, some};
 
 /// The most files a run's conflicts are shown in, and the most lines of each.
 const CONFLICTS: usize = 10;

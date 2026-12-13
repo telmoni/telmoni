@@ -28,21 +28,19 @@ mod types;
 mod usage;
 
 use asks::Ask;
-pub(crate) use changes::some;
 use handoff::Stage;
 use handover::{cut, happened};
 use leaving::{Leaving, quits};
-use names::{Target, addressed, named, nickname};
+use names::{Target, addressed, answers_to, named};
 use record::{Entry, Record};
-pub(crate) use screen::lines;
-use screen::{Drawing, Screen, Tool, command, diff};
+use screen::{Drawing, Screen, Tool, diff};
 use seats::{Seat, Seen};
 use sending::{Asked, Pending, Recipient};
 use turn::Turn;
 pub(crate) use types::{Ended, Gone};
 pub use types::{Event, Name, Other, Place, Question, Stopped, Terminal};
+pub(crate) use usage::now;
 use usage::{Role, Use};
-pub(crate) use usage::{count, now};
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -54,7 +52,7 @@ use serde_json::Value;
 use tracing::debug;
 
 use crate::acp::{self, Agent, Answer, Incoming, RpcError, SignIn, protocol, unanswered};
-use crate::output::{one_line, printable};
+use crate::output::{first_line, lines, numbers, one_line, printable, printable_error};
 
 /// The chat's own commands, each with what a list says of it.
 const COMMANDS: [(&str, &str); 24] = [
@@ -393,7 +391,10 @@ impl Chat<'_> {
                 }
                 // What an idle agent sent late may have left a line open.
                 screen.end_line()?;
-                if self.pending.is_none() && self.run_command(screen, None, &line)? {
+                if self.pending.is_none()
+                    && (self.control_runs(screen, None, &line)?
+                        || self.run_command(screen, &line)?)
+                {
                     return Ok(Step::Again);
                 }
                 *turn = self.take(screen, &line)?;
@@ -427,8 +428,7 @@ impl Chat<'_> {
         match event {
             Event::Edited(_, source) if source != question.map(|(shown, _)| shown) => {}
             Event::Line(line) | Event::Edited(line, _)
-                if (line.trim() == "/runs" || chat_command(&line, "stop").is_some())
-                    && self.run_command(screen, turn.as_ref(), &line)? => {}
+                if self.control_runs(screen, turn.as_ref(), &line)? => {}
             Event::Line(line) | Event::Edited(line, _)
                 if matches!(self.leaving, Some(Leaving::Asked(_))) =>
             {
@@ -456,7 +456,7 @@ impl Chat<'_> {
                     && self.pending.is_none()
                     && self.review_approval.is_none()
                     && !self.asking(turn.as_ref())
-                    && self.run_command(screen, turn.as_ref(), &line)? => {}
+                    && self.run_command(screen, &line)? => {}
             Event::Line(_) if self.review_approval.is_some() && !self.asking(turn.as_ref()) => {}
             // ⚠ A line answers the one request that is shown, a run's as a
             // turn's: never one still waiting behind it.
@@ -471,6 +471,89 @@ impl Chat<'_> {
             _ => {}
         }
         Ok(())
+    }
+
+    /// A pending question must still let the person inspect or stop work.
+    fn control_runs(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: Option<&Turn>,
+        line: &str,
+    ) -> Result<bool> {
+        if line.trim() == "/runs" {
+            let status = self.writer_state(turn);
+            let task = turn.map_or("", |t| t.task.as_str());
+            screen.aside(&format!(
+                "Writer · {} · {status}  {}",
+                self.working(),
+                first_line(task)
+            ))?;
+            if let Some(waiting) = &self.review_approval {
+                screen.aside(&waiting.listed())?;
+            }
+            for (index, one) in self.runs.iter().enumerate() {
+                let id = index + 1;
+                let line = match one {
+                    Beside::Review(run) => run.listed(id),
+                    Beside::Run(run) => {
+                        let asks = self.asks.iter().any(|(asking, _)| *asking == id);
+                        run.listed(id, asks)
+                    }
+                };
+                screen.aside(&line)?;
+            }
+        } else if let Some(id) = chat_command(line, "stop") {
+            let named = runs::numbered(id).and_then(|n| nth_mut(&mut self.runs, n));
+            match named.and_then(|one| one.stop().then(|| one.kind())) {
+                Some(what) => screen.aside(&format!("(stopping {what} {id})"))?,
+                None => {
+                    screen.aside("(no active review or run with that number; /runs lists them)")?;
+                }
+            }
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn run_command(&mut self, screen: &mut Screen<'_, '_>, line: &str) -> Result<bool> {
+        if line.trim() == "/board" {
+            self.board_asked(screen)?;
+        } else if let Some(rest) = chat_command(line, "run") {
+            self.run_asked(screen, rest)?;
+        } else if let Some(rest) = chat_command(line, "eval") {
+            self.eval_asked(screen, rest)?;
+        } else if let Some(rest) = chat_command(line, "remember") {
+            self.remember(screen, rest)?;
+        } else if let Some(rest) = chat_command(line, "memory") {
+            self.memory(screen, rest)?;
+        } else if let Some(rest) = chat_command(line, "diff") {
+            self.diff(screen, rest)?;
+        } else if let Some(args) = chat_command(line, "ask") {
+            self.review_asked(screen, args)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// How the writer stands, in `turn` where it has one, as `/runs` and
+    /// the board say.
+    fn writer_state(&self, turn: Option<&Turn>) -> &'static str {
+        match turn {
+            Some(t) if !t.asks.is_empty() => "needs permission",
+            Some(t) if t.cancelling => "stopping",
+            Some(_) => "working",
+            None => match self.pending.as_ref().map(|pending| &pending.asked) {
+                Some(Asked::Send { .. }) => "handoff needs approval",
+                Some(Asked::PutBack(_)) => "files to put back need approval",
+                Some(Asked::Keep(_)) => "a run's changes to keep need approval",
+                Some(Asked::Discard(runs)) if runs.len() > 1 => "runs to discard need approval",
+                Some(Asked::Discard(_)) => "a run to discard needs approval",
+                None if self.check.is_some() => "waiting on a check",
+                None => "idle",
+            },
+        }
     }
 
     /// Ends the chat. ⚠ One read by a script fails if a turn was given up at
@@ -542,10 +625,11 @@ impl Chat<'_> {
                 self.permission_asked(screen, turn.as_mut(), slot, id, &request)?;
             }
             Incoming::Inserted(id) => {
-                if self.inserted(turn.as_ref(), slot, id).is_err() {
-                    screen.aside(
-                        "(the agent accepted the handover, but its receipt could not be saved)",
-                    )?;
+                if let Err(why) = self.inserted(turn.as_ref(), slot, id) {
+                    screen.aside(&format!(
+                        "(the agent accepted the handover, but its receipt could not be saved: {})",
+                        printable_error(&why)
+                    ))?;
                 }
             }
             Incoming::Expired(id) => {
@@ -765,9 +849,11 @@ impl Chat<'_> {
         result: &Ended,
         replied: bool,
     ) -> Result<()> {
-        if self.record.finish_handoff(&ended, result, replied).is_err() {
-            screen
-                .aside("(the agent answered, but its response could not be saved for recovery)")?;
+        if let Err(why) = self.record.finish_handoff(&ended, result, replied) {
+            screen.aside(&format!(
+                "(the agent answered, but its response could not be saved for recovery: {})",
+                printable_error(&why)
+            ))?;
         }
         // The agent ended the turn over what it had asked.
         if !self.seat(ended.slot)?.stopped {
@@ -1313,11 +1399,14 @@ fn chat_command<'a>(line: &'a str, name: &str) -> Option<&'a str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then(|| rest.trim())
 }
 
+/// What is said of a run's work not kept, whether declined or left at quitting.
+const NOT_KEPT: &str = "(nothing was kept: every file is as it was)";
+
 /// What is said of the runs `ids` the person chose not to discard.
 fn not_discarded(ids: &[usize]) -> String {
     match ids {
         [one] => format!("(run #{one} was not discarded)"),
-        _ => format!("(runs {} were not discarded)", evals::numbers(ids)),
+        _ => format!("(runs {} were not discarded)", numbers(ids)),
     }
 }
 

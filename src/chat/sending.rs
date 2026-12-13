@@ -8,12 +8,12 @@ use serde_json::json;
 use super::handoff::Stage;
 use super::record::{self, Entry, told};
 use super::screen::Screen;
-use super::usage::count;
 use super::{
-    Chat, Ended, Seat, Stopped, Target, Turn, changes, evals, memories, not_discarded, runs,
+    Chat, Ended, NOT_KEPT, Seat, Stopped, Target, Turn, changes, memories, not_discarded, runs,
 };
 use crate::acp;
 use crate::acp::protocol;
+use crate::output::{count, numbers, printable_error};
 
 pub(super) enum Recipient {
     Open(usize),
@@ -181,7 +181,7 @@ impl Chat<'_> {
                 if approved {
                     self.keep_put(screen, plan)?;
                 } else {
-                    screen.note("(nothing was kept: every file is as it was)")?;
+                    screen.note(NOT_KEPT)?;
                 }
                 return Ok(None);
             }
@@ -228,8 +228,11 @@ impl Chat<'_> {
             )
         } else {
             let retry = matches!(recipient, Recipient::Retry(_));
-            if !retry && self.record.mark(Stage::Declined).is_err() {
-                screen.aside("(your decision could not be saved for recovery)")?;
+            if !retry && let Err(why) = self.record.mark(Stage::Declined) {
+                screen.aside(&format!(
+                    "(your decision could not be saved for recovery: {})",
+                    printable_error(&why)
+                ))?;
             }
             if !retry && let Some(before) = self.before.take() {
                 self.current = before;
@@ -347,7 +350,7 @@ impl Chat<'_> {
             if unshown {
                 screen.note(&format!(
                     "(this folder's memories {} went first: /memory shows them)",
-                    evals::numbers(&block.given)
+                    numbers(&block.given)
                 ))?;
             }
         }

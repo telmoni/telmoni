@@ -13,14 +13,14 @@ use anyhow::{Result, anyhow, bail};
 use clap::Args;
 
 use crate::agents::{Roots, scan};
-use crate::chat::check::{FINDINGS, Outside, findings, quoted_line, unfinished};
+use crate::chat::check::{FINDINGS, Outside, findings, unfinished};
 use crate::chat::memories::{Block, opening_at};
 use crate::chat::reviews::{REACH, Update, Worker};
-use crate::chat::{Event, TOO_SOON, YES_OR_NO, lines, named_among, short, some, yes_or_no};
+use crate::chat::{Event, TOO_SOON, YES_OR_NO, named_among, short, yes_or_no};
 use crate::commands::agent::ADD_ONE;
 use crate::commands::chat::{SETTLE, no_longer_found, reviewer};
 use crate::config::Config;
-use crate::output::printable;
+use crate::output::{lines, printable, quoted_line, some};
 
 /// Arguments for `telmoni check`.
 #[derive(Debug, Args, Default)]

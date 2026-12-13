@@ -11,11 +11,11 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::acp::{self, Agent, Answer, Incoming, models, protocol};
-use crate::output::printable;
+use crate::output::{first_line, lines, printable};
 use crate::text;
 
 use super::testing::{STOPPED, STOPPING};
-use super::{Event, START_LIMIT, lines};
+use super::{Event, START_LIMIT};
 
 /// Updates from an approved reviewer.
 #[derive(Debug)]
@@ -91,9 +91,8 @@ impl Worker {
                             bail!("{}", acp::RpcError::stalled().message)
                         }
                         Incoming::Response { id, result } if id == prompt => {
-                            let Ok(answer) = acp::turn(result) else {
-                                bail!("reviewer refused the prompt");
-                            };
+                            let answer = acp::turn(result)
+                                .map_err(|refusal| refused("reviewer", "the prompt", &refusal))?;
                             if let Some(usage) = answer.usage.clone() {
                                 update(Update::Used(usage));
                             }
@@ -219,12 +218,21 @@ fn request(
     {
         match message {
             Incoming::Response { id: got, result } if got == id => {
-                return result.map_err(|_| anyhow::anyhow!("reviewer refused {method}"));
+                return result.map_err(|refusal| refused("reviewer", &method, &refusal));
             }
             other => refuse(agent, other, DISCONNECTED)?,
         }
     }
     bail!(STOPPED)
+}
+
+/// Why `who`, an agent beside the chat, refused `method` as it started.
+pub(super) fn refused(who: &str, method: &str, refusal: &acp::RpcError) -> anyhow::Error {
+    if refusal.wants_sign_in() {
+        anyhow::anyhow!("{who} is not signed in: sign in to it with its own program")
+    } else {
+        anyhow::anyhow!("{who} refused {method}: {}", printable(&refusal.message))
+    }
 }
 
 /// Answers what a reviewer's or a run's agent sends while nothing of it is
@@ -241,8 +249,7 @@ pub(super) fn refuse(agent: &mut Agent, message: Incoming, gone: &'static str) -
 use super::check::Opening;
 use super::memories::Block;
 use super::{
-    Asked, Beside, Chat, Entry, Role, Screen, Turn, Use, board, chat_command, evals, named_among,
-    record, runs,
+    Beside, Chat, Entry, Role, Screen, Turn, Use, board, evals, named_among, record, runs,
 };
 
 /// What a reviewer can reach, as the person is told before one starts.
@@ -324,6 +331,20 @@ impl Approval {
             (None, None) if self.check.is_some() => ("check", "/check"),
             (None, None) => ("review", "/ask"),
         }
+    }
+
+    pub(super) fn listed(&self) -> String {
+        let kind = match self.kind().0 {
+            "evaluation" => "Evaluation",
+            "run" => "Run",
+            "check" => "Check",
+            _ => "Review",
+        };
+        format!(
+            "{kind} · {} · needs approval  {}",
+            self.agent,
+            printable(&self.task)
+        )
     }
 
     /// What is said when a permission request of `whose` takes its place:
@@ -417,12 +438,22 @@ impl Run {
         true
     }
 
+    pub(super) fn listed(&self, id: usize) -> String {
+        format!(
+            "#{id} · {} · {} · {}  {}",
+            self.agent,
+            self.model.as_deref().unwrap_or("model unreported"),
+            self.state,
+            printable(&self.task)
+        )
+    }
+
     /// How the board lists it, as number `id`.
     pub(super) fn row(&self, id: usize) -> board::Row {
         board::Row {
             who: format!("#{id} · review · {}", self.by()),
             state: self.state.clone(),
-            task: board::first_line(&self.task),
+            task: first_line(&self.task),
             plan: self.plan.clone(),
             used: self.spent.short("review"),
             ..board::Row::default()
@@ -441,118 +472,28 @@ impl Run {
 }
 
 impl Chat<'_> {
-    pub(super) fn run_command(
-        &mut self,
-        screen: &mut Screen<'_, '_>,
-        turn: Option<&Turn>,
-        line: &str,
-    ) -> Result<bool> {
-        if line.trim() == "/runs" {
-            let status = self.writer_state(turn);
-            // A task is named by its first line: what a check sends is many.
-            let task = turn.and_then(|t| t.task.lines().next());
-            screen.aside(&format!(
-                "Writer · {} · {status}  {}",
-                self.working(),
-                printable(task.unwrap_or_default())
-            ))?;
-            if let Some(waiting) = &self.review_approval {
-                let kind = match waiting.kind().0 {
-                    "evaluation" => "Evaluation",
-                    "run" => "Run",
-                    "check" => "Check",
-                    _ => "Review",
-                };
-                screen.aside(&format!(
-                    "{kind} · {} · needs approval  {}",
-                    waiting.agent,
-                    printable(&waiting.task)
-                ))?;
-            }
-            for (index, one) in self.runs.iter().enumerate() {
-                let id = index + 1;
-                let line = match one {
-                    Beside::Review(run) => format!(
-                        "#{id} · {} · {} · {}  {}",
-                        run.agent,
-                        run.model.as_deref().unwrap_or("model unreported"),
-                        run.state,
-                        printable(&run.task)
-                    ),
-                    Beside::Run(run) => {
-                        let asks = self.asks.iter().any(|(asking, _)| *asking == id);
-                        run.listed(id, asks)
-                    }
-                };
-                screen.aside(&line)?;
-            }
-        } else if line.trim() == "/board" {
-            self.board_asked(screen)?;
-        } else if let Some(id) = chat_command(line, "stop") {
-            let named = runs::numbered(id).and_then(|n| super::nth_mut(&mut self.runs, n));
-            match named.and_then(|one| one.stop().then(|| one.kind())) {
-                Some(what) => screen.aside(&format!("(stopping {what} {id})"))?,
-                None => {
-                    screen.aside("(no active review or run with that number; /runs lists them)")?;
-                }
-            }
-        } else if let Some(rest) = chat_command(line, "run") {
-            self.run_asked(screen, rest)?;
-        } else if let Some(rest) = chat_command(line, "eval") {
-            self.eval_asked(screen, rest)?;
-        } else if let Some(rest) = chat_command(line, "remember") {
-            self.remember(screen, rest)?;
-        } else if let Some(rest) = chat_command(line, "memory") {
-            self.memory(screen, rest)?;
-        } else if let Some(rest) = chat_command(line, "diff") {
-            self.diff(screen, rest)?;
-        } else if let Some(args) = chat_command(line, "ask") {
-            let Some((id, question)) = args.split_once(char::is_whitespace) else {
-                screen.aside("Usage: /ask <agent> <question>")?;
-                return Ok(true);
-            };
-            let Some(agent) = self.added(id) else {
-                screen.aside(NO_SUCH_AGENT)?;
-                return Ok(true);
-            };
-            let task = lines(question.trim());
-            if let Some(why) = self.unapproved(screen, "a review") {
-                screen.aside(&why)?;
-                return Ok(true);
-            }
-            screen.shown(
-                &format!(
-                    "Review with {agent}\nThe reviewer {REACH} No chat history is \
-                     sent.\nQuestion:"
-                ),
-                &task,
-            )?;
-            let memories = self.opening_shown(screen, "The reviewer")?;
-            screen.aside("Start this review?")?;
-            self.review_approval = Some(Approval::asked(agent, task, None, memories));
-        } else {
-            return Ok(false);
+    pub(super) fn review_asked(&mut self, screen: &mut Screen<'_, '_>, args: &str) -> Result<()> {
+        let Some((id, question)) = args.split_once(char::is_whitespace) else {
+            return screen.aside("Usage: /ask <agent> <question>");
+        };
+        let Some(agent) = self.added(id) else {
+            return screen.aside(NO_SUCH_AGENT);
+        };
+        let task = lines(question.trim());
+        if let Some(why) = self.unapproved(screen, "a review") {
+            return screen.aside(&why);
         }
-        Ok(true)
-    }
-
-    /// How the writer stands, in `turn` where it has one, as `/runs` and
-    /// the board say.
-    pub(super) fn writer_state(&self, turn: Option<&Turn>) -> &'static str {
-        match turn {
-            Some(t) if !t.asks.is_empty() => "needs permission",
-            Some(t) if t.cancelling => "stopping",
-            Some(_) => "working",
-            None => match self.pending.as_ref().map(|pending| &pending.asked) {
-                Some(Asked::Send { .. }) => "handoff needs approval",
-                Some(Asked::PutBack(_)) => "files to put back need approval",
-                Some(Asked::Keep(_)) => "a run's changes to keep need approval",
-                Some(Asked::Discard(runs)) if runs.len() > 1 => "runs to discard need approval",
-                Some(Asked::Discard(_)) => "a run to discard needs approval",
-                None if self.check.is_some() => "waiting on a check",
-                None => "idle",
-            },
-        }
+        screen.shown(
+            &format!(
+                "Review with {agent}\nThe reviewer {REACH} No chat history is \
+                 sent.\nQuestion:"
+            ),
+            &task,
+        )?;
+        let memories = self.opening_shown(screen, "The reviewer")?;
+        screen.aside("Start this review?")?;
+        self.review_approval = Some(Approval::asked(agent, task, None, memories));
+        Ok(())
     }
 
     /// The agent the person added that `name` names: by its id or, where

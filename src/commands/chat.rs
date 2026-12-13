@@ -9,10 +9,10 @@ use clap::Args;
 use crate::acp::{Agent, protocol};
 use crate::agents::{Roots, scan, sign_in_with};
 use crate::chat::record::{RUNS, SNAPSHOTS, chat_file, held_here, summary};
-use crate::chat::{Event, Gone, Other, Place, Stopped, Terminal, now, run, some};
+use crate::chat::{Event, Gone, Other, Place, Stopped, Terminal, now, run};
 use crate::commands::agent::{ADD_ONE, asked};
 use crate::config::Config;
-use crate::output::{ago, printable};
+use crate::output::{ago, printable, some};
 use crate::storage::{io_step, private_dir, private_file};
 
 /// Arguments for `telmoni chat`.

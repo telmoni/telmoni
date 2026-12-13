@@ -6,22 +6,18 @@
 //! unless they keep it, as for any run.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use crate::output::{printable, printable_error};
+use crate::output::{first_line, lines, numbers, printable, printable_error, some, spent};
 use crate::text;
 
 use super::ledger::Ledger;
 use super::reviews::Approval;
 use super::runs::{self, AT_ONCE, Measures, REACH, Run};
 use super::testing::{self, Tests};
-use super::{
-    Asked, Chat, Entry, Pending, Screen, Target, addressed, board, lines, now, record, settings,
-    some,
-};
+use super::{Asked, Chat, Entry, Pending, Screen, Target, addressed, now, record, settings};
 
 /// How `/eval` is used.
 const USAGE: &str = "Usage: /eval <agents or models, between commas> = <task>, or with no task \
@@ -106,16 +102,6 @@ pub(super) fn restore(rows: &[Value]) -> Vec<Eval> {
     all
 }
 
-/// How long something took, as a person reads it: 45s, 3m 05s, 1h 02m.
-pub(crate) fn spent(took: Duration) -> String {
-    let seconds = took.as_secs();
-    match seconds {
-        0..60 => format!("{seconds}s"),
-        60..3_600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
-        _ => format!("{}h {:02}m", seconds / 3_600, seconds % 3_600 / 60),
-    }
-}
-
 /// How tests went as a record's `row` says, beside how they went before as
 /// `before` says, where it does: none where the row says neither.
 pub(crate) fn tests_said(row: &Value, before: Option<&Value>) -> Option<String> {
@@ -141,16 +127,6 @@ fn against(tests: &Result<Tests, String>, before: Option<&Result<Tests, String>>
         _ => "",
     };
     format!("tests {}{since} ({})", tests.ended, spent(tests.took))
-}
-
-/// Run numbers as a line names them: #3, #3 and #4, #3, #4 and #5.
-pub(super) fn numbers(ids: &[usize]) -> String {
-    let named: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
-    match named.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => String::new(),
-    }
 }
 
 impl Chat<'_> {
@@ -488,10 +464,7 @@ impl Chat<'_> {
         let Some(eval) = self.evals.iter().find(|one| one.number == number) else {
             return Ok(());
         };
-        let mut shown = vec![format!(
-            "Evaluation #{number} · {}",
-            board::first_line(&eval.task)
-        )];
+        let mut shown = vec![format!("Evaluation #{number} · {}", first_line(&eval.task))];
         shown.push(match (&eval.test, &eval.before, &eval.testing) {
             (None, _, _) => format!("  tests: none ({} names no test command)", settings::FILE),
             (Some(_), _, Some(_)) => "  before it began: tests running".to_owned(),
@@ -741,14 +714,7 @@ impl Evaluations {
 mod tests {
     use super::*;
     use std::io::Write as _;
-
-    #[test]
-    fn durations_read_in_their_two_largest_units() {
-        assert_eq!(spent(Duration::from_secs(45)), "45s");
-        assert_eq!(spent(Duration::from_secs(185)), "3m 05s");
-        assert_eq!(spent(Duration::from_secs(3_725)), "1h 02m");
-        assert_eq!(spent(Duration::ZERO), "0s");
-    }
+    use std::time::Duration;
 
     #[test]
     fn a_runs_tests_are_said_beside_how_they_went_before() {
@@ -787,9 +753,6 @@ mod tests {
             against(&Err("stopped".to_owned()), Some(&pass)),
             "tests not run (stopped)"
         );
-        assert_eq!(numbers(&[3]), "#3");
-        assert_eq!(numbers(&[3, 4]), "#3 and #4");
-        assert_eq!(numbers(&[3, 4, 5]), "#3, #4 and #5");
     }
 
     /// Two folders' evaluations are numbered apart, a line cut short is

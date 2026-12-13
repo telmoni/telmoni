@@ -14,17 +14,17 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::acp::{self, protocol};
-use crate::output::{printable, printable_error};
+use crate::output::{first_line, lines, printable, printable_error, some, spent};
 use crate::text;
 
-use super::changes::{self, some};
+use super::changes;
 use super::memories::Block;
 use super::reviews::{Approval, ended, failed};
 use super::snapshots::Change;
 use super::testing::{self, STOPPING, Tests};
 use super::{
-    Ask, Beside, Chat, Drawing, Entry, Role, Screen, Target, Use, addressed, board, lines, now,
-    record, settings,
+    Ask, Beside, Chat, Drawing, Entry, Role, Screen, Target, Use, addressed, board, now, record,
+    settings,
 };
 
 pub use types::{Start, Update, View};
@@ -375,7 +375,7 @@ impl Run {
                 Some(_) => "needs permission".to_owned(),
                 None => self.standing(),
             },
-            task: board::first_line(&self.task),
+            task: first_line(&self.task),
             // The row names the run: what it waits for is the request's own.
             waits: asks.map(|title| {
                 let own = title.strip_prefix(&asking(id, self.by()));
@@ -642,7 +642,7 @@ impl Chat<'_> {
                      their own, for at most {}",
                     printable(&test),
                     settings::FILE,
-                    super::evals::spent(testing::LIMIT)
+                    spent(testing::LIMIT)
                 );
                 (Some(test), Some(told))
             }
@@ -1162,7 +1162,7 @@ impl Chat<'_> {
                 let mut said = vec![format!(
                     "(run #{id}'s tests {}, in {})",
                     tests.ended,
-                    super::evals::spent(tests.took)
+                    spent(tests.took)
                 )];
                 if tests.passed != Some(true) && !tests.last.is_empty() {
                     said.push("  the last lines they printed:".to_owned());
