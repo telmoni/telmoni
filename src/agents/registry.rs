@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, anyhow, bail};
 use serde_json::Value;
 
 use super::archive::unsupported_archive;
@@ -20,7 +20,8 @@ const REGISTRY_MOST: usize = 8 << 20;
 pub async fn registry(url: &str) -> Result<Vec<Offered>> {
     let mut body = Vec::new();
     let origin = download_into(url, REGISTRY_MOST, &mut body).await?;
-    let listed: Value = serde_json::from_slice(&body).context("reading the agents' registry")?;
+    let listed: Value = serde_json::from_slice(&body)
+        .map_err(|why| anyhow!("reading the agents' registry: {why}"))?;
     if !listed.get("agents").is_some_and(Value::is_array) {
         bail!("the registry has no list of agents");
     }
@@ -55,6 +56,8 @@ fn offered_from(listed: &Value, origin: Option<&reqwest::Url>) -> Vec<Offered> {
         })
         .collect();
     offered.sort_by(|a, b| a.id.cmp(&b.id));
+    // Installation by ID selects the first entry in registry order.
+    offered.dedup_by(|a, b| a.id == b.id);
     offered
 }
 
@@ -247,6 +250,8 @@ mod tests {
                 "archive": "https://example.com/a.tar.gz", "cmd": "./a", "sha256": "AB".repeat(32) } } } },
             { "id": "escape", "version": "1.0.0", "distribution": { "binary": { here.clone(): {
                 "archive": "https://example.com/a.tar.gz", "cmd": "../a", "sha256": "ab".repeat(32) } } } },
+            { "id": "packed", "version": "1.0.0", "distribution": { "binary": { here.clone(): {
+                "archive": "https://example.com/a.gz", "cmd": "./a", "sha256": "ab".repeat(32) } } } },
             { "id": "bare", "version": "1.0.0", "distribution": { "binary": { here.clone(): {
                 "archive": "https://example.com/a.tar.gz", "cmd": "./a" } } } },
             { "id": "both", "version": "1.0.0", "distribution": {
@@ -255,6 +260,7 @@ mod tests {
             { "id": "elsewhere", "version": "1.0.0", "distribution": { "binary": { "other-os": {
                 "archive": "https://example.com/a.tar.gz", "cmd": "./a", "sha256": "ab".repeat(32) } } } },
             { "id": "python", "version": "1.0.0", "distribution": { "uvx": { "package": "python==1.0.0" } } },
+            { "id": "good", "version": "2.0.0", "distribution": { "npx": { "package": "good@2" } } },
             { "id": "../up", "version": "1.0.0", "distribution": {} },
             { "id": "con", "version": "1.0.0", "distribution": {} },
             { "id": "long", "version": format!("1.0.{}", "1".repeat(252)), "distribution": {} },
@@ -272,6 +278,7 @@ mod tests {
                 ("elsewhere".to_owned(), "not for this machine"),
                 ("escape".to_owned(), "invalid build"),
                 ("good".to_owned(), "download"),
+                ("packed".to_owned(), "unsupported archive"),
                 ("python".to_owned(), "uvx only"),
             ]
         );

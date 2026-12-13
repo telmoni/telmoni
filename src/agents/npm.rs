@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use super::{confined, executable_in, inside, json, shown, strings};
+use crate::storage::io_step;
 use crate::text;
 
 /// npm accepts local files and remote URLs as install specs; the registry names a package.
@@ -51,6 +52,9 @@ pub(super) fn package_name(spec: &str) -> Option<&str> {
     }
 }
 
+pub(super) const NPM_MISSING: &str =
+    "this agent is installed with npm, which comes with Node.js; it is not on PATH";
+
 /// Installs the package `npx` names into `staging` with `npm`: its command,
 /// inside `staging`, and arguments.
 pub(super) fn from_package(
@@ -59,7 +63,7 @@ pub(super) fn from_package(
     npm: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>)> {
     let Some(npm) = npm else {
-        bail!("this agent is installed with npm, which comes with Node.js; it is not on PATH");
+        bail!(NPM_MISSING);
     };
     let package = text(npx, "package").unwrap_or_default();
     if package_name(package).is_none() {
@@ -90,7 +94,7 @@ pub(super) fn from_package(
         // Standard output carries only the command's own.
         .stdout(Stdio::null())
         .status()
-        .context("running npm")?;
+        .map_err(|why| io_step("running", npm, why))?;
     if !ran.success() {
         bail!("npm could not install {}", shown(package));
     }

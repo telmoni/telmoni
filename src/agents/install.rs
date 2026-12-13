@@ -9,14 +9,15 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use super::archive::unpack;
-use super::npm::from_package;
+use super::npm::{NPM_MISSING, from_package};
 pub use super::registry::{REGISTRY, offered, registry};
+use super::scan::installed;
 pub use super::types::{Offered, Way};
-use super::{
-    Agent, MANIFEST, Source, confined, inside, is_executable, is_part, registry_id, shown,
-};
+use super::{Agent, MANIFEST, confined, inside, is_executable, is_part, registry_id, shown};
 use crate::config::{add_agent, load_config};
-use crate::storage::{delete_tree, private_dir, private_file, write_replacing};
+use crate::storage::{
+    delete_tree, io_step, private_dir, private_file, remove_stale_siblings, write_replacing,
+};
 use crate::text;
 use crate::transport::download_into;
 
@@ -96,27 +97,51 @@ fn recover(folder: &Path, scratch: &Path, added: bool) -> Result<()> {
             bail!("the installed manifest changed during publication");
         }
         if published {
-            fs::rename(&kept, staged).context("recovering the staged version")?;
+            fs::rename(&kept, staged)
+                .map_err(|why| io_step("recovering the staged version from", &kept, why))?;
         }
         let backup = scratch.join("previous");
         if let Some(meta) = metadata(&backup)? {
             if !meta.is_dir() {
                 bail!("invalid installation backup");
             }
-            fs::rename(backup, &kept).context("restoring the previous version")?;
+            fs::rename(backup, &kept)
+                .map_err(|why| io_step("restoring the previous version to", &kept, why))?;
         }
         if current != before {
             match before {
                 Some(bytes) => write_replacing(&manifest, &bytes, 0o600)?,
-                None => fs::remove_file(manifest)?,
+                None => fs::remove_file(&manifest)?,
             }
         }
+        // A manifest write that was killed leaves its temporary file behind.
+        remove_stale_siblings(&manifest);
         if existed == b"new" && metadata(folder)?.is_some() {
             fs::remove_dir(folder)?;
         }
     }
     fs::remove_file(marker)?;
     Ok(())
+}
+
+/// Refuses what this CLI cannot install here before anything is written.
+fn installable(agent: &Offered, npm: Option<&Path>) -> Result<()> {
+    let id = &agent.id;
+    match &agent.way {
+        Way::Build { .. } => Ok(()),
+        Way::Npm { .. } if npm.is_some() => Ok(()),
+        Way::Npm { .. } => bail!(NPM_MISSING),
+        Way::Unchecked => bail!(
+            "the registry gives no checksum for {id}'s build for this machine, so it is not \
+             installed unchecked: install it yourself, then telmoni agent add {id} --command <PATH>"
+        ),
+        Way::Uvx => bail!(
+            "{id} is a Python package run with uvx, which this CLI does not install: run it \
+             with uvx yourself, then telmoni agent add {id} --command <PATH>"
+        ),
+        Way::Invalid(reason) => bail!("{reason}"),
+        Way::Elsewhere => bail!("the registry has no build of {id} for this machine"),
+    }
 }
 
 /// Installs one checked registry entry and adds it to the configuration.
@@ -134,6 +159,7 @@ pub async fn install(
     {
         bail!("invalid registry command");
     }
+    installable(agent, npm)?;
     private_dir(home)?;
     if !home.symlink_metadata()?.is_dir() {
         bail!("the agents folder must be a directory");
@@ -158,7 +184,9 @@ pub async fn install(
             bail!("the install staging folder must be a directory");
         }
         if regular(&partial.join(".telmoni-install"))?.is_some_and(|bytes| bytes.is_empty()) {
-            recover(&folder, &partial, configured.agents.contains(&agent.id))?;
+            let ready =
+                configured.agents.contains(&agent.id) && installed(&folder, &agent.id).is_some();
+            recover(&folder, &partial, ready)?;
             delete_tree(&partial)?;
         } else {
             fs::remove_dir(&partial)
@@ -213,15 +241,24 @@ pub async fn install(
     write_replacing(&scratch.0.join("after.json"), record.as_bytes(), 0o600)?;
     let existed: &[u8] = if old.is_some() { b"existing" } else { b"new" };
     write_replacing(&scratch.0.join("publishing"), existed, 0o600)?;
-    let publish = (|| -> Result<bool> {
+    let publish = (|| -> Result<(Agent, bool)> {
         private_dir(&folder)?;
         if replacing.is_some() {
             fs::rename(&kept, scratch.0.join("previous"))
-                .context("backing up the installed version")?;
+                .map_err(|why| io_step("backing up the installed version at", &kept, why))?;
         }
-        fs::rename(&staging, &kept).context("placing the new version")?;
+        fs::rename(&staging, &kept)
+            .map_err(|why| io_step("placing the new version at", &kept, why))?;
         write_replacing(&manifest, record.as_bytes(), 0o600)?;
-        add_agent(config, &agent.id)
+        // An absolute npm link into staging can break when the version moves.
+        let placed = installed(&folder, &agent.id).with_context(|| {
+            format!(
+                "{}'s installation has no program at {}",
+                agent.id,
+                shown(&command.to_string_lossy())
+            )
+        })?;
+        Ok((placed, add_agent(config, &agent.id)?))
     })();
     if let Err(why) = recover(&folder, &scratch.0, publish.is_ok()) {
         let reason = publish
@@ -232,19 +269,7 @@ pub async fn install(
             shown(&scratch.0.to_string_lossy())
         );
     }
-    let added = publish?;
-    Ok((
-        Agent {
-            id: agent.id.clone(),
-            name: agent.name.clone(),
-            version: Some(agent.version.clone()),
-            command: kept.join(command),
-            args,
-            env: agent.env.clone(),
-            source: Source::Installed,
-        },
-        added,
-    ))
+    publish
 }
 
 /// Puts `agent` in `staging`: the command that starts it, inside `staging`,
@@ -292,18 +317,8 @@ async fn place(
             (command.clone(), args.clone())
         }
         Way::Npm { npx } => from_package(npx, staging, npm)?,
-        Way::Unchecked => bail!(
-            "the registry gives no checksum for {}'s build for this machine, so it is not \
-             installed unchecked: install it yourself, then telmoni agent add {0} --command <PATH>",
-            agent.id
-        ),
-        Way::Uvx => bail!(
-            "{} is a Python package run with uvx, which this CLI does not install: run it \
-             with uvx yourself, then telmoni agent add {0} --command <PATH>",
-            agent.id
-        ),
-        Way::Invalid(reason) => bail!("{reason}"),
-        Way::Elsewhere => bail!("the registry has no build of {} for this machine", agent.id),
+        // `installable` turned every other way away before anything was written.
+        _ => bail!("{} cannot be installed here", agent.id),
     };
     if !staging.symlink_metadata()?.is_dir()
         || !confined(staging, &staging.join(&command))
@@ -523,6 +538,28 @@ mod tests {
         }
     }
 
+    /// A retry rolls back a first install whose manifest write was killed, temporary file and all.
+    #[test]
+    fn a_retry_clears_a_manifest_write_cut_short() {
+        let home = home("cut-short");
+        let folder = home.join("mine");
+        let scratch = home.join(".mine.partial");
+        private_dir(&folder.join("1.2.3")).unwrap();
+        private_dir(&scratch).unwrap();
+        fs::write(folder.join("1.2.3/program"), "new").unwrap();
+        fs::write(folder.join(format!(".{MANIFEST}.4242.tmp")), "{").unwrap();
+        fs::write(scratch.join("after.json"), br#"{"version":"1.2.3"}"#).unwrap();
+        fs::write(scratch.join("publishing"), b"new").unwrap();
+        recover(&folder, &scratch, false).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(
+            fs::read_to_string(scratch.join("build/program")).unwrap(),
+            "new"
+        );
+        assert!(!scratch.join("publishing").exists());
+        delete_tree(&home).unwrap();
+    }
+
     /// A second installer for the same id cannot disturb an install in progress.
     #[tokio::test]
     async fn a_busy_install_is_left_alone() {
@@ -630,6 +667,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// What cannot be installed here is refused before anything is written.
+    #[tokio::test]
+    async fn a_refused_way_touches_nothing() {
+        let home = home("refused");
+        for way in [
+            Way::Npm {
+                npx: json!({"package": "fixture@1.0.0"}),
+            },
+            Way::Unchecked,
+            Way::Uvx,
+            Way::Invalid("invalid build"),
+            Way::Elsewhere,
+        ] {
+            let agent = Offered {
+                way,
+                ..build(String::new(), String::new())
+            };
+            let refused = install(&agent, &home, None, &home.join("config.json")).await;
+            assert!(refused.is_err(), "{:?}", agent.way);
+            assert!(!home.exists(), "{:?}", agent.way);
+        }
+    }
+
     /// npm receives one registry package in its private prefix and leaves a runnable manifest.
     #[cfg(unix)]
     #[tokio::test]
@@ -655,7 +715,9 @@ mkdir -p node_modules/@scope/fixture node_modules/.bin
 echo '{"bin":{"fixture":"run"},"version":"1.0.0"}' > node_modules/@scope/fixture/package.json
 echo '#!/bin/sh' > node_modules/@scope/fixture/run
 chmod +x node_modules/@scope/fixture/run
-ln -s ../@scope/fixture/run node_modules/.bin/fixture
+target=../@scope/fixture/run
+if test -f "$0.absolute"; then target="$3/node_modules/@scope/fixture/run"; fi
+ln -s "$target" node_modules/.bin/fixture
 "#,
         )
         .unwrap();
@@ -679,6 +741,22 @@ ln -s ../@scope/fixture/run node_modules/.bin/fixture
         assert_eq!(
             placed.command,
             agents.join("fixture/1.0.0/node_modules/.bin/fixture")
+        );
+        assert_eq!(
+            crate::agents::scan::installed_in(&agents),
+            std::slice::from_ref(&placed)
+        );
+
+        // An absolute link works in staging but breaks when the version moves.
+        fs::write(root.join("npm.absolute"), "").unwrap();
+        let failure = install(&agent, &agents, Some(&npm), &config)
+            .await
+            .unwrap_err();
+        assert!(failure.to_string().contains("no program"), "{failure}");
+        assert!(!agents.join(".fixture.partial").exists());
+        assert_eq!(
+            fs::read_link(&placed.command).unwrap(),
+            Path::new("../@scope/fixture/run")
         );
         assert_eq!(crate::agents::scan::installed_in(&agents), [placed]);
         fs::remove_dir_all(root).unwrap();

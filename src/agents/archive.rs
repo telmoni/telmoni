@@ -10,12 +10,40 @@ use crate::storage::{private_dir, private_file};
 const EXPANDED_MOST: u64 = 2 << 30;
 const ENTRIES_MOST: usize = 65_536;
 
+#[derive(Clone, Copy)]
+enum Format {
+    TarGz,
+    TarBz2,
+    Tar,
+    Zip,
+}
+
+/// What `unpack` reads, by how the download's name ends: one list, so a
+/// name the registry offers is never one `unpack` takes for the program.
+const UNPACKED: [(&str, Format); 6] = [
+    (".tar.gz", Format::TarGz),
+    (".tgz", Format::TarGz),
+    (".tar.bz2", Format::TarBz2),
+    (".tbz2", Format::TarBz2),
+    (".tar", Format::Tar),
+    (".zip", Format::Zip),
+];
+
+/// Names of compressed files, archives and packages: never installed as the program itself.
+const PACKED: [&str; 19] = [
+    ".gz", ".bz2", ".xz", ".zst", ".lz", ".lzma", ".lz4", ".7z", ".rar", ".cab", ".msi", ".txz",
+    ".tbz", ".tlz", ".tzst", ".dmg", ".pkg", ".deb", ".rpm",
+];
+
+fn unpacked_as(name: &str) -> Option<Format> {
+    UNPACKED
+        .iter()
+        .find(|(end, _)| name.ends_with(end))
+        .map(|&(_, format)| format)
+}
+
 pub(super) fn unsupported_archive(name: &str) -> bool {
-    [
-        ".tar.xz", ".txz", ".tar.zst", ".dmg", ".pkg", ".deb", ".rpm",
-    ]
-    .iter()
-    .any(|kind| name.ends_with(kind))
+    unpacked_as(name).is_none() && PACKED.iter().any(|kind| name.ends_with(kind))
 }
 
 /// Archive links are deferred so no entry is ever written through one.
@@ -252,27 +280,26 @@ pub(super) fn unpack(archive: &str, mut file: File, into: &Path, command: &Path)
         links: Vec::new(),
     };
     let scratch = into.parent().context("missing installation folder")?;
-    if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        unpack_tar(
+    match unpacked_as(&name) {
+        Some(Format::TarGz) => unpack_tar(
             flate2::read::MultiGzDecoder::new(file),
             scratch,
             &mut extraction,
-        )?;
-    } else if name.ends_with(".tar.bz2") || name.ends_with(".tbz2") {
-        unpack_tar(
+        )?,
+        Some(Format::TarBz2) => unpack_tar(
             bzip2::read::MultiBzDecoder::new(file),
             scratch,
             &mut extraction,
-        )?;
-    } else if name.ends_with(".tar") {
-        unpack_tar(file, scratch, &mut extraction)?;
-    } else if name.ends_with(".zip") {
-        unpack_zip(file, &mut extraction)?;
-    } else if unsupported_archive(&name) {
-        bail!("the download is an archive of a kind this CLI does not unpack");
-    } else {
-        let length = file.metadata()?.len();
-        extraction.file(&extraction.path(command)?, &mut file, length, 0o700)?;
+        )?,
+        Some(Format::Tar) => unpack_tar(file, scratch, &mut extraction)?,
+        Some(Format::Zip) => unpack_zip(file, &mut extraction)?,
+        None if unsupported_archive(&name) => {
+            bail!("the download is an archive of a kind this CLI does not unpack")
+        }
+        None => {
+            let length = file.metadata()?.len();
+            extraction.file(&extraction.path(command)?, &mut file, length, 0o700)?;
+        }
     }
     extraction.finish()
 }
@@ -287,6 +314,39 @@ mod tests {
     use crate::agents::{MANIFEST, is_part};
     use crate::storage::delete_tree;
 
+    /// A compressed file or package is refused, never installed as the program itself.
+    #[test]
+    fn a_packed_download_is_never_taken_for_the_program() {
+        let home = home("packed");
+        let into = home.join("build");
+        private_dir(&into).unwrap();
+        let download = home.join("download");
+        fs::write(&download, b"\x1f\x8b").unwrap();
+        for name in ["a.gz", "a.7z", "a.tar.lz", "a.msi", "a.tbz", "a.tar.xz"] {
+            let file = File::open(&download).unwrap();
+            let refused = unpack(
+                &format!("https://example.com/{name}"),
+                file,
+                &into,
+                "a".as_ref(),
+            );
+            assert!(refused.is_err(), "{name}");
+        }
+        assert!(!into.join("a").exists());
+        for name in [
+            "a",
+            "a-1.2.3-linux-x64",
+            "a.exe",
+            "a.tar.gz",
+            "a.tgz",
+            "a.zip",
+        ] {
+            assert!(!unsupported_archive(&format!("/{name}")), "{name}");
+        }
+        delete_tree(&home).unwrap();
+    }
+
+    /// Link targets count against the archive's expanded size.
     #[test]
     fn zip_link_targets_share_the_file_data_budget() {
         let home = home("zip-link-budget");
@@ -319,6 +379,7 @@ mod tests {
         delete_tree(&home).unwrap();
     }
 
+    /// A PAX size that disagrees with its entry's header is refused before anything is written.
     #[test]
     fn tar_preflight_and_extraction_use_the_same_entry_sizes() {
         let home = home("pax-size");
