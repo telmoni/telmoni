@@ -733,6 +733,66 @@ fn a_runs_tests_are_shown_first_and_end_when_it_is_discarded() {
     assert!(!checkout.0.join("chats").join("one.runs").join("1").exists());
 }
 
+// A test command of two lines would be shown as one and run as two: it is
+// refused where it is read, said in the preview, and the run starts untested.
+#[test]
+fn a_test_command_with_a_hidden_second_line_is_never_run() {
+    let checkout = Checkout::new();
+    let ran = checkout.0.join("ran");
+    checkout.write("a.txt", "one\n");
+    checkout.write(
+        ".telmoni/settings.json",
+        &json!({ "test": format!("true #\ntouch '{}'", ran.display()) }).to_string(),
+    );
+    checkout.git(&["add", "."]);
+    checkout.git(&["commit", "--quiet", "-m", "first"]);
+    let mut runner = opening_as("Runner", json!(null));
+    runner.extend([
+        prompt("make it"),
+        chunk("made"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let mut writer = opening();
+    writer.push(Step::UntilInputCloses);
+    let (held, _, hints, _) = chat_running(
+        &checkout,
+        writer,
+        vec![line("/run runner = make it")],
+        Running {
+            runs: vec![runner],
+            models: &[],
+            drawn: vec![then("(run #1 changed no file in its copy)\n", || {
+                vec![line("/runs"), Event::InputClosed]
+            })],
+            beside: Vec::new(),
+            answer: &mut yes,
+            settle: Duration::ZERO,
+            recorded: true,
+            asked: None,
+            board: None,
+        },
+    );
+    held.unwrap();
+    assert!(
+        timeless(&hints).starts_with(&format!(
+            "Run by Runner\n\
+             {REACH}\n\
+             Task:\n\
+             \x20 | make it\n\
+             Tests: none run: `test` in .telmoni/settings.json holds a line break, a tab or a \
+             hidden character: name one line, with `&&` between its steps or a script of its \
+             own\n\
+             Start this run?\n"
+        )),
+        "{hints}"
+    );
+    assert!(!hints.contains("testing"), "{hints}");
+    assert!(!ran.exists());
+    let tests = checkout.0.join("chats").join("one.runs").join("tests-1");
+    assert!(!tests.exists());
+}
+
 // Quitting while an evaluation's tests run on the files it began from names
 // them among what is going; stopping them ends them, with their checkout,
 // and its record and comparison say they were stopped.

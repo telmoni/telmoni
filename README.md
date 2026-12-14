@@ -74,7 +74,7 @@ Telmoni runs Git as `/usr/bin/git`. Reviewers and checkers work in copies of you
 
 Use `/board` to see who is working or waiting for permission. `/runs` lists the run numbers. If a run times out, its worker stops and its clone stays available for inspection. For run 2, `/diff 2` lists the changed files and `/diff 2 <file>` shows a patch. Use `/keep 2` to preview and approve a merge into your working files, or `/discard 2` to delete its clone after confirmation. Keeping changes requires Git 2.38 or later.
 
-To test each run automatically, set the project’s test command in `.telmoni/settings.json`, for example `{"test": "cargo test"}` in a Rust project. Evaluations also test the starting files so you can compare each result with the baseline.
+To test each run automatically, set the project’s test command in `.telmoni/settings.json`, for example `{"test": "cargo test"}` in a Rust project. The command is one line: join steps with `&&` or put them in a script. Evaluations also test the starting files so you can compare each result with the baseline.
 
 Two workflows also start from the shell. Both ask for approval at an interactive terminal.
 

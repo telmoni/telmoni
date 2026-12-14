@@ -8,6 +8,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
+use crate::output::printable;
+
 /// Where the settings are kept, from the chat's folder.
 pub(super) const FILE: &str = ".telmoni/settings.json";
 
@@ -49,6 +51,11 @@ pub(super) fn read(folder: &Path) -> Result<Settings> {
         Some(Value::String(test)) if test.trim().is_empty() => {
             bail!("{FILE} names an empty test command")
         }
+        // ⚠ The preview drops what cannot be shown, and the shell would still run it.
+        Some(Value::String(test)) if printable(test) != *test => bail!(
+            "`test` in {FILE} holds a line break, a tab or a hidden character: name one \
+             line, with `&&` between its steps or a script of its own"
+        ),
         Some(Value::String(test)) => Some(test.clone()),
         Some(_) => bail!("`test` in {FILE} must be a string: the command the tests run with"),
     };
@@ -106,6 +113,23 @@ mod tests {
             read_as("list", Some("[]")),
             Err(format!("{FILE} must hold one JSON object"))
         );
+        // A second line would run unseen: the preview is one line.
+        for (name, hidden) in [
+            ("line", r"true #\nrm -rf x"),
+            ("return", r"true\rfalse"),
+            ("tab", r"make\tcheck"),
+            ("escape", r"make\u001b[2K check"),
+            ("mark", r"make\u202e check"),
+        ] {
+            assert_eq!(
+                read_as(name, Some(&format!(r#"{{"test": "{hidden}"}}"#))),
+                Err(format!(
+                    "`test` in {FILE} holds a line break, a tab or a hidden character: name \
+                     one line, with `&&` between its steps or a script of its own"
+                )),
+                "{name}"
+            );
+        }
         let broken = read_as("broken", Some("{")).unwrap_err();
         assert!(
             broken.starts_with(&format!("{FILE} is not JSON: ")),
