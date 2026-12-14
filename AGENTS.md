@@ -21,10 +21,11 @@ Rust binary over a library. Read [ARCHITECTURE.md](ARCHITECTURE.md) before chang
 ## Contracts
 
 - Before editing `src/auth/`, `src/client.rs` or `src/commands/`, read `../telmoni-server/crates/` files `web/src/app/{cli.rs,_console/device.rs}`, `auth/src/service.rs` and `web-tests/tests/routes.rs`. Report mismatches. Propose missing routes first.
-- Support headless use. One login per config directory, no profiles or default endpoint. Tokens come only from RFC 8628 sign-in. Open browsers only on Enter at a terminal. Only `agent registry` and `agent install <ID>` fetch outside the deployment. Follow [command scope](ARCHITECTURE.md#commands-and-their-lanes) and [file permissions](ARCHITECTURE.md#data).
+- Support headless use. One login per config directory, no profiles. The default endpoint comes last, after the flag, environment, config and saved login. Tokens come only from RFC 8628 sign-in. Open browsers only on Enter at a terminal. Only `agent registry` and `agent install <ID>` fetch outside the deployment. Follow [command scope](ARCHITECTURE.md#commands-and-their-lanes) and [file permissions](ARCHITECTURE.md#data).
 - Agents retain user access. Reviewers and checkers get copies, runs get clones. Require approval for `/undo`, `/redo` and `/keep`.
 - The pinned ACP SDK owns connections, sessions, IDs and envelopes. Use SDK types both ways. Stand-ins must follow the protocol. Keep routing separate from typed `Incoming`. Reserve raw JSON for opaque fields like `rawInput` and `_meta`. Use `same` only for identical wire formats.
 - Read environment and stdin in `main.rs`. See [exceptions](ARCHITECTURE.md#configuration) for clap, terminal editing, temporary directories and libraries. Only debug builds read dotenv files.
+- For [full-screen chat](ARCHITECTURE.md#full-screen-chat), keep terminal control in `src/terminal/`, drawing in `src/ui/` and approvals in `src/chat/`.
 - stdout carries results. Use stderr or tracing for diagnostics. Never expose session tokens or device codes. Handwrite `Debug` for secrets. Keep real personal data out of reviews, logs and commits.
 - Pre-launch, change commands, flags and file formats directly. No migrations, deprecated aliases or shims. Comments explain why in one line, two for docs. Shorten edited blocks.
 

@@ -18,7 +18,7 @@ use crate::transport::{Transport, loggable_url};
 #[derive(Debug, Args)]
 pub struct LoginArgs {
     /// Deployment base URL without credentials, query or fragment.
-    /// Required unless TELMONI_ENDPOINT, config or a saved login supplies it.
+    /// Else TELMONI_ENDPOINT, config, a saved login's, then the default.
     #[arg(long, env = "TELMONI_ENDPOINT", hide_env_values = true)]
     pub endpoint: Option<String>,
 }

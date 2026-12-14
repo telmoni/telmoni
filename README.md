@@ -94,7 +94,7 @@ telmoni eval "Add a retry limit" --models codex,opencode
 
 ## Optional workspaces
 
-If your team runs a Telmoni server, you can also use the CLI to see and select a workspace. Replace the example URL with your deployment’s base URL. Open the address printed by `login` in a browser and confirm the code. The browser can be on another machine.
+If your team runs a Telmoni server, you can also use the CLI to see and select a workspace. Replace the example URL with your deployment’s base URL, or leave `--endpoint` out to sign in at the default deployment. Open the address printed by `login` in a browser and confirm the code. The browser can be on another machine.
 
 ```sh
 telmoni login --endpoint https://telmoni.example.com

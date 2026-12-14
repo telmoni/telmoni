@@ -58,7 +58,7 @@ impl Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 #[value(rename_all = "snake_case")]
 pub enum ConfigKey {
-    /// The deployment `login` signs in at when no flag or `TELMONI_ENDPOINT` names one.
+    /// The deployment `login` signs in at when no flag or `TELMONI_ENDPOINT` names one; else the default.
     Endpoint,
     /// The output format (unread today).
     OutputFormat,
@@ -95,9 +95,8 @@ fn normalize_endpoint_url(value: &str) -> Result<Option<String>, &'static str> {
 
 /// The endpoint a command that holds no stored credentials talks to, in
 /// precedence order: the `--endpoint` flag, then `TELMONI_ENDPOINT` (read by
-/// `main` and passed in as `env_value`), then the config file. There is no
-/// default, so with none of them set this is an error naming them. Pure, so
-/// it is testable; the environment is read only at the command entry point.
+/// `main` and passed in as `env_value`), then the config file, then
+/// [`DEFAULT_ENDPOINT`]. Pure, so it is testable.
 pub fn resolve_endpoint(
     flag: Option<&str>,
     env_value: Option<&str>,
@@ -121,6 +120,7 @@ pub fn resolve_endpoint_or_saved(
         (env_value, "TELMONI_ENDPOINT"),
         (config.endpoint.as_deref(), "the configuration file"),
         (saved, "the saved session"),
+        (Some(DEFAULT_ENDPOINT), "the default"),
     ] {
         if let Some(value) = value
             && let Some(endpoint) = normalize_endpoint_url(value)
@@ -130,8 +130,12 @@ pub fn resolve_endpoint_or_saved(
             return Ok(endpoint);
         }
     }
-    bail!(NO_ENDPOINT)
+    bail!("the default endpoint is blank")
 }
+
+/// Where `login` signs in when nothing names a deployment. ⚠ The owner's
+/// local server until the release, which the release workflow refuses.
+pub const DEFAULT_ENDPOINT: &str = "http://localhost:3001";
 
 /// A login must keep an absolute base URL safe to append lane paths to.
 pub(crate) fn saved_endpoint(value: &str) -> Result<String, &'static str> {
@@ -167,11 +171,6 @@ const HOLDS_CREDENTIALS: &str = "has a user or password in it, which the platfor
 /// Why an endpoint that does not parse is refused, unquoted.
 const NOT_A_URL: &str = "is not a URL with an HTTP or HTTPS host, such as \
     https://telmoni.example.com";
-
-/// What a command that needs an endpoint says when none is set.
-const NO_ENDPOINT: &str = "no Telmoni endpoint set: name your deployment's URL with \
-    `telmoni login --endpoint <URL>`, TELMONI_ENDPOINT=<URL> or \
-    `telmoni config set endpoint <URL>`";
 
 /// Loads the configuration file at `path`; a missing one is the default.
 pub fn load_config(path: &Path) -> Result<Config> {

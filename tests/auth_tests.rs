@@ -356,8 +356,10 @@ fn test_endpoint_precedence() {
         resolve_endpoint(None, None, &config).unwrap(),
         "https://from-config.example"
     );
-    let unset = resolve_endpoint(None, Some(""), &Config::default()).unwrap_err();
-    assert!(unset.to_string().contains("TELMONI_ENDPOINT"), "{unset}");
+    assert_eq!(
+        resolve_endpoint(None, Some(""), &Config::default()).unwrap(),
+        telmoni::config::DEFAULT_ENDPOINT
+    );
     assert_eq!(
         resolve_endpoint(Some("api.example.com/"), None, &Config::default()).unwrap(),
         "https://api.example.com"
@@ -695,6 +697,38 @@ async fn log_in(transport: &impl Transport, store: &CredentialsStore) -> anyhow:
         |_| {},
     )
     .await
+}
+
+// With nothing naming a deployment, login signs in at the default one.
+#[tokio::test]
+async fn login_with_no_endpoint_named_signs_in_at_the_default() {
+    use telmoni::config::DEFAULT_ENDPOINT;
+
+    let store = temp_store();
+    let transport = MockTransport::new();
+    transport.push_answer(200, DEVICE);
+    transport.push_answer(200, TOKEN);
+    transport.push_answer(200, ME);
+    telmoni::commands::login::execute(
+        telmoni::commands::login::LoginArgs { endpoint: None },
+        &transport,
+        &store,
+        &telmoni::config::Config::default(),
+        None,
+        |_| std::future::ready(()),
+        |_| {},
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(store.load().unwrap().endpoint, DEFAULT_ENDPOINT);
+    let requests = transport.requests.lock().unwrap();
+    assert!(
+        requests
+            .iter()
+            .all(|sent| sent.url.starts_with(DEFAULT_ENDPOINT)),
+        "{requests:?}"
+    );
 }
 
 /// A wait between polls that is counted in `slept`, not slept.

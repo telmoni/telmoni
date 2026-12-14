@@ -444,9 +444,10 @@ Every input the CLI reads, and which wins. The environment is read once, in `mai
 1. `--endpoint`;
 2. `TELMONI_ENDPOINT`;
 3. `config.json`'s `endpoint`;
-4. for `login` alone, the saved session's, so signing in again needs none named (`resolve_endpoint_or_saved`).
+4. for `login` alone, the saved session's, so signing in again needs none named (`resolve_endpoint_or_saved`);
+5. the default, `DEFAULT_ENDPOINT` in `config.rs`.
 
-There is no default, so with none of them `login` fails, naming the three, and a signed-out `status` prints no endpoint line. Each is trimmed of spaces and trailing slashes, and one without a scheme takes `http://` for a loopback host and `https://` for any other; a blank one is skipped.
+So `login` with none named signs in at the default, and a signed-out `status` names it. ⚠ Until the first release the default is the owner's local server, `http://localhost:3001`; the release workflow refuses a default on this machine. Each is trimmed of spaces and trailing slashes, and one without a scheme takes `http://` for a loopback host and `https://` for any other; a blank one is skipped.
 
 A deployment base URL has an HTTP or HTTPS scheme (case-insensitive), a host, and optionally a port and path prefix. A username, password, query or fragment makes it unusable as a base for CLI routes. The CLI names the source of an invalid endpoint without quoting its value. `config set endpoint` validates the value before saving it.
 
@@ -675,7 +676,7 @@ It proves what `main.rs` reads and where its files land:
 - the signed-out `status` and its exit 4;
 - the configuration file, and the environment over it;
 - `.env` read in a debug build alone;
-- `login` without an endpoint;
+- `login` taking no key flag (`auth_tests` holds `login` with no endpoint named signing in at the default, against its mock: the binary suite never runs it, since it would call the default deployment);
 - `-v` logging to stderr, without a secret;
 - a planted session read, kept through a failed request, and deleted by `logout`;
 - a login per `TELMONI_CONFIG_DIR`;
@@ -731,12 +732,29 @@ On a Mac the binary's suite reads and writes Keychain items named for its sandbo
 
 None of this is built. In the order planned:
 
+- **[Full-screen chat](#full-screen-chat)** will use one screen for the conversation, draft, questions and board.
 - **One question to two agents, and a check that starts by itself:** both agents' answers shown against the same question; and a check begun as a turn that changed files ends, which calls the person only when the two agents still disagree.
 - **Evaluation by kind of work:** a kind for each task evaluated, and the record read back as which agent or model was kept for which kind, to suggest one for the next task of that kind; past tasks run again as a set; and a judge of the developer's own, run read-only or reached at an endpoint they name, scoring results with their makers hidden.
 - **Memories through a tool server:** today a folder's memories are given to each session as it opens, and only the developer saves them. Next a tool server handed to each session searches and reads them and takes an agent's proposal for the developer's yes; memories kept for every folder, for paths within a project, or for one agent or model; and duplicates merged, contradictions held back and memories naming a file that has gone marked.
 - **The record as a tool:** today an agent in the chat is told the record's path and may read the file, and an agent on a run, which is not told of it, is sent the folder's memories and its task alone. Next a tool server lists, searches and reads a chat's turns, for both.
 - **A change of agents tied to the files:** the journal of a change does not name the snapshot it was made at yet, so a reopened chat cannot say what the files were then.
 - **Unattended use:** every session starts with a person confirming a code, so a CI job cannot sign in on its own. A sign-in for machines is the platform's to design first.
+
+### Full-screen chat
+
+Today [the line editor](src/editor.rs) uses rustyline. Only [the board](#the-board) takes the whole screen. Build the new interface in Rust on the existing Unix dependency `nix`. This lets us change input and drawing independently of a toolkit’s release schedule. We own compatibility testing on Linux and macOS.
+
+Build and test each part before connecting the next.
+
+| Order | Responsibility | How to verify it |
+|---|---|---|
+| 1. Terminal control | `main.rs` supplies input and environment settings to `src/terminal/mod.rs`. `input.rs` decodes keys and bracketed paste, `events.rs` delivers resize and signal events, and `guard.rs` restores terminal modes. | Extend `OnATerminal` in [the CLI tests](tests/cli_tests/main.rs). Split a paste across reads, resize, suspend and resume. Check restoration after normal exit, errors, panic, SIGTERM and SIGHUP. |
+| 2. Drawing | In `src/ui/`, `buffer.rs` stores cells, `layout.rs` measures and wraps text, and `render.rs` writes changed cells. Use [the output filters](src/output.rs) before layout. Only the renderer emits drawing commands. | Compare incremental updates with a fresh frame after streaming and resize. Cover wide characters, tiny screens, untrusted escape sequences and failed writes. |
+| 3. Chat | `src/ui/mod.rs` coordinates `draft.rs`, `conversation.rs` and `questions.rs`. Keep editing and scrolling local. Send completed actions through the existing [chat event channel](src/chat/types.rs). `src/chat/` owns agents, records and approvals. | Drive the line and full-screen interfaces with the same stand-in. Compare records and verify that a redraw, a paste or a stale key cannot approve an action. |
+
+Start the 400 ms approval delay when the first frame showing a question flushes successfully. Accept only input received after that delay for that question. Restart the delay if the question changes or returns after being hidden.
+
+Keep [line chat](#output-and-exit-codes) when any standard stream is redirected or `TERM` is `dumb`, `cons25` or `emacs`. Preserve its output bytes and exit codes. Keep `telmoni acp` on its own protocol stream.
 
 ## Decisions
 
@@ -749,7 +767,7 @@ None of this is built. In the order planned:
 | **A session refusal is terminal** | On operations requiring a live session, a 401 triggers removal of the matching local token. | A platform answering 401 by mistake can require the person to sign in again. |
 | **A replaced session is ended** | A second `login` would otherwise leave the first session valid, unseen, until it expires | — |
 | **One base URL, the deployment's own** | One address to configure, the one its console is at: the web app answers `/cli/v1` itself | One deployment at a time, the one the saved session or the environment names |
-| **No default endpoint** | A deployment is whoever runs it, so a CLI nobody configured calls nothing rather than a domain the project may not keep | The first `login` names its deployment with `--endpoint`, `TELMONI_ENDPOINT` or `config set endpoint` |
+| **A default endpoint, used last** | Most people sign in to one deployment and should not have to type its address; a flag, `TELMONI_ENDPOINT`, `config set endpoint` and a saved session each come before it, so a self-hosted server is one setting away | `login` with nothing named calls the default deployment, and only `login` does: no other command contacts it without a saved session |
 | **The login in the macOS Keychain on a Mac, else a `0600` file** | The Keychain encrypts it and asks before another program reads it; a container, a CI runner or a locked Keychain over SSH has none to ask, so the file, written atomically, stands in | On Linux, whoever can read the person's files can read the token; a Mac may ask again after the binary is replaced |
 | **Keychain dialogs only when stderr is a terminal** | A dialog no one answers never returns, and a macOS CI runner has a screen with no one at it; at a terminal a person answers the unlock, or the dialog a replaced binary needs to read the item | Without a terminal, a dialog the Keychain would need is a refusal: the login goes to the file, and one a replaced binary would have to ask for reads as signed out |
 | **A workspace chosen by its ID, in the configuration file** | A person can belong to many workspaces, and the console's own paths name each by its ID | One chosen at a time |

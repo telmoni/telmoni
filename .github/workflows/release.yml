@@ -64,6 +64,14 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Refuse a default endpoint on this machine
+        run: |
+          if ! grep -q '^pub const DEFAULT_ENDPOINT: &str = "https://' src/config.rs ||
+            grep -Eq '^pub const DEFAULT_ENDPOINT: &str = "https://(localhost|127\.|\[::1\])' src/config.rs; then
+            echo "::error::DEFAULT_ENDPOINT in src/config.rs must be the deployment's HTTPS address before a release"
+            exit 1
+          fi
+
       - name: Read the version, and ask crates.io and GitHub for it
         id: plan
         env:
