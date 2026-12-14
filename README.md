@@ -9,6 +9,8 @@ Telmoni starts the agents you already use through the Agent Client Protocol (ACP
 
 ## Install
 
+Telmoni supports x86_64 Linux. Native macOS builds and tests are deferred.
+
 To build from this repository, install a C compiler, a linker and [rustup](https://rustup.rs). The repository selects the Rust toolchain it needs.
 
 ```sh

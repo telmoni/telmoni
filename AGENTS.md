@@ -40,3 +40,4 @@ Rust binary over a library. Read [ARCHITECTURE.md](ARCHITECTURE.md) before chang
 - Recheck the full README, architecture and help after behavior changes. Flag stale server pages in `crates/web/src/app/docs.rs` and `docs/article.rs`.
 - Document the release in `Cargo.toml`. Agents reuse existing sign-ins. Never favor keys over subscriptions.
 - Each ACP version owns its `mod.rs` and SDK-specific code. Keep probe orchestration, process groups and review workspaces in `src/acp/shared/`.
+- Build and test on Linux. Defer macOS builds and tests until the final platform review. Never assume access to a Mac or claim unverified support.

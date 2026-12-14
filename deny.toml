@@ -1,7 +1,7 @@
 # cargo-deny config: the supply-chain gate (`cargo deny check`, run by CI and `cargo xtask ci`).
 # Keep the dependency tree light, license-clean, and advisory-free. See https://embarkstudios.github.io/cargo-deny/
 
-# The two targets this project builds for.
+# Keep auditing macOS dependencies while native builds and tests are deferred.
 [graph]
 targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
 

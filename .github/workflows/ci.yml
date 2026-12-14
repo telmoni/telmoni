@@ -26,8 +26,6 @@ jobs:
         include:
           - name: linux-x86_64
             os: ubuntu-24.04
-          - name: macos-aarch64
-            os: macos-15
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:

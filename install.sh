@@ -57,15 +57,15 @@ OS="$(uname -s)"
 ARCH="$(uname -m)"
 
 case "$OS" in
-    Darwin) OS="macos" ;;
+    Darwin) error "macOS support is pending native build and test verification. The installer supports x86_64 Linux." ;;
     Linux)  OS="linux" ;;
-    *)      error "Unsupported operating system: $OS. Telmoni CLI supports macOS and Linux." ;;
+    *)      error "Unsupported operating system: $OS. The installer supports x86_64 Linux." ;;
 esac
 
 case "$ARCH" in
     x86_64|amd64)   ARCH="x86_64" ;;
     arm64|aarch64)  ARCH="aarch64" ;;
-    *)              error "Unsupported CPU architecture: $ARCH. Telmoni CLI supports x86_64 and arm64/aarch64." ;;
+    *)              error "Unsupported CPU architecture: $ARCH. The installer supports x86_64 Linux." ;;
 esac
 
 TARGET="${OS}-${ARCH}"
@@ -73,8 +73,6 @@ TARGET="${OS}-${ARCH}"
 # Target compatibility matrix
 case "$TARGET" in
     linux-x86_64)  ;;
-    macos-aarch64) error "macOS builds are not published yet. Build from source: cargo install --locked telmoni" ;;
-    macos-x86_64)  error "Intel macOS (x86_64) is not a prebuilt target. Build from source: cargo install --locked telmoni" ;;
     linux-aarch64) error "Linux ARM64 is not a prebuilt target yet. Build from source: cargo install --locked telmoni" ;;
     *)             error "Unsupported target platform: $TARGET" ;;
 esac

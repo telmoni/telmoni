@@ -4,11 +4,7 @@
 # assets `install.sh` downloads from `releases/download/<tag>/` (the latest
 # release unless `TELMONI_VERSION` picks one).
 #
-# One host, x86_64 Linux. The macOS archive waits until it can be hardened and
-# signed: the Keychain trusts the binary that saved a login, so an unsigned one
-# would ask at every upgrade, and one without the hardened runtime lets another
-# library load into the binary it trusts. A Mac builds from source until then,
-# and CI's gate still tests on one.
+# macOS distribution requires native verification, hardening and signing for Keychain trust.
 #
 # Started by hand alone, from main (the Actions tab, or `gh workflow run
 # release.yml --ref main`): a push releases nothing, so no run waits on an
