@@ -9,18 +9,17 @@ const LAB: &str = "0192f3a1-7c2e-7b4d-9a61-3c5e8f0d2f05";
 /// The transport's refusal of plain HTTP to another host, before any socket.
 const CLEARTEXT_REFUSED: &str = "refusing to send credentials over unencrypted HTTP";
 
-// Signed out, status prints the endpoint it would sign in against, the
-// default when none is set, on stdout and the refusal on stderr, and exits 4;
-// with --json stdout stays empty. TELMONI_ENDPOINT is read, and a blank one
-// is no value.
+// Signed out, status prints the endpoint it would sign in against, when one
+// is set, on stdout and the refusal on stderr, and exits 4; the default is
+// never named, and with --json stdout stays empty. TELMONI_ENDPOINT is read,
+// and a blank one is no value.
 #[test]
 fn signed_out_status_names_the_endpoint() {
     let sandbox = Sandbox::new();
 
-    let default = format!("Endpoint: {}\n", telmoni::config::DEFAULT_ENDPOINT);
     let out = sandbox.run(&["status"], &[]);
     assert_eq!(out.status.code(), Some(4));
-    assert_eq!(stdout(&out), default);
+    assert_eq!(stdout(&out), "");
     assert!(stderr(&out).contains("Not signed in"), "{}", stderr(&out));
 
     let out = sandbox.run(&["status"], &[("TELMONI_ENDPOINT", "localhost:3000")]);
@@ -28,7 +27,7 @@ fn signed_out_status_names_the_endpoint() {
 
     let out = sandbox.run(&["status"], &[("TELMONI_ENDPOINT", "  ")]);
     assert_eq!(out.status.code(), Some(4));
-    assert_eq!(stdout(&out), default);
+    assert_eq!(stdout(&out), "");
 
     let out = sandbox.run(&["whoami", "--json"], &[]);
     assert_eq!(out.status.code(), Some(4));
@@ -151,10 +150,7 @@ fn configuration_file_through_the_binary() {
         "{}",
         stderr(&out)
     );
-    assert_eq!(
-        stdout(&out),
-        format!("Endpoint: {}\n", telmoni::config::DEFAULT_ENDPOINT)
-    );
+    assert_eq!(stdout(&out), "");
     let out = sandbox.run(&["config", "list"], &[]);
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stderr(&out).matches("parsing config file").count(), 1);
@@ -187,9 +183,9 @@ fn dotenv_only_in_a_debug_build() {
     assert_eq!(out.status.code(), Some(4));
     assert!(stderr(&out).contains("Not signed in"));
     let read = if cfg!(debug_assertions) {
-        "Endpoint: https://dotenv.example\n".to_owned()
+        "Endpoint: https://dotenv.example\n"
     } else {
-        format!("Endpoint: {}\n", telmoni::config::DEFAULT_ENDPOINT)
+        ""
     };
     assert_eq!(stdout(&out), read);
 

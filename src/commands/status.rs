@@ -7,7 +7,7 @@ use serde_json::json;
 use crate::auth::storage::{CredentialsStore, NotSignedIn};
 use crate::client::{self, Person};
 use crate::commands::or_session_ended;
-use crate::config::{Config, resolve_endpoint};
+use crate::config::{Config, named_endpoint};
 use crate::output::printable;
 use crate::transport::{Transport, loggable_url};
 
@@ -30,9 +30,10 @@ pub async fn execute(
 ) -> Result<()> {
     let Some(saved) = store.load() else {
         // A script that asked for JSON reads stdout as JSON: it gets that or
-        // nothing, and the refusal on stderr.
+        // nothing, and the refusal on stderr. The default is never named:
+        // signed out with nothing set, stdout is empty.
         if !args.json
-            && let Ok(endpoint) = resolve_endpoint(None, endpoint_env.as_deref(), config)
+            && let Ok(Some(endpoint)) = named_endpoint(None, endpoint_env.as_deref(), config, None)
         {
             say!("Endpoint: {}", loggable_url(&endpoint));
         }

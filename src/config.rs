@@ -113,24 +113,43 @@ pub fn resolve_endpoint_or_saved(
     config: &Config,
     saved: Option<&str>,
 ) -> Result<String> {
+    if let Some(endpoint) = named_endpoint(flag, env_value, config, saved)? {
+        return Ok(endpoint);
+    }
+    first_endpoint(&[(Some(DEFAULT_ENDPOINT), "the default")])?
+        .context("the default endpoint is blank")
+}
+
+/// The endpoint the flag, `TELMONI_ENDPOINT`, the config file or `saved`
+/// names, in that order; none where none does, as the default is not named.
+pub fn named_endpoint(
+    flag: Option<&str>,
+    env_value: Option<&str>,
+    config: &Config,
+    saved: Option<&str>,
+) -> Result<Option<String>> {
     // clap fills `--endpoint` from `TELMONI_ENDPOINT` too, so the first
     // source cannot tell the two apart.
-    for (value, source) in [
+    first_endpoint(&[
         (flag, "--endpoint or TELMONI_ENDPOINT"),
         (env_value, "TELMONI_ENDPOINT"),
         (config.endpoint.as_deref(), "the configuration file"),
         (saved, "the saved session"),
-        (Some(DEFAULT_ENDPOINT), "the default"),
-    ] {
+    ])
+}
+
+/// The first of `sources` that holds an endpoint, logged with its source.
+fn first_endpoint(sources: &[(Option<&str>, &str)]) -> Result<Option<String>> {
+    for &(value, source) in sources {
         if let Some(value) = value
             && let Some(endpoint) = normalize_endpoint_url(value)
                 .map_err(|why| anyhow!("the endpoint from {source} {why}"))?
         {
             debug!(endpoint = %loggable_url(&endpoint), source, "endpoint");
-            return Ok(endpoint);
+            return Ok(Some(endpoint));
         }
     }
-    bail!("the default endpoint is blank")
+    Ok(None)
 }
 
 /// Where `login` signs in when nothing names a deployment. ⚠ The owner's

@@ -445,9 +445,9 @@ Every input the CLI reads, and which wins. The environment is read once, in `mai
 2. `TELMONI_ENDPOINT`;
 3. `config.json`'s `endpoint`;
 4. for `login` alone, the saved session's, so signing in again needs none named (`resolve_endpoint_or_saved`);
-5. the default, `DEFAULT_ENDPOINT` in `config.rs`.
+5. for `login` alone, the default, `DEFAULT_ENDPOINT` in `config.rs`.
 
-So `login` with none named signs in at the default, and a signed-out `status` names it. ⚠ Until the first release the default is the owner's local server, `http://localhost:3001`; the release workflow refuses a default on this machine. Each is trimmed of spaces and trailing slashes, and one without a scheme takes `http://` for a loopback host and `https://` for any other; a blank one is skipped.
+So `login` with none named signs in at the default. A signed-out `status` names only an endpoint that is set (`named_endpoint`), so with none set its stdout is empty, as the core's CLI check expects. ⚠ Until the first release the default is the owner's local server, `http://localhost:3001`; the release workflow refuses a default on this machine. Each is trimmed of spaces and trailing slashes, and one without a scheme takes `http://` for a loopback host and `https://` for any other; a blank one is skipped.
 
 A deployment base URL has an HTTP or HTTPS scheme (case-insensitive), a host, and optionally a port and path prefix. A username, password, query or fragment makes it unusable as a base for CLI routes. The CLI names the source of an invalid endpoint without quoting its value. `config set endpoint` validates the value before saving it.
 
