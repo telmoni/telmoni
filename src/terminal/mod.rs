@@ -79,15 +79,6 @@ pub(crate) fn in_front(terminal: BorrowedFd<'_>) -> bool {
     nix::unistd::tcgetpgrp(terminal).is_ok_and(|group| group == nix::unistd::getpgrp())
 }
 
-/// Whether another process group is in front of `terminal`, the process's own.
-fn behind(terminal: BorrowedFd<'_>) -> bool {
-    nix::unistd::tcgetpgrp(terminal).is_ok_and(|group| group != nix::unistd::getpgrp())
-}
-
-fn timed_out(what: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::TimedOut, what)
-}
-
 /// What `main.rs` found of the process's streams and environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Facts {
@@ -132,11 +123,10 @@ pub(crate) fn screen(facts: Facts, streams: [BorrowedFd<'_>; 3]) -> Result<Size,
 }
 
 /// The terminal the screen took, with the thread reading its keys. Dropped,
-/// as by a panic, it is given back once the reader has paused, a read at most.
+/// as by a panic, it stops reads before restoring the shell’s settings.
 pub(crate) struct Taken {
-    // ⚠ First, so it is given back before the paused reader is told to stop.
     guard: Guard<Bounded>,
-    /// None once it failed to pause in time and was told to stop.
+    /// Taken out once the reader is stopped.
     reader: Option<Reader>,
     terminal: OwnedFd,
 }
@@ -150,17 +140,34 @@ impl Taken {
         events: &Sender<Event>,
         _signals: &Signals,
     ) -> io::Result<Self> {
-        if behind(terminal) {
-            return Err(io::Error::other("another job is in front of the terminal"));
+        if !in_front(terminal) {
+            return Err(io::Error::other("the terminal is not in the foreground"));
         }
-        // All that can fail without the terminal comes before it is changed.
-        let (read, kept) = (
-            terminal.try_clone_to_owned()?,
-            terminal.try_clone_to_owned()?,
-        );
+        Self::start(terminal, modes, events, Guard::take)
+    }
+
+    // A detached test PTY has no foreground group.
+    #[cfg(test)]
+    fn take_for_test(
+        terminal: BorrowedFd<'_>,
+        modes: Modes,
+        events: &Sender<Event>,
+        _signals: &Signals,
+    ) -> io::Result<Self> {
+        Self::start(terminal, modes, events, Guard::take_for_test)
+    }
+
+    fn start(
+        terminal: BorrowedFd<'_>,
+        modes: Modes,
+        events: &Sender<Event>,
+        take: fn(BorrowedFd<'_>, Bounded, Modes) -> io::Result<Guard<Bounded>>,
+    ) -> io::Result<Self> {
+        let kept = terminal.try_clone_to_owned()?;
+        let read = events::open(terminal, std::fs::OpenOptions::new().read(true))?;
         let out = Bounded::open(terminal, BOUND)?;
-        let guard = Guard::take(terminal, out, modes)?;
-        let reader = Reader::start(read, events.clone())?;
+        let guard = take(terminal, out, modes)?;
+        let reader = Reader::start(read.into(), events.clone())?;
         Ok(Self {
             guard,
             reader: Some(reader),
@@ -195,25 +202,18 @@ impl Taken {
     /// Gives the terminal back for a while, its keys no longer read, as
     /// [`Taken::resume`] can take it again.
     pub(crate) fn give_back(&mut self) -> io::Result<()> {
-        let paused = self
-            .reader
-            .as_ref()
-            .is_none_or(|reader| reader.pause(BOUND));
-        if !paused {
-            // Dropped, it is told to stop: it must not read the shell's lines.
-            self.reader = None;
+        if let Some(reader) = &self.reader {
+            reader.pause();
         }
-        let released = self.guard.release();
-        if !paused {
-            return Err(timed_out("the terminal's reader did not pause"));
-        }
-        released
+        self.guard.release()
     }
 
     /// Takes the terminal again unless another job is in front: whether it
     /// did. Measure and redraw after, as the shell may have drawn over it.
     pub(crate) fn resume(&mut self) -> io::Result<bool> {
-        if behind(self.terminal.as_fd()) {
+        if !in_front(self.terminal.as_fd()) {
+            // SIGCONT can also follow a stop imposed without cleanup.
+            self.give_back()?;
             return Ok(false);
         }
         let Some(reader) = &self.reader else {
@@ -230,7 +230,10 @@ impl Taken {
         let stopped = self.reader.take().is_none_or(|reader| reader.stop(BOUND));
         self.guard.release()?;
         if !stopped {
-            return Err(timed_out("the terminal's reader did not stop"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the terminal's reader did not stop",
+            ));
         }
         Ok(())
     }
@@ -240,7 +243,7 @@ impl Drop for Taken {
     fn drop(&mut self) {
         // ⚠ A reader not yet paused could start a read once the shell's mode is back.
         if let Some(reader) = &self.reader {
-            reader.pause(BOUND);
+            reader.pause();
         }
     }
 }

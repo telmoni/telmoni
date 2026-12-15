@@ -2,10 +2,10 @@
 //! program ends: returned, failed partway, or unwound by a panic.
 
 use std::io::{self, Write};
-use std::os::fd::{BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 
 use nix::errno::Errno;
-use nix::sys::signal::{SigSet, SigmaskHow, Signal, pthread_sigmask};
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use nix::sys::termios::{self, FlushArg, SetArg, SpecialCharacterIndices, Termios};
 
 /// How long a read of the terminal waits for a key, in tenths of a second:
@@ -71,6 +71,7 @@ impl Modes {
 /// written to `out`. Dropped, it gives the terminal back.
 pub(crate) struct Guard<W: Write> {
     terminal: OwnedFd,
+    in_front: fn(BorrowedFd<'_>) -> bool,
     /// The settings found, kept until they are restored.
     saved: Option<Termios>,
     /// The modes turned on, or being turned on, kept until all are off.
@@ -83,26 +84,45 @@ impl<W: Write> Guard<W> {
     /// Takes `terminal`, writing its modes to `out`. A step that fails
     /// gives back what the steps before it took.
     pub(crate) fn take(terminal: BorrowedFd<'_>, out: W, modes: Modes) -> io::Result<Self> {
+        Self::with_foreground(terminal, out, modes, super::in_front)
+    }
+
+    // The test runner's PTYs are outside its controlling session.
+    #[cfg(test)]
+    pub(crate) fn take_for_test(
+        terminal: BorrowedFd<'_>,
+        out: W,
+        modes: Modes,
+    ) -> io::Result<Self> {
+        Self::with_foreground(terminal, out, modes, |_| true)
+    }
+
+    fn with_foreground(
+        terminal: BorrowedFd<'_>,
+        out: W,
+        modes: Modes,
+        in_front: fn(BorrowedFd<'_>) -> bool,
+    ) -> io::Result<Self> {
         let mut guard = Self {
             terminal: terminal.try_clone_to_owned()?,
+            in_front,
             saved: None,
             on: Vec::new(),
             modes,
             out,
         };
-        guard.acquire()?;
+        guard.acquire(false)?;
         Ok(guard)
     }
 
     /// Takes the terminal again after `release`, its settings saved afresh
     /// as the shell may have changed them, and what was typed meanwhile dropped.
     pub(crate) fn reacquire(&mut self) -> io::Result<()> {
+        // An extra SIGCONT can arrive with the reader still running.
         if self.taken() {
-            return Ok(());
+            return self.require_front();
         }
-        let acquired = self
-            .acquire()
-            .and_then(|()| Ok(termios::tcflush(&self.terminal, FlushArg::TCIFLUSH)?));
+        let acquired = self.acquire(true);
         if acquired.is_err() {
             let _ = self.release();
         }
@@ -132,7 +152,8 @@ impl<W: Write> Guard<W> {
                 Err(why) => note(&mut first, Err(why)),
             }
         }
-        drop(held);
+        // A mask failure must not prevent the other cleanup attempts.
+        drop(held?);
         first.map_or(Ok(()), Err)
     }
 
@@ -146,7 +167,18 @@ impl<W: Write> Guard<W> {
         &mut self.out
     }
 
-    fn acquire(&mut self) -> io::Result<()> {
+    fn require_front(&self) -> io::Result<()> {
+        if !(self.in_front)(self.terminal.as_fd()) {
+            return Err(io::Error::other(
+                "the process is not in front of the terminal",
+            ));
+        }
+        Ok(())
+    }
+
+    fn acquire(&mut self, retaking: bool) -> io::Result<()> {
+        // A foreground change can stop both display writes and tcflush.
+        let _held = Unstopped::hold()?;
         let saved = termios::tcgetattr(&self.terminal)?;
         let mut raw = saved.clone();
         termios::cfmakeraw(&mut raw);
@@ -158,16 +190,10 @@ impl<W: Write> Guard<W> {
         if let Some(wait) = chars.get_mut(SpecialCharacterIndices::VTIME as usize) {
             *wait = KEY_WAIT;
         }
-        // ⚠ Checked with SIGTTOU held, so a job put in front just now is not stopped.
-        let held = Unstopped::hold();
-        let group = nix::unistd::tcgetpgrp(&self.terminal);
-        if group.is_ok_and(|group| group != nix::unistd::getpgrp()) {
-            return Err(io::Error::other("another job is in front of the terminal"));
-        }
+        self.require_front()?;
         // Saved first: a change that fails partway is still undone.
         self.saved = Some(saved);
         set(&self.terminal, &raw)?;
-        drop(held);
         // A mode left on by a failed release is turned on again with the rest.
         self.on.clear();
         for mode in self.modes.listed() {
@@ -175,7 +201,12 @@ impl<W: Write> Guard<W> {
             self.on.push(mode);
             self.out.write_all(mode.on())?;
         }
-        self.out.flush()
+        self.out.flush()?;
+        if retaking {
+            self.require_front()?;
+            termios::tcflush(&self.terminal, FlushArg::TCIFLUSH)?;
+        }
+        self.require_front()
     }
 }
 
@@ -197,23 +228,19 @@ fn set(terminal: &OwnedFd, settings: &Termios) -> io::Result<()> {
 }
 
 /// SIGTTOU held off this thread, and let through again when dropped.
-struct Unstopped(Option<SigSet>);
+struct Unstopped(SigSet);
 
 impl Unstopped {
-    fn hold() -> Self {
+    fn hold() -> io::Result<Self> {
         let mut stop = SigSet::empty();
         stop.add(Signal::SIGTTOU);
-        let mut before = SigSet::empty();
-        let held = pthread_sigmask(SigmaskHow::SIG_BLOCK, Some(&stop), Some(&mut before));
-        Self(held.is_ok().then_some(before))
+        Ok(Self(stop.thread_swap_mask(SigmaskHow::SIG_BLOCK)?))
     }
 }
 
 impl Drop for Unstopped {
     fn drop(&mut self) {
-        if let Some(before) = self.0.take() {
-            let _ = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&before), None);
-        }
+        let _ = self.0.thread_set_mask();
     }
 }
 
@@ -229,10 +256,12 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use std::os::fd::AsFd;
-
     use super::*;
     use crate::terminal::tests::{Pty, same_settings};
+
+    fn stops_blocked() -> bool {
+        SigSet::thread_get_mask().unwrap().contains(Signal::SIGTTOU)
+    }
 
     /// A writer that fails at its `fails`th write or flush, counting from
     /// zero, and keeps what it was given.
@@ -245,6 +274,7 @@ mod tests {
 
     impl Failing {
         fn step(&self) -> io::Result<()> {
+            assert!(stops_blocked(), "SIGTTOU must stay blocked through flush");
             let mut steps = self.steps.borrow_mut();
             let this = *steps;
             *steps += 1;
@@ -278,11 +308,55 @@ mod tests {
     const GIVEN_BACK: &[u8] = b"\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l";
 
     #[test]
+    fn a_terminal_with_no_foreground_of_ours_is_left_alone() {
+        let pty = Pty::open();
+        let original = pty.settings();
+        let out = Failing::default();
+        assert!(nix::unistd::tcgetpgrp(&pty.slave).is_err());
+        assert!(Guard::take(pty.slave.as_fd(), out.clone(), ALL).is_err());
+        assert!(out.written.borrow().is_empty());
+        assert!(same_settings(&pty.settings(), &original));
+    }
+
+    // Simulate a foreground change just as raw mode starts.
+    fn until_raw(terminal: BorrowedFd<'_>) -> bool {
+        assert!(stops_blocked());
+        termios::tcgetattr(terminal)
+            .unwrap()
+            .local_flags
+            .contains(termios::LocalFlags::ICANON)
+    }
+
+    #[test]
+    fn losing_the_foreground_while_taking_or_retaking_undoes_the_modes() {
+        let pty = Pty::open();
+        let original = pty.settings();
+        let before = stops_blocked();
+        let out = Failing::default();
+        assert!(Guard::with_foreground(pty.slave.as_fd(), out.clone(), ALL, until_raw).is_err());
+        assert!(same_settings(&pty.settings(), &original));
+        assert_eq!(stops_blocked(), before);
+        assert_eq!(*out.written.borrow(), [TAKEN, GIVEN_BACK].concat());
+
+        let mut guard = Guard::take_for_test(pty.slave.as_fd(), out.clone(), ALL).unwrap();
+        guard.release().unwrap();
+        guard.in_front = until_raw;
+        assert!(guard.reacquire().is_err());
+        assert!(!guard.taken());
+        assert!(same_settings(&pty.settings(), &original));
+        assert_eq!(stops_blocked(), before);
+        assert_eq!(
+            *out.written.borrow(),
+            [TAKEN, GIVEN_BACK].concat().repeat(3)
+        );
+    }
+
+    #[test]
     fn a_terminal_taken_and_given_back_is_as_it_was() {
         let pty = Pty::open();
         let original = pty.settings();
         let out = Failing::default();
-        let mut guard = Guard::take(pty.slave.as_fd(), out.clone(), ALL).unwrap();
+        let mut guard = Guard::take_for_test(pty.slave.as_fd(), out.clone(), ALL).unwrap();
         assert!(guard.taken());
         let raw = pty.settings();
         assert!(!same_settings(&raw, &original));
@@ -336,7 +410,7 @@ mod tests {
                 fails: Some(fails),
                 ..Failing::default()
             };
-            assert!(Guard::take(pty.slave.as_fd(), out.clone(), ALL).is_err());
+            assert!(Guard::take_for_test(pty.slave.as_fd(), out.clone(), ALL).is_err());
             assert!(
                 same_settings(&pty.settings(), &original),
                 "failing at {fails}"
@@ -360,7 +434,7 @@ mod tests {
                 fails: Some(fails),
                 ..Failing::default()
             };
-            let mut guard = Guard::take(pty.slave.as_fd(), out.clone(), ALL).unwrap();
+            let mut guard = Guard::take_for_test(pty.slave.as_fd(), out.clone(), ALL).unwrap();
             let failed = guard.release().unwrap_err();
             assert_eq!(failed.to_string(), "injected");
             assert!(same_settings(&pty.settings(), &original));
@@ -378,24 +452,27 @@ mod tests {
         }
     }
 
-    // Retaking fails at its second write: the terminal is given back again.
+    // The first ten steps take and give back the terminal before retaking it.
     #[test]
     fn a_failure_while_retaking_gives_the_terminal_back() {
-        let pty = Pty::open();
-        let original = pty.settings();
-        let out = Failing {
-            fails: Some(11),
-            ..Failing::default()
-        };
-        let mut guard = Guard::take(pty.slave.as_fd(), out.clone(), ALL).unwrap();
-        guard.release().unwrap();
-        assert!(guard.reacquire().is_err());
-        assert!(!guard.taken());
-        assert!(same_settings(&pty.settings(), &original));
-        let mut expected = [TAKEN, GIVEN_BACK].concat();
-        expected.extend(sequences(&MODES[..2], true, Some(1)));
-        expected.extend(sequences(&MODES[..2], false, None));
-        assert_eq!(*out.written.borrow(), expected);
+        for step in 0..5 {
+            let pty = Pty::open();
+            let original = pty.settings();
+            let out = Failing {
+                fails: Some(10 + step),
+                ..Failing::default()
+            };
+            let mut guard = Guard::take_for_test(pty.slave.as_fd(), out.clone(), ALL).unwrap();
+            guard.release().unwrap();
+            assert_eq!(guard.reacquire().unwrap_err().to_string(), "injected");
+            assert!(!guard.taken());
+            assert!(same_settings(&pty.settings(), &original));
+            let mut expected = [TAKEN, GIVEN_BACK].concat();
+            let begun = &MODES[..(step + 1).min(4)];
+            expected.extend(sequences(begun, true, (step < 4).then_some(step)));
+            expected.extend(sequences(begun, false, None));
+            assert_eq!(*out.written.borrow(), expected, "retaking at {step}");
+        }
     }
 
     /// A writer that takes a byte at a time.
@@ -416,7 +493,7 @@ mod tests {
     fn a_writer_that_takes_part_of_a_write_is_given_the_rest() {
         let pty = Pty::open();
         let written = Rc::new(RefCell::new(Vec::new()));
-        drop(Guard::take(pty.slave.as_fd(), Trickle(Rc::clone(&written)), ALL).unwrap());
+        drop(Guard::take_for_test(pty.slave.as_fd(), Trickle(Rc::clone(&written)), ALL).unwrap());
         assert_eq!(*written.borrow(), [TAKEN, GIVEN_BACK].concat());
     }
 
@@ -424,7 +501,8 @@ mod tests {
     #[test]
     fn what_was_typed_while_given_back_is_dropped_on_retaking() {
         let mut pty = Pty::open();
-        let mut guard = Guard::take(pty.slave.as_fd(), io::sink(), Modes::default()).unwrap();
+        let mut guard =
+            Guard::take_for_test(pty.slave.as_fd(), io::sink(), Modes::default()).unwrap();
         guard.release().unwrap();
         pty.master.write_all(b"yes\r").unwrap();
         guard.reacquire().unwrap();
@@ -437,7 +515,7 @@ mod tests {
         let pty = Pty::open();
         let original = pty.settings();
         let out = Failing::default();
-        drop(Guard::take(pty.slave.as_fd(), out.clone(), Modes::default()).unwrap());
+        drop(Guard::take_for_test(pty.slave.as_fd(), out.clone(), Modes::default()).unwrap());
         assert!(out.written.borrow().is_empty());
         assert!(same_settings(&pty.settings(), &original));
     }

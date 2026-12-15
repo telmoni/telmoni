@@ -2,18 +2,19 @@
 //! each from a thread of its own that stops within a bound.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
-use std::thread::JoinHandle;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
 use nix::fcntl::OFlag;
-use nix::sys::signal::Signal;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::sys::signal::{SigSet, Signal};
 
 use super::input::{Decoder, ESC_WAIT, PASTE_MOST, Received};
 
@@ -58,93 +59,76 @@ impl Ending {
     }
 }
 
-/// How long stopping or pausing a thread waits for it.
+/// How long to wait for a thread to start or stop, or for a flush.
 pub(crate) const BOUND: Duration = Duration::from_secs(2);
 
-/// Reads that come back empty sooner than a read waits: the terminal has gone.
-const GONE_AFTER: usize = 3;
-
-/// What the reader is asked to do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Reading {
     Running,
-    /// Asked to pause: it does at its next read.
-    Pausing,
     Paused,
+    Resuming,
     Stopping,
 }
 
-type Shared = Arc<(Mutex<Reading>, Condvar)>;
-
-/// The thread reading the terminal. ⚠ Start it only on a terminal a guard
-/// took: it relies on the guard's timed read to notice a pause or a stop.
+/// Only the nonblocking read itself holds the lock. Waiting for input,
+/// decoding it and sending it must never hold up terminal restoration.
 pub(crate) struct Reader {
-    shared: Shared,
+    state: Arc<Mutex<Reading>>,
+    wake: UnixStream,
     ended: Receiver<()>,
-    thread: Option<JoinHandle<()>>,
 }
 
 impl Reader {
     pub(crate) fn start(terminal: OwnedFd, events: Sender<Event>) -> std::io::Result<Self> {
-        let shared: Shared = Arc::new((Mutex::new(Reading::Running), Condvar::new()));
+        let state = Arc::new(Mutex::new(Reading::Running));
         let (done, ended) = mpsc::channel();
-        let theirs = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
+        let (wake, control) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        let theirs = Arc::clone(&state);
+        std::thread::Builder::new()
             .name("terminal input".into())
             .spawn(move || {
-                let _done = Done(done);
-                read(&terminal, &theirs, &events);
+                let mut blocked = SigSet::empty();
+                // A foreground switch must not stop the job in raw mode.
+                blocked.add(Signal::SIGTTIN);
+                let result = blocked
+                    .thread_block()
+                    .and_then(|()| read(&terminal, &control, &theirs, &events));
+                if let Err(why) = result {
+                    let _ = events.send(Event::Failed(why.desc().to_owned()));
+                }
+                drop(terminal);
+                drop(events);
+                let _ = done.send(());
             })?;
-        Ok(Self {
-            shared,
-            ended,
-            thread: Some(thread),
-        })
+        Ok(Self { state, wake, ended })
     }
 
-    /// Stops reading until `resume`, as a read in the shell's mode waits for
-    /// a whole line. Whether it paused within `bound`.
-    pub(crate) fn pause(&self, bound: Duration) -> bool {
-        let (lock, changed) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if *state == Reading::Running {
-            *state = Reading::Pausing;
-        }
-        let deadline = Instant::now() + bound;
-        while *state == Reading::Pausing {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            (state, _) = changed
-                .wait_timeout(state, left)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        *state == Reading::Paused
+    /// Revokes even a read whose poll has returned but which has not started.
+    pub(crate) fn pause(&self) {
+        self.set(Reading::Paused);
     }
 
     pub(crate) fn resume(&self) {
-        self.set(Reading::Running);
+        self.set(Reading::Resuming);
     }
 
-    /// Stops the thread: whether it ended within `bound`. One that did not
-    /// is left to end at its next read.
-    pub(crate) fn stop(mut self, bound: Duration) -> bool {
+    /// Once stopped it cannot read again, even if the thread exits late.
+    pub(crate) fn stop(self, bound: Duration) -> bool {
         self.set(Reading::Stopping);
-        let ended = self.ended.recv_timeout(bound).is_ok();
-        if ended && let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        ended
+        self.ended.recv_timeout(bound).is_ok()
     }
 
     fn set(&self, wanted: Reading) {
-        let (lock, changed) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if *state != Reading::Stopping {
-            *state = wanted;
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state == Reading::Stopping || (wanted == Reading::Resuming && *state != Reading::Paused)
+        {
+            return;
         }
-        changed.notify_all();
+        *state = wanted;
+        drop(state);
+        // A full socket already has a wake pending.
+        let _ = (&self.wake).write_all(&[1]);
     }
 }
 
@@ -152,6 +136,23 @@ impl Drop for Reader {
     fn drop(&mut self) {
         self.set(Reading::Stopping);
     }
+}
+
+/// A private descriptor keeps nonblocking I/O off the shell's streams.
+pub(super) fn open(
+    terminal: BorrowedFd<'_>,
+    options: &mut std::fs::OpenOptions,
+) -> std::io::Result<File> {
+    let name = nix::unistd::ttyname(terminal)?;
+    let file = options
+        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
+        .open(name)?;
+    if !super::one_terminal(&[terminal, file.as_fd()]) {
+        return Err(std::io::Error::other(
+            "the terminal changed while opening it",
+        ));
+    }
+    Ok(file)
 }
 
 /// Ends a sequence a failed flush cut off, so the next is read from its start.
@@ -169,13 +170,14 @@ pub(crate) struct Bounded {
 }
 
 impl Bounded {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn with_bound(&mut self, bound: Duration) {
+        self.bound = bound;
+    }
+
     /// Opens `terminal` by its name to write to: fails where it has none.
     pub(crate) fn open(terminal: BorrowedFd<'_>, bound: Duration) -> std::io::Result<Self> {
-        let name = nix::unistd::ttyname(terminal)?;
-        let out = std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
-            .open(name)?;
+        let out = open(terminal, std::fs::OpenOptions::new().write(true))?;
         Ok(Self {
             out,
             kept: Vec::new(),
@@ -195,13 +197,16 @@ impl Write for Bounded {
         if self.kept.is_empty() {
             return Ok(());
         }
+        let deadline = Instant::now() + self.bound;
         let mut job = std::mem::take(&mut self.kept);
         if self.cut {
             job.insert(0, CANCEL);
         }
-        let deadline = Instant::now() + self.bound;
         let mut rest = job.as_slice();
         while !rest.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(stalled());
+            }
             let failed = match self.out.write(rest) {
                 Ok(0) => std::io::ErrorKind::WriteZero.into(),
                 Ok(written) => {
@@ -211,13 +216,8 @@ impl Write for Bounded {
                 }
                 Err(why) if why.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(why) if why.kind() == std::io::ErrorKind::WouldBlock => {
-                    if writable_by(&self.out, deadline)? {
-                        continue;
-                    }
-                    std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "the terminal stopped taking what is written to it",
-                    )
+                    writable_by(&self.out, deadline)?;
+                    continue;
                 }
                 Err(why) => why,
             };
@@ -228,110 +228,119 @@ impl Write for Bounded {
     }
 }
 
-/// Waits until `out` takes writes again, false once `deadline` passes first.
-/// A hang-up also wakes it, for the next write to report.
-fn writable_by(out: &File, deadline: Instant) -> std::io::Result<bool> {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+fn stalled() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::TimedOut,
+        "the terminal stopped taking what is written to it",
+    )
+}
+
+/// Waits for room without extending the deadline on a signal or a short write.
+fn writable_by(out: &File, deadline: Instant) -> std::io::Result<()> {
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Ok(false);
+            return Err(stalled());
         }
-        // Rounded up, so a wait under a millisecond does not spin.
-        let wait =
-            PollTimeout::try_from(left + Duration::from_micros(999)).unwrap_or(PollTimeout::MAX);
         let mut fds = [PollFd::new(out.as_fd(), PollFlags::POLLOUT)];
-        match poll(&mut fds, wait) {
-            Ok(0) | Err(Errno::EINTR) => {}
-            Ok(_) => return Ok(true),
+        match poll(&mut fds, timeout(left)) {
+            Ok(0) | Err(Errno::EINTR) => continue,
             Err(why) => return Err(why.into()),
+            Ok(_) => {}
+        }
+        let [fd] = fds;
+        let ready = fd.revents().unwrap_or_else(PollFlags::empty);
+        if ready.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL) {
+            return Err(std::io::ErrorKind::BrokenPipe.into());
+        }
+        if ready.contains(PollFlags::POLLOUT) {
+            return Ok(());
         }
     }
 }
 
-/// Says the thread has ended, however it ends.
-struct Done(Sender<()>);
-
-impl Drop for Done {
-    fn drop(&mut self) {
-        let _ = self.0.send(());
-    }
+/// Round up fractional milliseconds so the last wait cannot spin.
+fn timeout(left: Duration) -> PollTimeout {
+    PollTimeout::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(PollTimeout::MAX)
 }
 
-/// Reads keys until asked to stop or the terminal goes.
-fn read(terminal: &OwnedFd, shared: &Shared, events: &Sender<Event>) {
+/// Polling grants no right to read: pause and stop can intervene.
+fn read(
+    terminal: &OwnedFd,
+    mut control: &UnixStream,
+    state: &Mutex<Reading>,
+    events: &Sender<Event>,
+) -> nix::Result<()> {
     let mut decoder = Decoder::new(ESC_WAIT, PASTE_MOST);
     let mut buffer = [0_u8; 1024];
-    let mut quick = 0;
+    let mut paused = false;
     loop {
-        match wait_to_read(shared) {
-            Waited::Stop => return,
-            // Half a key or a paste from before the pause is not joined after it.
-            Waited::Paused => decoder = Decoder::new(ESC_WAIT, PASTE_MOST),
-            Waited::No => {}
+        let mut fds = [
+            PollFd::new(control.as_fd(), PollFlags::POLLIN),
+            PollFd::new(terminal.as_fd(), PollFlags::POLLIN),
+        ];
+        let wait = if paused {
+            None
+        } else {
+            decoder
+                .deadline()
+                .map(|end| timeout(end.saturating_duration_since(Instant::now())))
+        };
+        let watch = if paused {
+            let [wake, _] = &mut fds;
+            std::slice::from_mut(wake)
+        } else {
+            fds.as_mut_slice()
+        };
+        match poll(watch, wait) {
+            Ok(_) => {}
+            Err(Errno::EINTR) => continue,
+            Err(why) => return Err(why),
         }
-        let began = Instant::now();
-        let read = nix::unistd::read(terminal.as_fd(), &mut buffer);
-        // Timed once read: a read may have waited most of an Esc's deadline.
-        let at = Instant::now();
-        let received = match read {
-            Ok(0) => {
-                // A read that returns at once with nothing has no terminal left.
-                quick = if at.duration_since(began) < Duration::from_millis(50) {
-                    quick + 1
-                } else {
-                    0
-                };
-                if quick >= GONE_AFTER {
-                    let _ = send_all(events, decoder.closed(at));
-                    let _ = events.send(Event::Closed);
-                    return;
+        let [wake, input] = fds;
+        if wake.any().unwrap_or(false) {
+            match control.read(&mut [0; 64]) {
+                Ok(0) => return Ok(()),
+                Err(why) if why.kind() == std::io::ErrorKind::Interrupted => continue,
+                _ => {}
+            }
+        }
+        let mut current = state.lock().unwrap_or_else(PoisonError::into_inner);
+        match *current {
+            Reading::Stopping => return Ok(()),
+            Reading::Paused => {
+                paused = true;
+                continue;
+            }
+            Reading::Resuming => {
+                *current = Reading::Running;
+                drop(current);
+                paused = false;
+                if !send_all(events, decoder.paused(Instant::now())) {
+                    return Ok(());
                 }
-                Vec::new()
+                continue;
             }
-            Ok(read) => {
-                quick = 0;
-                decoder.feed(buffer.get(..read).unwrap_or_default(), at)
-            }
-            Err(Errno::EINTR | Errno::EAGAIN) => Vec::new(),
-            Err(Errno::EIO) => {
+            Reading::Running => {}
+        }
+        let got = input
+            .any()
+            .unwrap_or(false)
+            .then(|| nix::unistd::read(terminal, &mut buffer));
+        let at = Instant::now();
+        drop(current);
+        let received = match got {
+            None | Some(Err(Errno::EINTR | Errno::EAGAIN)) => decoder.waited(at),
+            Some(Ok(0) | Err(Errno::EIO)) => {
                 let _ = send_all(events, decoder.closed(at));
                 let _ = events.send(Event::Closed);
-                return;
+                return Ok(());
             }
-            Err(why) => {
-                let _ = events.send(Event::Failed(why.desc().to_owned()));
-                return;
-            }
+            Some(Ok(n)) => decoder.feed(buffer.get(..n).unwrap_or_default(), at),
+            Some(Err(why)) => return Err(why),
         };
-        if !send_all(events, received) || !send_all(events, decoder.waited(at)) {
-            return;
-        }
-    }
-}
-
-/// Whether the reader waited before its next read.
-enum Waited {
-    No,
-    Paused,
-    Stop,
-}
-
-/// Waits while the reader is paused.
-fn wait_to_read(shared: &Shared) -> Waited {
-    let (lock, changed) = &**shared;
-    let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut waited = Waited::No;
-    loop {
-        match *state {
-            Reading::Running => return waited,
-            Reading::Stopping => return Waited::Stop,
-            Reading::Pausing | Reading::Paused => {
-                *state = Reading::Paused;
-                waited = Waited::Paused;
-                changed.notify_all();
-                state = changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-            }
+        if !send_all(events, received) {
+            return Ok(());
         }
     }
 }
@@ -454,12 +463,17 @@ async fn wait_for_signals(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
 
     use super::*;
     use crate::terminal::guard::{Guard, Modes};
     use crate::terminal::input::{Held, Input, Key, ctrl};
     use crate::terminal::tests::{Pty, same_settings};
+
+    fn start_reader(pty: &Pty) -> (Reader, Receiver<Event>) {
+        let (send, events) = mpsc::channel();
+        let input = open(pty.slave.as_fd(), std::fs::OpenOptions::new().read(true)).unwrap();
+        (Reader::start(input.into(), send).unwrap(), events)
+    }
 
     fn next_input(events: &Receiver<Event>) -> Input {
         match events.recv_timeout(Duration::from_secs(8)).unwrap() {
@@ -471,9 +485,9 @@ mod tests {
     #[test]
     fn keys_are_read_and_a_paused_reader_reads_none() {
         let mut pty = Pty::open();
-        let guard = Guard::take(pty.slave.as_fd(), std::io::sink(), Modes::default()).unwrap();
-        let (send, events) = mpsc::channel();
-        let reader = Reader::start(pty.slave.try_clone().unwrap().into(), send).unwrap();
+        let guard =
+            Guard::take_for_test(pty.slave.as_fd(), std::io::sink(), Modes::default()).unwrap();
+        let (reader, events) = start_reader(&pty);
 
         pty.master.write_all(b"a\x03\x1b[A").unwrap();
         assert_eq!(
@@ -483,7 +497,7 @@ mod tests {
         assert_eq!(next_input(&events), ctrl('c'));
         assert_eq!(next_input(&events), Input::Key(Key::Up, Held::default()));
 
-        assert!(reader.pause(BOUND));
+        reader.pause();
         pty.master.write_all(b"b").unwrap();
         reader.resume();
         assert_eq!(
@@ -496,7 +510,7 @@ mod tests {
         assert_eq!(next_input(&events), Input::Key(Key::Esc, Held::default()));
 
         // Paused until stopped, it read nothing: what was typed is still there.
-        assert!(reader.pause(BOUND));
+        reader.pause();
         pty.master.write_all(b"c").unwrap();
         assert!(reader.stop(BOUND));
         assert!(events.try_iter().next().is_none());
@@ -508,34 +522,52 @@ mod tests {
 
     // Half a sequence from before a pause is not joined with keys after it.
     #[test]
-    fn a_pause_forgets_half_a_sequence() {
-        let mut pty = Pty::open();
-        let guard = Guard::take(pty.slave.as_fd(), std::io::sink(), Modes::default()).unwrap();
+    fn a_pause_refuses_the_rest_of_a_paste() {
+        let (pipe, mut writer) = std::io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&pipe, true).unwrap();
         let (send, events) = mpsc::channel();
-        let reader = Reader::start(pty.slave.try_clone().unwrap().into(), send).unwrap();
-        // Once `a` is read, so is the paste's opening written with it.
-        pty.master.write_all(b"a\x1b[200~half").unwrap();
+        // Queue one small write before the reader starts so it reads the whole opener.
+        writer.write_all(b"a\x1b[200~half").unwrap();
+        let reader = Reader::start(pipe.into(), send).unwrap();
         assert_eq!(
             next_input(&events),
             Input::Key(Key::Char('a'), Held::default())
         );
-        assert!(reader.pause(BOUND));
-        pty.master.write_all(b"y").unwrap();
+        reader.pause();
+        writer.write_all(b"yes\r\x1b[201~\x03").unwrap();
         reader.resume();
+        assert_eq!(next_input(&events), Input::Lost);
+        assert_eq!(next_input(&events), ctrl('c'));
+        assert!(reader.stop(BOUND));
+    }
+
+    #[test]
+    fn an_idle_pipe_stays_open_until_eof() {
+        let (pipe, mut writer) = std::io::pipe().unwrap();
+        rustix::io::ioctl_fionbio(&pipe, true).unwrap();
+        let (send, events) = mpsc::channel();
+        let reader = Reader::start(pipe.into(), send).unwrap();
         assert_eq!(
-            next_input(&events),
-            Input::Key(Key::Char('y'), Held::default())
+            events.recv_timeout(ESC_WAIT * 2),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        writer.write_all(b"\x03").unwrap();
+        assert_eq!(next_input(&events), ctrl('c'));
+        drop(writer);
+        assert_eq!(events.recv_timeout(BOUND), Ok(Event::Closed));
+        assert_eq!(
+            events.recv_timeout(BOUND),
+            Err(mpsc::RecvTimeoutError::Disconnected)
         );
         assert!(reader.stop(BOUND));
-        drop(guard);
     }
 
     #[test]
     fn a_terminal_that_goes_closes_the_reader() {
         let mut pty = Pty::open();
-        let guard = Guard::take(pty.slave.as_fd(), std::io::sink(), Modes::default()).unwrap();
-        let (send, events) = mpsc::channel();
-        let reader = Reader::start(pty.slave.try_clone().unwrap().into(), send).unwrap();
+        let guard =
+            Guard::take_for_test(pty.slave.as_fd(), std::io::sink(), Modes::default()).unwrap();
+        let (reader, events) = start_reader(&pty);
         pty.hang_up();
         loop {
             match events.recv_timeout(Duration::from_secs(8)).unwrap() {
@@ -546,6 +578,25 @@ mod tests {
         }
         assert!(reader.stop(BOUND));
         drop(guard);
+    }
+
+    // A read that fails but for a hang-up is said once, and the reader ends.
+    #[test]
+    fn a_read_that_fails_is_said_and_ends_the_reader() {
+        let (reading, writing) = std::io::pipe().unwrap();
+        drop(reading);
+        let (send, events) = mpsc::channel();
+        let reader = Reader::start(OwnedFd::from(writing), send).unwrap();
+        assert_eq!(
+            events.recv_timeout(Duration::from_secs(8)),
+            Ok(Event::Failed(Errno::EBADF.desc().to_owned()))
+        );
+        assert_eq!(
+            events.recv_timeout(BOUND),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        assert!(reader.stop(BOUND));
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     }
 
     const ALL: Modes = Modes {
@@ -559,42 +610,70 @@ mod tests {
     // A stalled flush times out, nothing is written late, and a cut frame is cancelled.
     #[test]
     fn a_terminal_that_stops_reading_fails_a_flush_within_its_bound() {
-        let pty = Pty::open();
+        let mut pty = Pty::open();
         let original = pty.settings();
         let bound = Duration::from_millis(200);
         let out = Bounded::open(pty.slave.as_fd(), bound).unwrap();
-        let mut guard = Guard::take(pty.slave.as_fd(), out, ALL).unwrap();
+        let mut guard = Guard::take_for_test(pty.slave.as_fd(), out, ALL).unwrap();
         let began = Instant::now();
         guard.out().write_all(&vec![b'x'; 1 << 20]).unwrap();
         let failed = guard.out().flush().unwrap_err();
         assert_eq!(failed.kind(), std::io::ErrorKind::TimedOut);
-        assert!(began.elapsed() < BOUND, "{:?}", began.elapsed());
+        assert!(began.elapsed() < bound * 2, "{:?}", began.elapsed());
         // The pty may free a little room meanwhile, so giving back may fit.
         if let Err(why) = guard.release() {
             assert_eq!(why.kind(), std::io::ErrorKind::TimedOut);
         }
         assert!(same_settings(&pty.settings(), &original));
 
-        let mut emulator = pty.master.try_clone().unwrap();
-        let (send, read) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = [0_u8; 4096];
-            while let Ok(n) = emulator.read(&mut bytes) {
-                if n == 0 || send.send(bytes[..n].to_vec()).is_err() {
-                    return;
-                }
-            }
-        });
+        let deadline = Instant::now() + BOUND;
+        let mut seen = pty.read_by(deadline).unwrap();
         guard.release().unwrap();
-        let mut seen = Vec::new();
         let ending = [&[CANCEL][..], GIVEN_BACK].concat();
         while !seen.ends_with(&ending) {
-            seen.extend(read.recv_timeout(Duration::from_secs(8)).unwrap());
+            seen.extend(pty.read_by(deadline).unwrap());
         }
-        // Only the start of the stalled frame was written: the rest was dropped.
         assert!(seen.len() < 1 << 20, "{}", seen.len());
         drop(guard);
-        assert!(read.recv_timeout(Duration::from_millis(300)).is_err());
+        let late = pty.read_by(Instant::now() + Duration::from_millis(300));
+        assert_eq!(late.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn a_full_pipe_times_out_and_a_hang_up_fails_the_wait() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let out = File::from(OwnedFd::from(writer));
+        rustix::io::ioctl_fionbio(&out, true).unwrap();
+        let mut writer = Bounded {
+            out,
+            kept: Vec::new(),
+            bound: Duration::from_millis(50),
+            cut: false,
+        };
+        writer.write_all(&vec![b'x'; 1 << 22]).unwrap();
+        assert_eq!(
+            writer.flush().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert!(writer.cut);
+        drop(reader);
+        let error = writable_by(&writer.out, Instant::now() + BOUND).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+    }
+
+    #[test]
+    fn an_expired_flush_does_not_write_even_when_ready() {
+        let mut pty = Pty::open();
+        let mut out = Bounded::open(pty.slave.as_fd(), Duration::ZERO).unwrap();
+        out.write_all(b"late").unwrap();
+        assert_eq!(
+            out.flush().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        out.bound = BOUND;
+        out.write_all(b"new").unwrap();
+        out.flush().unwrap();
+        assert_eq!(pty.read_by(Instant::now() + BOUND).unwrap(), b"new");
     }
 
     #[test]
@@ -605,8 +684,11 @@ mod tests {
         out.write_all(b"two").unwrap();
         out.flush().unwrap();
         out.flush().unwrap();
-        let mut read = [0_u8; 7];
-        pty.master.read_exact(&mut read).unwrap();
-        assert_eq!(&read, b"one two");
+        let deadline = Instant::now() + BOUND;
+        let mut read = Vec::new();
+        while read.len() < 7 {
+            read.extend(pty.read_by(deadline).unwrap());
+        }
+        assert_eq!(read, b"one two");
     }
 }

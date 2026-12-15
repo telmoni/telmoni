@@ -303,6 +303,23 @@ async fn command(cmd: Cmd, here: &Here<'_>) -> anyhow::Result<i32> {
     Ok(status)
 }
 
+fn editable(term: Option<&str>) -> bool {
+    !term.is_some_and(|term| {
+        ["dumb", "cons25", "emacs"]
+            .iter()
+            .any(|name| term.eq_ignore_ascii_case(name))
+    })
+}
+
+#[test]
+fn unsuitable_terminals_keep_line_input() {
+    for term in ["dumb", "CONS25", "Emacs"] {
+        assert!(!editable(Some(term)));
+    }
+    assert!(editable(None));
+    assert!(editable(Some("xterm-256color")));
+}
+
 /// A chat in the working directory, its lines read from standard input on a
 /// thread of their own so the agent is drawn while the person types.
 fn chat_here(
@@ -318,11 +335,7 @@ fn chat_here(
     let edit = cfg!(unix)
         && at_terminal
         && std::io::stdout().is_terminal()
-        && !env_var("TERM").is_some_and(|term| {
-            ["dumb", "cons25", "emacs"]
-                .iter()
-                .any(|name| term.eq_ignore_ascii_case(name))
-        });
+        && editable(env_var("TERM").as_deref());
     if let Opened::Begun(line) = &opened {
         if !edit {
             anyhow::bail!(

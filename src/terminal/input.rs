@@ -67,11 +67,9 @@ pub(crate) enum Input {
     Unknown,
     /// A byte that begins no UTF-8 character, dropped.
     Invalid,
-    /// A sequence unfinished or broken off. What follows may be its rest, so
-    /// all but Ctrl-C is dropped until input is quiet: [`Input::Regained`].
+    /// A broken sequence may continue after any delay. Only Ctrl-C is
+    /// accepted for the rest of this input stream.
     Lost,
-    /// Input was quiet for [`QUIET`] after [`Input::Lost`]: keys are read again.
-    Regained,
 }
 
 /// An input, with when the reader got its first byte.
@@ -90,9 +88,6 @@ pub(crate) const PASTE_MOST: usize = 1 << 20;
 /// The longest escape sequence read.
 const SEQUENCE_MOST: usize = 64;
 
-/// How long input is quiet before keys are read again after a lost sequence.
-pub(crate) const QUIET: Duration = Duration::from_secs(1);
-
 const CTRL_C: u8 = 0x03;
 
 const ESC: u8 = 0x1b;
@@ -104,10 +99,16 @@ pub(crate) struct Decoder {
     /// When the first pending byte was read.
     since: Option<Instant>,
     paste: Option<Paste>,
-    /// While a sequence is lost, when input will have been quiet long enough.
-    lost: Option<Instant>,
+    framing: Framing,
     esc_wait: Duration,
     paste_most: usize,
+}
+
+enum Framing {
+    Ready,
+    /// A lone Esc was delivered, but a late sequence may follow it.
+    AfterEsc(Instant),
+    Lost,
 }
 
 /// A bracketed paste begun and not yet ended.
@@ -133,7 +134,7 @@ impl Decoder {
             pending: Vec::new(),
             since: None,
             paste: None,
-            lost: None,
+            framing: Framing::Ready,
             esc_wait,
             paste_most,
         }
@@ -143,8 +144,17 @@ impl Decoder {
     pub(crate) fn feed(&mut self, bytes: &[u8], at: Instant) -> Vec<Received> {
         // What waited past its deadline is settled before more can join it.
         let mut out = self.waited(at);
-        if self.lost.is_some() {
-            self.lose(bytes, at, &mut out);
+        let Some(first) = bytes.first() else {
+            return out;
+        };
+        if let Framing::AfterEsc(esc) = self.framing {
+            self.framing = Framing::Ready;
+            if matches!(first, b'[' | b'O') {
+                out.push(self.lose(esc));
+            }
+        }
+        if matches!(self.framing, Framing::Lost) {
+            interrupts(bytes, at, &mut out);
             return out;
         }
         if self.pending.is_empty() {
@@ -155,12 +165,8 @@ impl Decoder {
         out
     }
 
-    /// When a pending Esc stops waiting for the rest of a sequence, or when
-    /// input after a lost one will have been quiet long enough.
+    /// When a pending Esc stops waiting for the rest of a sequence.
     pub(crate) fn deadline(&self) -> Option<Instant> {
-        if self.lost.is_some() {
-            return self.lost;
-        }
         if self.paste.is_some() || self.pending.first() != Some(&ESC) {
             return None;
         }
@@ -170,30 +176,32 @@ impl Decoder {
     /// What pending bytes are once their deadline has passed at `now`.
     pub(crate) fn waited(&mut self, now: Instant) -> Vec<Received> {
         let mut out = Vec::new();
-        // Each is settled as of its own deadline, however late `now` is.
-        while let Some(deadline) = self.deadline().filter(|deadline| *deadline <= now) {
-            if self.lost.take().is_some() {
-                out.push(Received {
-                    input: Input::Regained,
-                    at: now,
-                });
-            } else {
-                self.drain(deadline, true, &mut out);
-            }
+        if self.deadline().is_some_and(|deadline| deadline <= now) {
+            self.drain(now, true, &mut out);
         }
         out
     }
 
-    /// Drops `bytes` while a sequence is lost, all but a Ctrl-C: an
-    /// interrupt only ever stops something, so it is never held back.
-    fn lose(&mut self, bytes: &[u8], at: Instant, out: &mut Vec<Received>) {
-        for _ in bytes.iter().filter(|&&byte| byte == CTRL_C) {
-            out.push(Received {
-                input: Input::Key(Key::Char('c'), Held::CTRL),
-                at,
-            });
+    /// A pause can discard a delimiter, leaving the rest of a paste or key
+    /// indistinguishable from typing.
+    pub(crate) fn paused(&mut self, at: Instant) -> Vec<Received> {
+        let first = match (self.paste.take(), &self.framing) {
+            (Some(paste), _) => paste.at,
+            // Retaking can discard just the bytes that would identify a late opener.
+            (_, Framing::AfterEsc(esc)) => *esc,
+            _ if !self.pending.is_empty() => self.since.unwrap_or(at),
+            _ => return Vec::new(),
+        };
+        self.pending.clear();
+        vec![self.lose(first)]
+    }
+
+    fn lose(&mut self, at: Instant) -> Received {
+        self.framing = Framing::Lost;
+        Received {
+            input: Input::Lost,
+            at,
         }
-        self.lost = Some(at + QUIET);
     }
 
     /// What is left once the input has ended: a paste never ended is
@@ -229,21 +237,22 @@ impl Decoder {
                 if !self.pasted(out) {
                     return;
                 }
+                self.since = Some(at);
                 continue;
             }
             let first = self.since.unwrap_or(at);
             let used = match parse(&self.pending, waited) {
                 Parsed::More => return,
                 Parsed::Done(Input::Lost, _) => {
-                    out.push(Received {
-                        input: Input::Lost,
-                        at: first,
-                    });
-                    let dropped = std::mem::take(&mut self.pending);
-                    self.lose(&dropped, at, out);
+                    out.push(self.lose(first));
+                    interrupts(&self.pending, at, out);
+                    self.pending.clear();
                     return;
                 }
                 Parsed::Done(input, used) => {
+                    if waited && matches!(input, Input::Key(Key::Esc, _)) {
+                        self.framing = Framing::AfterEsc(first);
+                    }
                     out.push(Received { input, at: first });
                     used
                 }
@@ -288,6 +297,15 @@ impl Decoder {
         });
         self.paste = None;
         true
+    }
+}
+
+fn interrupts(bytes: &[u8], at: Instant, out: &mut Vec<Received>) {
+    for _ in bytes.iter().filter(|&&byte| byte == CTRL_C) {
+        out.push(Received {
+            input: Input::Key(Key::Char('c'), Held::CTRL),
+            at,
+        });
     }
 }
 
@@ -339,6 +357,8 @@ fn plain(bytes: &[u8], held: Held) -> Parsed {
     match first {
         b'\r' => Parsed::Done(Input::Key(Key::Enter, held), 1),
         b'\t' => Parsed::Done(Input::Key(Key::Tab, held), 1),
+        // Standalone eight-bit CSI and SS3 can introduce a sequence too.
+        0x9b | 0x8f => Parsed::Done(Input::Lost, bytes.len()),
         0x7f | 0x08 => Parsed::Done(Input::Key(Key::Backspace, held), 1),
         0x00 => ctrl(b' '),
         0x01..=0x1a => ctrl(b'a' + first - 1),
@@ -393,10 +413,17 @@ fn escape(bytes: &[u8], waited: bool) -> Parsed {
     }
 }
 
-/// A control sequence, `ESC [` then parameters, intermediates and a final
-/// byte.
+/// A control sequence must end before any following byte counts as typing.
 fn csi(bytes: &[u8], waited: bool) -> Parsed {
     let body = bytes.get(2..).unwrap_or_default();
+    // A broken paste opener can still be followed by the entire paste.
+    if let [b'2', b'0', b'0', end, ..] = body {
+        return if *end == b'~' {
+            Parsed::PasteStart(6)
+        } else {
+            Parsed::Done(Input::Lost, bytes.len())
+        };
+    }
     for (at, &byte) in body.iter().enumerate() {
         if at + 3 > SEQUENCE_MOST {
             return Parsed::Done(Input::Lost, bytes.len());
@@ -405,6 +432,9 @@ fn csi(bytes: &[u8], waited: bool) -> Parsed {
             0x20..=0x3f => {}
             // A mouse report in the old form: three bytes follow, not keys.
             b'M' if at == 0 => {
+                if body.iter().skip(1).take(3).any(|byte| *byte < 0x20) {
+                    return Parsed::Done(Input::Lost, bytes.len());
+                }
                 return match body.len() {
                     4.. => Parsed::Done(Input::Unknown, 6),
                     _ if waited => Parsed::Done(Input::Lost, bytes.len()),
@@ -413,21 +443,11 @@ fn csi(bytes: &[u8], waited: bool) -> Parsed {
             }
             0x40..=0x7e => {
                 let parameters = body.get(..at).unwrap_or_default();
-                if parameters == b"200" && byte == b'~' {
-                    return Parsed::PasteStart(at + 3);
-                }
                 return Parsed::Done(csi_key(parameters, byte), at + 3);
             }
             // A sequence broken off: the byte that broke it is no key either.
             _ => return Parsed::Done(Input::Lost, bytes.len()),
         }
-    }
-    if body.is_empty() && waited {
-        let alt = Held {
-            alt: true,
-            ..Held::default()
-        };
-        return Parsed::Done(Input::Key(Key::Char('['), alt), 2);
     }
     if waited || bytes.len() >= SEQUENCE_MOST {
         return Parsed::Done(Input::Lost, bytes.len());
@@ -455,6 +475,10 @@ fn csi_key(parameters: &[u8], last: u8) -> Input {
             Err(_) => return Input::Unknown,
         },
     };
+    // A noncanonical paste opener, for example one with leading zeroes.
+    if number == 200 {
+        return Input::Lost;
+    }
     let held = match fields.next() {
         None => Held::default(),
         Some(field) => match field.parse::<u16>() {
@@ -501,13 +525,7 @@ fn function(number: u16) -> Key {
 /// `ESC O` and one byte: the keys a terminal in application mode sends.
 fn ss3(bytes: &[u8], waited: bool) -> Parsed {
     let key = match bytes.get(2) {
-        None if waited => {
-            let alt = Held {
-                alt: true,
-                ..Held::default()
-            };
-            return Parsed::Done(Input::Key(Key::Char('O'), alt), 2);
-        }
+        None if waited => return Parsed::Done(Input::Lost, bytes.len()),
         None => return Parsed::More,
         Some(b'A') => Key::Up,
         Some(b'B') => Key::Down,
@@ -519,7 +537,8 @@ fn ss3(bytes: &[u8], waited: bool) -> Parsed {
         Some(b'Q') => Key::F(2),
         Some(b'R') => Key::F(3),
         Some(b'S') => Key::F(4),
-        Some(_) => return Parsed::Done(Input::Unknown, 3),
+        Some(0x40..=0x7e) => return Parsed::Done(Input::Unknown, 3),
+        Some(_) => return Parsed::Done(Input::Lost, bytes.len()),
     };
     Parsed::Done(Input::Key(key, Held::default()), 3)
 }
@@ -740,52 +759,132 @@ mod tests {
         );
     }
 
-    // The rest of a sequence that comes late is dropped, never read as typing.
     #[test]
-    fn a_sequence_unfinished_by_its_deadline_is_lost_until_input_is_quiet() {
+    fn neither_silence_nor_an_interrupt_restores_lost_framing() {
         let mut decoder = decoder();
         let start = Instant::now();
         assert!(decoder.feed(b"\x1b[20", start).is_empty());
         let late = start + ESC_WAIT;
         assert_eq!(inputs(decoder.waited(late)), vec![Input::Lost]);
-        assert_eq!(decoder.deadline(), Some(late + QUIET));
-        // The rest of a paste's opening, its text and an Enter: none is a key.
-        assert!(decoder.feed(b"0~one\ryes\r\x1b[201~", late).is_empty());
-        let later = late + QUIET / 2;
-        assert_eq!(inputs(decoder.feed(b"y\x03\r", later)), vec![ctrl('c')]);
-        assert!(decoder.waited(later + QUIET / 2).is_empty());
-        let quiet = later + QUIET;
-        assert_eq!(
-            decoder.waited(quiet),
-            vec![Received {
-                input: Input::Regained,
-                at: quiet,
-            }]
-        );
         assert_eq!(decoder.deadline(), None);
-        assert_eq!(inputs(decoder.feed(b"y", quiet)), vec![char_key('y')]);
-
-        // Quiet long enough by the time more arrives, that is read as keys.
-        let mut again = self::decoder();
-        assert!(again.feed(b"\x1b[1;5", start).is_empty());
+        assert!(decoder.feed(b"0~one\ryes\r\x1b[201~", late).is_empty());
+        let later = late + Duration::from_secs(60);
+        assert!(decoder.waited(later).is_empty());
         assert_eq!(
-            inputs(again.feed(b"a", late + QUIET)),
-            vec![Input::Lost, Input::Regained, char_key('a')]
+            inputs(decoder.feed(b"y\x03\r\x03yes\r", later)),
+            vec![ctrl('c'), ctrl('c')]
         );
-        assert!(again.closed(late + QUIET).is_empty());
+        assert!(decoder.paused(later).is_empty());
+        assert!(decoder.feed(b"/keep 1\ryes\r", later).is_empty());
+        assert!(decoder.closed(later).is_empty());
     }
 
     #[test]
-    fn an_escape_with_one_byte_after_it_is_that_key_with_alt_once_waited_for() {
-        for (bytes, key) in [(b"\x1b[", '['), (b"\x1bO", 'O')] {
-            let mut decoder = decoder();
-            let start = Instant::now();
-            assert!(decoder.feed(bytes, start).is_empty());
-            assert_eq!(
-                inputs(decoder.waited(start + ESC_WAIT)),
-                vec![held(Key::Char(key), false, true, false)]
-            );
+    fn every_delayed_prefix_of_a_paste_or_arrow_blocks_its_tail() {
+        let start = Instant::now();
+        for sequence in [b"\x1b[200~".as_slice(), b"\x1bOA", b"\x1b[1;5A"] {
+            for split in 1..sequence.len() {
+                let (head, rest) = sequence.split_at(split);
+                let tail = [rest, b"/keep 1\ryes\r\x1b[201~\x03"].concat();
+                for advance in [false, true] {
+                    let mut decoder = decoder();
+                    assert!(decoder.feed(head, start).is_empty());
+                    let mut got = Vec::new();
+                    if advance {
+                        got.extend(decoder.waited(start + ESC_WAIT));
+                    }
+                    let late = start + Duration::from_secs(10);
+                    got.extend(decoder.feed(&tail, late));
+                    let mut expected = Vec::new();
+                    if split == 1 {
+                        expected.push(Received {
+                            input: key(Key::Esc),
+                            at: start,
+                        });
+                    }
+                    expected.push(Received {
+                        input: Input::Lost,
+                        at: start,
+                    });
+                    expected.push(Received {
+                        input: ctrl('c'),
+                        at: late,
+                    });
+                    assert_eq!(got, expected, "after {head:?}, advanced {advance}");
+                    assert!(decoder.closed(late).is_empty());
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_broken_sequence_cannot_hide_a_paste_opener() {
+        for prefix in [b"\x1bO".as_slice(), b"\x1b[1;", b"\x1b[M", b"\x1b[M !"] {
+            let bytes = [prefix, b"\x1b[200~yes\r\x1b[201~\x03"].concat();
+            for split in 0..=bytes.len() {
+                let (before, after) = bytes.split_at(split);
+                let mut decoder = decoder();
+                let now = Instant::now();
+                let mut got = decoder.feed(before, now);
+                got.extend(decoder.feed(after, now));
+                assert_eq!(
+                    inputs(got),
+                    vec![Input::Lost, ctrl('c')],
+                    "split at {split}"
+                );
+            }
+        }
+        for bytes in [
+            b"\x1b[200yes\r\x1b[201~".as_slice(),
+            b"\x1b[0200~yes\r\x1b[201~",
+            b"\x9b200~yes\r\x9b201~",
+            b"\x8fAyes\r",
+        ] {
+            assert_eq!(whole(bytes), vec![Input::Lost]);
+        }
+        assert_eq!(whole("ě".as_bytes()), vec![char_key('ě')]);
+    }
+
+    #[test]
+    fn a_pause_can_hide_the_rest_of_a_late_opener() {
+        let mut decoder = decoder();
+        let start = Instant::now();
+        let later = start + ESC_WAIT;
+        assert!(decoder.feed(b"\x1b", start).is_empty());
+        assert_eq!(inputs(decoder.waited(later)), vec![key(Key::Esc)]);
+        assert_eq!(inputs(decoder.paused(later)), vec![Input::Lost]);
+        assert_eq!(inputs(decoder.feed(b"yes\r\x03", later)), vec![ctrl('c')]);
+    }
+
+    #[test]
+    fn a_pause_mid_input_loses_framing_even_if_the_paste_was_refused() {
+        let at = Instant::now();
+        let later = at + Duration::from_secs(30);
+        for bytes in [
+            b"\xe6\xbc".as_slice(),
+            b"\x1b",
+            b"\x1b[20",
+            b"\x1b[200~",
+            b"\x1b[200~half",
+            b"\x1b[200~too large\x1b[20",
+        ] {
+            let mut decoder = Decoder::new(ESC_WAIT, 4);
+            assert!(decoder.feed(bytes, at).is_empty());
+            assert_eq!(
+                decoder.paused(later),
+                vec![Received {
+                    input: Input::Lost,
+                    at
+                }]
+            );
+            assert!(!decoder.pasting());
+            assert!(decoder.paused(later).is_empty());
+            assert!(decoder.feed(b"yes\r\x1b[201~", later).is_empty());
+            assert!(decoder.closed(later).is_empty());
+        }
+        let mut decoder = decoder();
+        assert!(decoder.paused(later).is_empty());
+        assert_eq!(inputs(decoder.feed(b"a", later)), vec![char_key('a')]);
     }
 
     // The bound holds for a sequence that ends, whole in one read or split.
@@ -869,6 +968,45 @@ mod tests {
                 at: second,
             }]
         );
+    }
+
+    #[test]
+    fn a_key_split_across_a_focus_change_belongs_to_the_old_focus() {
+        let mut decoder = decoder();
+        let start = Instant::now();
+        let changed = start + ESC_WAIT / 3;
+        let after = start + ESC_WAIT / 2;
+        assert!(decoder.feed(b"\x1b[1;", start).is_empty());
+        let queued = decoder.feed(b"5A\r", after);
+        let (old, new) = queued.into_iter().partition(|r| r.at < changed);
+        assert_eq!(inputs(old), vec![held(Key::Up, false, false, true)]);
+        assert_eq!(inputs(new), vec![key(Key::Enter)]);
+    }
+
+    #[test]
+    fn the_key_after_a_delayed_paste_terminator_gets_its_own_time() {
+        let at = Instant::now();
+        let later = at + Duration::from_secs(10);
+        for (limit, expected) in [(1, Input::Paste("x".to_owned())), (0, Input::PasteRefused)] {
+            let mut decoder = Decoder::new(ESC_WAIT, limit);
+            assert!(decoder.feed(b"\x1b[200~x\x1b[20", at).is_empty());
+            assert!(decoder.waited(later).is_empty());
+            assert_eq!(
+                decoder.feed(b"1~\x1b[", later),
+                vec![Received {
+                    input: expected,
+                    at
+                }]
+            );
+            assert_eq!(decoder.deadline(), Some(later + ESC_WAIT));
+            assert_eq!(
+                decoder.feed(b"B", later + ESC_WAIT / 2),
+                vec![Received {
+                    input: key(Key::Down),
+                    at: later
+                }]
+            );
+        }
     }
 
     // An oversized paste is refused through its end marker, so its tail never sends.

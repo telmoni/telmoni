@@ -2,22 +2,19 @@
 //! process so its signals stay apart, and awaited under deadlines, no sleeps.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::process::{Command, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 use nix::errno::Errno;
-use nix::pty::{Winsize, openpty};
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::sys::signal::{Signal, kill};
 use nix::sys::termios::{Termios, tcgetattr};
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 
-use super::events::{Ending, Event, Signals};
+use super::events::{Event, Signals};
 use super::guard::Modes;
 use super::input::{Held, Input, Key, Received};
 use super::*;
@@ -34,17 +31,63 @@ pub(crate) struct Pty {
 
 impl Pty {
     pub(crate) fn open() -> Self {
-        let size = Winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
+        #[cfg(target_os = "linux")]
+        let (master, slave) = {
+            use nix::fcntl::OFlag;
+            use nix::pty::{grantpt, posix_openpt, ptsname_r, unlockpt};
+            use std::os::unix::fs::OpenOptionsExt;
+
+            // A concurrent helper must never inherit a master, even between open and dup.
+            let master = posix_openpt(OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC).unwrap();
+            grantpt(&master).unwrap();
+            unlockpt(&master).unwrap();
+            let slave = File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(OFlag::O_NOCTTY.bits())
+                .open(ptsname_r(&master).unwrap())
+                .unwrap();
+            (File::from(OwnedFd::from(master)), slave)
         };
-        let pty = openpty(Some(&size), None).unwrap();
-        // Copies, closed on exec, so no other test's child holds them open.
-        Self {
-            master: File::from(pty.master).try_clone().unwrap(),
-            slave: File::from(pty.slave).try_clone().unwrap(),
+        #[cfg(not(target_os = "linux"))]
+        let (master, slave) = {
+            let pty = nix::pty::openpty(None, None).unwrap();
+            (
+                File::from(pty.master).try_clone().unwrap(),
+                File::from(pty.slave).try_clone().unwrap(),
+            )
+        };
+        rustix::io::ioctl_fionbio(&master, true).unwrap();
+        let pty = Self { master, slave };
+        pty.resize(80, 24);
+        pty
+    }
+
+    /// Poll the only master so closing it also disconnects the helper.
+    pub(crate) fn read_by(&mut self, deadline: Instant) -> io::Result<Vec<u8>> {
+        let mut bytes = [0; 4096];
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let timeout = PollTimeout::try_from(left.max(Duration::from_millis(1))).unwrap();
+            let mut fds = [PollFd::new(self.master.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, timeout) {
+                Ok(0) | Err(Errno::EINTR) => continue,
+                Ok(_) => {}
+                Err(why) => return Err(why.into()),
+            }
+            match self.master.read(&mut bytes) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => return Ok(bytes[..n].to_vec()),
+                Err(why)
+                    if matches!(
+                        why.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(why) => return Err(why),
+            }
         }
     }
 
@@ -144,11 +187,6 @@ fn the_screen_is_kept_from_streams_that_are_not_one_terminal_in_front() {
         terminals: [true; 3],
         editable: true,
     };
-    let redirected = Facts {
-        terminals: [true, false, true],
-        ..all
-    };
-    assert_eq!(screen(redirected, [it, it, it]), Err(Kept::Redirected));
     for stream in 0..3 {
         let mut terminals = [true; 3];
         terminals[stream] = false;
@@ -189,6 +227,7 @@ fn failed_start() {
     assert!(Taken::take(pipe.as_fd(), modes, &send, &signals).is_err());
     drop(send);
     writer.write_all(b"q").unwrap();
+    drop(writer);
     assert_eq!(
         events.recv_timeout(WAIT),
         Err(mpsc::RecvTimeoutError::Disconnected)
@@ -200,8 +239,7 @@ fn failed_start() {
     std::process::exit(0);
 }
 
-/// Set in a helper's environment: `own` for a terminal that is the helper's
-/// controlling one, `fail` for a start that fails, else a terminal as input.
+/// Selects the isolated helper to run inside the test binary.
 const HELPER: &str = "TELMONI_TERMINAL_HELPER";
 
 /// What a helper writes on taking its terminal, and on giving it back.
@@ -211,18 +249,46 @@ const GIVEN_BACK: &str = "\x1b[?2004l\x1b[?25h\x1b[?1049l";
 /// Run again as a helper, this takes its terminal; else it does nothing.
 #[test]
 fn helper() {
-    match std::env::var(HELPER).as_deref() {
-        Ok("fail") => failed_start(),
-        Ok(how) => helping(how),
-        Err(_) => {}
+    let Ok(how) = std::env::var(HELPER) else {
+        return;
+    };
+    nix::unistd::setsid().unwrap();
+    match how.as_str() {
+        "fail" => failed_start(),
+        "apart" => detached(),
+        "own" => helping(),
+        other => panic!("unknown helper {other}"),
     }
+}
+
+// A terminal inherited across setsid belongs to no session of the helper's.
+fn detached() {
+    let terminal = std::io::stdin();
+    let it = terminal.as_fd();
+    assert!(nix::unistd::tcgetpgrp(it).is_err());
+    let (send, _events) = mpsc::channel();
+    let signals = Signals::start(send.clone()).unwrap();
+    assert!(Taken::take(it, Modes::default(), &send, &signals).is_err());
+    let mut taken = Taken::take_for_test(it, Modes::default(), &send, &signals).unwrap();
+    taken.give_back().unwrap();
+    assert!(!taken.resume().unwrap());
+    assert!(!taken.taken());
+    taken.end().unwrap();
+    std::process::exit(0);
+}
+
+#[test]
+fn unknown_foreground_ownership_prevents_taking_and_retaking() {
+    let mut helper = Helper::start("apart");
+    assert_eq!(helper.ended(), WaitStatus::Exited(helper.pid, 0));
+    assert!(helper.as_found());
 }
 
 /// Takes the terminal as the screen will and says what it is sent: `q` quits,
 /// `p` panics, `b` stops behind another job, the signals act as for the screen.
-fn helping(how: &str) {
-    nix::unistd::setsid().unwrap();
-    let terminal = if how == "own" {
+fn helping() {
+    #[cfg(target_os = "linux")]
+    let terminal = {
         // Opened by its name in a session of its own, it is the session's terminal.
         let name = nix::unistd::ttyname(std::io::stdin().as_fd()).unwrap();
         let terminal = std::fs::OpenOptions::new()
@@ -232,9 +298,9 @@ fn helping(how: &str) {
             .unwrap();
         assert!(in_front(terminal.as_fd()), "in front of its own terminal");
         terminal
-    } else {
-        File::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap())
     };
+    #[cfg(not(target_os = "linux"))]
+    let terminal = File::from(std::io::stdin().as_fd().try_clone_to_owned().unwrap());
     let facts = Facts {
         terminals: [true; 3],
         editable: true,
@@ -249,7 +315,10 @@ fn helping(how: &str) {
         mouse: false,
     };
     let signals = Signals::start(send.clone()).unwrap();
+    #[cfg(target_os = "linux")]
     let mut taken = Taken::take(it, modes, &send, &signals).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let mut taken = Taken::take_for_test(it, modes, &send, &signals).unwrap();
     say(&mut taken, &format!("screen {found:?}"));
     let size = taken.size();
     say(&mut taken, &format!("ready {}", shown_size(size)));
@@ -262,11 +331,16 @@ fn helping(how: &str) {
             | Event::Stopping => {
                 let back = taken.suspend().unwrap();
                 assert_eq!(back, taken.taken());
-                let size = taken.size();
-                say(&mut taken, &format!("resumed {back} {}", shown_size(size)));
+                if back {
+                    let size = taken.size();
+                    say(&mut taken, &format!("resumed true {}", shown_size(size)));
+                }
             }
             Event::Continued => {
-                taken.resume().unwrap();
+                // A hang-up sends SIGCONT too, and this event can arrive first.
+                if let Err(why) = taken.resume() {
+                    assert_eq!(tcgetattr(&terminal).unwrap_err(), Errno::EIO, "{why}");
+                }
             }
             Event::Input(Received {
                 input: Input::Key(Key::Char('q'), _),
@@ -279,6 +353,7 @@ fn helping(how: &str) {
                 input: Input::Key(Key::Char('p'), _),
                 ..
             }) => panic!("a panic with the terminal taken"),
+            #[cfg(target_os = "linux")]
             Event::Input(Received {
                 input: Input::Key(Key::Char('b'), _),
                 ..
@@ -286,22 +361,28 @@ fn helping(how: &str) {
                 let found = behind(&mut taken, &terminal, facts, &signals);
                 say(&mut taken, &found);
             }
+            #[cfg(target_os = "linux")]
+            Event::Input(Received {
+                input: Input::Key(Key::Char('!'), _),
+                ..
+            }) => {
+                taken.out().with_bound(Duration::from_millis(100));
+                say(&mut taken, "short flush");
+            }
             Event::Ending(ending) => {
-                let ended = taken.end();
-                // A hang-up may leave no terminal to give back to.
-                if ending == Ending::Terminated {
-                    ended.unwrap();
-                }
+                // A failed cleanup must not turn a terminating signal into a panic.
+                let _ = taken.end();
                 ending.end();
             }
-            Event::Closed => {
-                let _ = taken.end();
-                Ending::HungUp.end();
-            }
+            // EOF alone must not manufacture the SIGHUP the test expects.
+            Event::Closed => {}
+            _ if !taken.taken() => {}
             Event::Resized => {
                 let size = taken.size();
                 // A resize may be the last thing a terminal hung up on is sent.
-                let _ = tell(&mut taken, &format!("resized {}", shown_size(size)));
+                if let Err(why) = tell(&mut taken, &format!("resized {}", shown_size(size))) {
+                    assert_eq!(tcgetattr(&terminal).unwrap_err(), Errno::EIO, "{why}");
+                }
             }
             other => say(&mut taken, &shown(&other)),
         }
@@ -310,10 +391,11 @@ fn helping(how: &str) {
 
 /// Puts another job in front, as a shell does after Ctrl-Z, stops there until
 /// continued as by `bg`, then comes back in front as by `fg`, saying what it found.
+#[cfg(target_os = "linux")]
 fn behind(taken: &mut Taken, terminal: &File, facts: Facts, signals: &Signals) -> String {
     use nix::sys::signal::{SigSet, SigmaskHow, pthread_sigmask};
     use std::os::unix::process::CommandExt;
-    taken.give_back().unwrap();
+    use std::process::{Command, Stdio};
     let mut other = Command::new("/bin/cat")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -324,6 +406,10 @@ fn behind(taken: &mut Taken, terminal: &File, facts: Facts, signals: &Signals) -
     nix::unistd::tcsetpgrp(terminal, group).unwrap();
     let it = terminal.as_fd();
     let kept = screen(facts, [it, it, it]);
+    // A SIGCONT following an external stop can find the terminal still taken.
+    assert!(taken.taken());
+    assert!(!taken.resume().unwrap());
+    assert!(!taken.taken());
     let continued = taken.suspend().unwrap();
     let still_given_back = !taken.taken();
     let refused = Taken::take(it, Modes::default(), &mpsc::channel().0, signals).is_err();
@@ -391,16 +477,6 @@ struct Helper {
     original: Termios,
     pid: Pid,
     statuses: Receiver<WaitStatus>,
-    output: Receiver<Vec<u8>>,
-    /// Asks the reader of the emulator's end to close its copy at its next read.
-    #[cfg_attr(
-        not(target_os = "linux"),
-        expect(
-            dead_code,
-            reason = "only Linux's tests hang up a controlling terminal"
-        )
-    )]
-    closing: Arc<AtomicBool>,
     /// All the helper wrote that was read, and how far into it was waited for.
     written: Vec<u8>,
     from: usize,
@@ -409,7 +485,10 @@ struct Helper {
 
 impl Helper {
     fn start(how: &str) -> Self {
-        let pty = Pty::open();
+        Self::on(Pty::open(), how)
+    }
+
+    fn on(pty: Pty, how: &str) -> Self {
         let original = pty.settings();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -445,28 +524,11 @@ impl Helper {
                 }
             }
         });
-        let closing = Arc::new(AtomicBool::new(false));
-        let theirs = Arc::clone(&closing);
-        let mut reader = pty.master.try_clone().unwrap();
-        let (send, output) = mpsc::channel();
-        std::thread::spawn(move || {
-            let mut bytes = [0; 1024];
-            while let Ok(n) = reader.read(&mut bytes) {
-                if n == 0
-                    || send.send(bytes[..n].to_vec()).is_err()
-                    || theirs.load(Ordering::Acquire)
-                {
-                    return;
-                }
-            }
-        });
         Self {
             pty,
             original,
             pid,
             statuses,
-            output,
-            closing,
             written: Vec::new(),
             from: 0,
             ended: false,
@@ -486,11 +548,13 @@ impl Helper {
                 self.from += at + needle.len();
                 return;
             }
-            let got = String::from_utf8_lossy(seen).into_owned();
-            let left = deadline.saturating_duration_since(Instant::now());
-            let more = self.output.recv_timeout(left);
-            self.written
-                .extend(more.unwrap_or_else(|_| panic!("no {needle:?} in {got:?}")));
+            let more = self.pty.read_by(deadline).unwrap_or_else(|why| {
+                panic!(
+                    "no {needle:?} in {:?}: {why}",
+                    String::from_utf8_lossy(seen)
+                )
+            });
+            self.written.extend(more);
         }
     }
 
@@ -504,6 +568,7 @@ impl Helper {
 
     /// The helper's next change of state, stopped or ended, within `left`.
     fn status_within(&mut self, left: Duration) -> WaitStatus {
+        assert!(!left.is_zero(), "helper wait timed out");
         let status = self.statuses.recv_timeout(left).unwrap();
         if matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
             self.ended = true;
@@ -511,6 +576,7 @@ impl Helper {
         status
     }
 
+    #[cfg(target_os = "linux")]
     fn status(&mut self) -> WaitStatus {
         self.status_within(WAIT)
     }
@@ -531,20 +597,8 @@ impl Helper {
         same_settings(&self.pty.settings(), &self.original)
     }
 
-    /// Closes every copy of the emulator's end: the reader's, once a signal
-    /// makes the helper write again.
-    #[cfg(target_os = "linux")]
-    fn hang_up(&mut self) {
-        self.closing.store(true, Ordering::Release);
-        self.pty.hang_up();
-        self.signal(Signal::SIGWINCH);
-    }
-
     /// All the helper wrote that was read: wait first for its last write.
-    fn all_written(&mut self) -> String {
-        while let Ok(more) = self.output.recv_timeout(Duration::from_millis(0)) {
-            self.written.extend(more);
-        }
+    fn all_written(&self) -> String {
         String::from_utf8_lossy(&self.written).into_owned()
     }
 }
@@ -554,10 +608,10 @@ impl Drop for Helper {
     fn drop(&mut self) {
         if !self.ended && kill(self.pid, Signal::SIGKILL).is_ok() {
             let deadline = Instant::now() + WAIT;
-            while let Ok(status) = self
-                .statuses
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            {
+            while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+                let Ok(status) = self.statuses.recv_timeout(left) else {
+                    break;
+                };
                 if matches!(status, WaitStatus::Exited(..) | WaitStatus::Signaled(..)) {
                     break;
                 }
@@ -568,7 +622,7 @@ impl Drop for Helper {
 
 #[test]
 fn a_taken_terminal_is_given_back_as_found() {
-    let mut helper = Helper::start("apart");
+    let mut helper = Helper::start("own");
     helper.until("ready 80x24");
     assert!(!helper.as_found());
     helper.keys(b"q");
@@ -584,7 +638,7 @@ fn a_taken_terminal_is_given_back_as_found() {
 
 #[test]
 fn a_panic_gives_the_terminal_back() {
-    let mut helper = Helper::start("apart");
+    let mut helper = Helper::start("own");
     helper.until("ready 80x24");
     helper.keys(b"p");
     assert_eq!(helper.ended(), WaitStatus::Exited(helper.pid, 101));
@@ -594,7 +648,7 @@ fn a_panic_gives_the_terminal_back() {
 
 #[test]
 fn keys_and_a_paste_split_across_writes_arrive_whole() {
-    let mut helper = Helper::start("apart");
+    let mut helper = Helper::start("own");
     helper.until("ready 80x24");
     helper.keys(b"a");
     helper.until("key a\r\n");
@@ -613,22 +667,27 @@ fn keys_and_a_paste_split_across_writes_arrive_whole() {
 // SIGINT from outside is one event, apart from Ctrl-C at the terminal.
 #[test]
 fn an_outside_interrupt_arrives_once() {
-    let mut helper = Helper::start("apart");
+    let mut helper = Helper::start("own");
     helper.until("ready 80x24");
-    helper.signal(Signal::SIGINT);
-    helper.until("interrupted\r\n");
-    helper.keys(b"\x03");
-    helper.until("key ctrl-c\r\n");
+    for _ in 0..2 {
+        helper.signal(Signal::SIGINT);
+        helper.until("interrupted\r\n");
+        helper.keys(b"\x03");
+        helper.until("key ctrl-c\r\n");
+    }
     helper.keys(b"q");
     assert_eq!(helper.ended(), WaitStatus::Exited(helper.pid, 0));
     helper.until(GIVEN_BACK);
-    assert_eq!(helper.all_written().matches("interrupted").count(), 1);
+    let written = helper.all_written();
+    assert_eq!(written.matches("interrupted\r\n").count(), 2);
+    assert_eq!(written.matches("key ctrl-c\r\n").count(), 2);
+    assert!(helper.as_found());
 }
 
 #[test]
 fn termination_gives_the_terminal_back_and_ends_by_its_signal() {
     for signal in [Signal::SIGTERM, Signal::SIGHUP] {
-        let mut helper = Helper::start("apart");
+        let mut helper = Helper::start("own");
         helper.until("ready 80x24");
         helper.signal(signal);
         assert_eq!(
@@ -643,20 +702,89 @@ fn termination_gives_the_terminal_back_and_ends_by_its_signal() {
 // A key that ends a sequence late is dropped with what follows, never read as an answer.
 #[test]
 fn the_rest_of_a_sequence_that_comes_late_is_not_read_as_keys() {
-    let mut helper = Helper::start("apart");
-    helper.until("ready 80x24");
-    helper.keys(b"\x1b[20");
-    helper.until("lost\r\n");
-    helper.keys(b"0~one\ryes\r");
-    helper.until("regained\r\n");
-    helper.keys(b"q");
-    assert_eq!(helper.ended(), WaitStatus::Exited(helper.pid, 0));
+    for split in [2, 4] {
+        let mut helper = Helper::start("own");
+        helper.until("ready 80x24");
+        let (start, tail) = b"\x1b[200~one\ryes\r\x1b[201~".split_at(split);
+        helper.keys(start);
+        helper.until("lost\r\n");
+        helper.keys(tail);
+        only_interrupts_pass(helper);
+    }
+}
+
+fn only_interrupts_pass(mut helper: Helper) {
+    for _ in 0..2 {
+        helper.keys(b"yes\r\x03");
+        helper.until("key ctrl-c\r\n");
+    }
+    helper.signal(Signal::SIGTERM);
+    assert_eq!(
+        helper.ended(),
+        WaitStatus::Signaled(helper.pid, Signal::SIGTERM, false)
+    );
     helper.until(GIVEN_BACK);
     let written = helper.all_written();
-    assert!(!written.contains("key "), "{written:?}");
+    assert_eq!(written.matches("lost\r\n").count(), 1, "{written:?}");
+    assert_eq!(written.matches("key ").count(), 2, "{written:?}");
+    assert!(!written.contains("paste "), "{written:?}");
+    assert!(helper.as_found());
 }
 
 // Below needs a controlling terminal, proved only on Linux for a session leader.
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stalled_cleanup_still_ends_by_the_terminating_signal() {
+    use nix::sys::termios::{FlowArg, tcflow};
+
+    for signal in [Signal::SIGTERM, Signal::SIGHUP] {
+        let mut helper = Helper::start("own");
+        helper.until("ready 80x24");
+        helper.keys(b"!");
+        helper.until("short flush\r\n");
+        tcflow(&helper.pty.slave, FlowArg::TCOOFF).unwrap();
+        helper.signal(signal);
+        assert_eq!(
+            helper.ended(),
+            WaitStatus::Signaled(helper.pid, signal, false)
+        );
+        assert!(helper.as_found());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn continuing_does_not_restore_trust_in_lost_input() {
+    let mut helper = Helper::start("own");
+    helper.until("ready 80x24");
+    helper.keys(b"\x1b[20\r");
+    helper.until("lost\r\n");
+    helper.signal(Signal::SIGTSTP);
+    assert_eq!(
+        helper.status(),
+        WaitStatus::Stopped(helper.pid, Signal::SIGSTOP)
+    );
+    assert!(helper.as_found());
+    helper.signal(Signal::SIGCONT);
+    helper.until("resumed true 80x24\r\n");
+    only_interrupts_pass(helper);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unmeasured_terminal_cannot_show_the_screen() {
+    for (columns, rows) in [(80, 0), (0, 24), (1001, 24), (80, 501)] {
+        let pty = Pty::open();
+        pty.resize(columns, rows);
+        let mut helper = Helper::on(pty, "own");
+        helper.until("screen Err(Unmeasured)");
+        helper.until("ready unmeasured");
+        helper.keys(b"q");
+        assert_eq!(helper.ended(), WaitStatus::Exited(helper.pid, 0));
+        assert!(helper.as_found());
+    }
+}
 
 #[cfg(target_os = "linux")]
 #[test]
@@ -726,7 +854,7 @@ fn a_process_continued_behind_its_terminal_does_not_take_it() {
 fn a_hang_up_ends_by_its_signal() {
     let mut helper = Helper::start("own");
     helper.until("ready 80x24");
-    helper.hang_up();
+    helper.pty.hang_up();
     assert_eq!(
         helper.ended(),
         WaitStatus::Signaled(helper.pid, Signal::SIGHUP, false)
