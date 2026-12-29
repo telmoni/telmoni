@@ -2889,7 +2889,10 @@ fn at_a_terminal_after(
     line: &str,
 ) -> std::process::Child {
     use std::process::Stdio;
-    let line = format!("{first}; '{}' {line}", env!("CARGO_BIN_EXE_telmoni"));
+    // Dash can report 130 after Ctrl-C even when the chat exits cleanly.
+    // Replace the shell for a plain chat, but keep it for pipelines and follow-up commands.
+    let exec = if line == "chat" { "exec " } else { "" };
+    let line = format!("{first}; {exec}'{}' {line}", env!("CARGO_BIN_EXE_telmoni"));
     Command::new("/usr/bin/script")
         .args(["-qec", &line, "/dev/null"])
         .current_dir(sandbox.work())
