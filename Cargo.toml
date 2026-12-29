@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members  = ["xtask"]
+
+[workspace.package]
+version      = "0.0.0"
+edition      = "2024"
+rust-version = "1.100.0"
+publish      = false
+license      = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[package]
+name        = "telmoni"
+description = "One chat in the terminal shared by your coding agents"
+repository  = "https://github.com/telmoni/telmoni"
+keywords    = ["acp", "agent", "chat", "cli", "terminal"]
+categories  = ["command-line-utilities", "development-tools"]
+include     = ["/src", "/resources", "/LICENSE", "/README.md"]
+# By .github/workflows/release.yml, which a person starts, and nothing else.
+publish     = ["crates-io"]
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+license.workspace      = true
+
+[dependencies]
+anyhow     = "1"
+# SHA-256 and randomness for signing in through the browser: what the HTTPS
+# below is built on already.
+aws-lc-rs  = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+clap       = { version = "4", features = ["derive", "env"] }
+serde      = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Blocking HTTPS that trusts the operating system's certificates, so a
+# self-hosted server may use a private authority.
+ureq       = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+uuid       = { version = "1", features = ["serde", "v7"] }
+
+# Hearing Ctrl-C, which stops a turn before it ends the chat.
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["signal"] }
+
+# The HTTPS test's server and its private authority. Only on Linux can a test
+# name an authority to trust (`SSL_CERT_FILE`) without installing it.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rcgen  = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+
+[lints]
+workspace = true
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+strip         = "symbols"

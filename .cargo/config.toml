@@ -1,0 +1,3 @@
+# The only alias: it is what makes `cargo xtask <task>` run the xtask crate.
+[alias]
+xtask = "run --quiet --locked --package xtask --"

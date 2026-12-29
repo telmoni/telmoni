@@ -1,0 +1,42 @@
+# cargo-deny configuration
+# https://embarkstudios.github.io/cargo-deny/
+
+[advisories]
+# Fail on any unignored security advisory. Add entries to `ignore` ONLY for an
+# advisory that is (a) NOT an exploitable vulnerability, (b) in a TRANSITIVE dep
+# we don't pull directly, with (c) no available fix short of a major upstream
+# bump — and always with the reason + removal condition inline.
+ignore = []
+
+[bans]
+multiple-versions = "warn"
+# Deny wildcard dependencies (e.g. foo = "*") — they break reproducibility.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[licenses]
+# Confidence threshold below which a detected license is treated as unknown.
+confidence-threshold = 0.8
+
+# `xtask` is unpublished (`publish = false`) and carries the repository's
+# Apache-2.0 (`LICENSE`), so its own check is skipped.
+private = { ignore = true }
+
+# Approved SPDX identifiers. Add here when a new dep introduces a new license
+# that has been reviewed and approved.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-3.0",
+    # TLS and its certificates, through ureq.
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0",
+    "ISC",
+]
+
+[sources]
+# Deny crates from unknown registries or arbitrary git sources.
+unknown-registry = "deny"
+unknown-git      = "deny"
+allow-registry   = ["https://github.com/rust-lang/crates.io-index"]
+allow-git        = []

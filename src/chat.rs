@@ -1,0 +1,670 @@
+//! A chat with the person's agents, a line at a time: what the person types
+//! goes to the agent working now, and what it does is drawn as it arrives.
+//! A line can name another agent or model, and the chat moves to it,
+//! sending it what it missed.
+
+mod brief;
+mod call;
+mod changes;
+mod diff;
+mod files;
+mod handoff;
+mod message;
+mod names;
+mod options;
+mod output;
+mod permission;
+mod questions;
+mod record;
+mod screen;
+mod seats;
+mod turn;
+mod undo;
+mod usage;
+
+pub use names::Name;
+pub use record::{Rows, from_person, now, record_rows};
+pub use seats::Other;
+pub use undo::finish;
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use files::Files;
+use handoff::{NOT_SENT, Recipient};
+use names::{Command, HELP, addressed, command, quits};
+use options::{Listed, Wanted};
+use questions::{Asked, Astray, Leaving, Line, Pending};
+use record::Record;
+use screen::{Screen, plain};
+use seats::Seat;
+use serde_json::Value;
+use turn::Turn;
+use usage::Use;
+
+use crate::acp::{Incoming, Process, Protocol, RpcError, text};
+use crate::text::printable;
+
+/// What a chat waits on: its agents, each by the slot it was started in,
+/// and the person.
+#[derive(Debug)]
+pub enum Event {
+    Agent(usize, Incoming),
+    /// A line of a pipe's, without its newline. Nobody reads what it
+    /// answers, so it answers whatever is asked when its turn comes.
+    Line(String),
+    /// A line typed at a terminal, without its newline, and when. ⚠ It
+    /// answers only a question that was there to be read.
+    Typed(String, Instant),
+    /// A line typed at a terminal that may be longer than it takes: what was
+    /// past that is lost, and so it is no message.
+    Cut,
+    /// The person's input ended.
+    InputClosed,
+    /// The person asked to stop: the turn first, then the chat.
+    Interrupt,
+}
+
+/// A person at a terminal, who reads what is written beside the chat.
+pub struct Terminal<'a> {
+    /// Told the names a line can start with, to list them as one is typed.
+    pub names: Option<&'a mut dyn FnMut(Vec<Name>)>,
+    /// How long a question must have been shown before a line can answer it:
+    /// one typed sooner was typed before it could be read.
+    pub settle: Duration,
+    /// How many columns it has now: what is asked is broken into rows here,
+    /// not by it.
+    pub columns: &'a dyn Fn() -> usize,
+    /// Whether it takes colour: this program's own words are then bold, and
+    /// what cannot be picked from a list is dimmed.
+    pub colour: bool,
+    /// Whether the chat itself is drawn there too, and goes to no file: what
+    /// stands just above a question is then not shown in it again.
+    pub whole: bool,
+}
+
+/// Where a chat is held and what it can reach beyond its first agent.
+pub struct Place<'a> {
+    /// The folder every agent works in.
+    pub cwd: &'a Path,
+    /// The first agent's id.
+    pub first: &'a str,
+    /// The highest version of ACP offered to each.
+    pub offered: Protocol,
+    /// The person's other agents found on this machine, by id and name: the
+    /// ones a line can name.
+    pub agents: Vec<(String, String)>,
+    /// Asks the other agents what they can do, when their models are needed,
+    /// and waits for none of them once it is told that is enough.
+    pub others: &'a (dyn Fn(&AtomicBool) -> Vec<Other> + Sync),
+    /// Starts one of them by id, its messages sent as from the given slot.
+    pub start: &'a dyn Fn(&str, usize) -> Result<Process>,
+    /// The file the chat's record is written to; none keeps it in memory.
+    pub record: Option<PathBuf>,
+    /// The folder the chat's snapshots of the files in `cwd` are kept in,
+    /// and what Git needs of the environment to honour the person's ignore
+    /// rules; none takes no snapshot.
+    pub files: Option<(PathBuf, Vec<(&'static str, std::ffi::OsString)>)>,
+}
+
+/// The chat ended because the agent working in it stopped.
+#[derive(Debug)]
+pub struct Stopped {
+    /// That agent's id.
+    pub id: String,
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the agent stopped")
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+/// Why a chat ends when nothing can send it events any more.
+const INPUT_LOST: &str = "the chat's input was lost";
+
+/// Why a turn did not finish: its agent did not see to it, or the person.
+const STOPPED: &str = "the agent stopped";
+const ENDED: &str = "the chat was ended";
+
+/// What an agent sends as it works, and to ask for a permission.
+const UPDATE: &str = "session/update";
+
+/// What a person is told of a line their terminal may have cut.
+const CUT: &str = "(not sent: that line is as long as a terminal can take, so its end may be \
+                   missing. Put long text in a file, and ask the agent to read it)";
+
+/// Holds a chat, `first` working in it, until the input ends. The chat is
+/// written to `out`, and what is no part of it `beside` that: what is asked,
+/// and why a line did nothing.
+pub fn run(
+    first: Process,
+    events: &Receiver<Event>,
+    out: &mut dyn Write,
+    beside: &mut dyn Write,
+    terminal: Option<Terminal<'_>>,
+    place: Place<'_>,
+) -> Result<()> {
+    let (mut record, unrecorded) = Record::open(place.record.as_deref(), place.cwd);
+    let files = std::mem::take(&mut record.files).kept_in(place.files.clone(), place.cwd);
+    let mut chat = Chat {
+        seats: Vec::new(),
+        current: 0,
+        next_slot: 1,
+        deferred: VecDeque::new(),
+        events,
+        held: VecDeque::new(),
+        input_closed: false,
+        leaving: None,
+        unheard: Vec::new(),
+        looked: None,
+        listed: Vec::new(),
+        opened: false,
+        used: Vec::new(),
+        record,
+        files,
+        pending: None,
+        gone: None,
+        unasked: None,
+        bound: None,
+        astray: None,
+        before: None,
+        place,
+    };
+    let mut screen = Screen::new(out, beside, terminal);
+    // A line can be typed, and so name something, while the first agent starts.
+    if let Some(names) = screen.names() {
+        names(chat.names());
+    }
+    // What an undo that was cut short took away is back though none opens.
+    chat.files.tidied();
+    let seat = chat.open(first, 0, chat.place.first.to_owned())?;
+    let heading = format!("{} {}", seat.title, seat.version);
+    chat.seats.push(seat);
+    chat.opened = true;
+    // What was typed by now is taken a line at a time, a word to leave too.
+    chat.gather();
+    screen.note(heading.trim_end())?;
+    if let Some(why) = unrecorded {
+        screen.note(&format!("(this chat is not recorded: {why})"))?;
+    }
+    chat.redraw(&mut screen)?;
+    // A reopened chat says what changed in the files while it was closed.
+    if chat.files.seen() {
+        chat.recover(&mut screen)?;
+        chat.look(&mut screen)?;
+    }
+    if let Some(change) = chat.record.change.clone() {
+        screen.aside(&change.standing().summary())?;
+    }
+    let mut turn = None;
+    let held = hold(&mut chat, &mut screen, &mut turn);
+    // Whatever ended it, the turn it ended in is kept as far as it went, and
+    // what was not sent is said.
+    let stopped = held.as_ref().is_err_and(|why| why.is::<Stopped>());
+    let why = if stopped { STOPPED } else { ENDED };
+    let left = turn
+        .map_or(Ok(()), |turn| chat.cut(&mut screen, turn, why))
+        .and_then(|()| screen.settle())
+        .and_then(|()| chat.unsend(&mut screen))
+        .and_then(|()| screen.end_line());
+    held.and(left)
+}
+
+/// Takes what comes, in order, until the chat ends: `turn` is then the one
+/// it ended in, if any.
+fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn>) -> Result<()> {
+    // The prompt is shown once for each line it asks for.
+    let mut prompted = false;
+    // What is only drawn leaves the names a line can start with as told.
+    let mut names_stand = false;
+    // Whether the turn ended with what was taken last, and since when the
+    // prompt that says so can be read.
+    let (mut going, mut rests) = (false, None);
+    loop {
+        chat.may_end(screen, turn)?;
+        if let Some(why) = chat.record.unwritten.take() {
+            screen.note(&format!("(this chat is no longer recorded: {why})"))?;
+        }
+        // A chat told to end does so once nothing is going.
+        let now = matches!(chat.leaving, Some(Leaving::Now));
+        if now || chat.leaving.is_some() && turn.is_none() {
+            return Ok(());
+        }
+        // One permission request is shown at a time, the oldest first.
+        chat.show_ask(screen, turn.as_mut())?;
+        if !std::mem::take(&mut names_stand)
+            && let Some(names) = screen.names()
+        {
+            names(chat.names());
+        }
+        if turn.is_none() {
+            chat.hear_deferred(screen, false)?;
+            chat.renew(screen)?;
+            match chat.next_line() {
+                Some(line) => {
+                    // What an idle agent sent late may have left a line open.
+                    screen.end_line()?;
+                    *turn = chat.take(screen, line)?;
+                    continue;
+                }
+                None if chat.input_closed => return Ok(()),
+                None if !chat.deferred.is_empty() => {}
+                None => {
+                    if !prompted {
+                        screen.hint(if chat.pending.is_some() {
+                            "yes or no? "
+                        } else {
+                            "> "
+                        })?;
+                    }
+                    prompted = true;
+                    if std::mem::take(&mut going) {
+                        rests = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        going |= turn.is_some();
+        let line = match chat.next_event(turn.is_some())? {
+            Event::Line(text) => Line { text, at: None },
+            Event::Typed(text, at) => Line { text, at: Some(at) },
+            Event::Cut => {
+                prompted = false;
+                screen.aside(CUT)?;
+                continue;
+            }
+            Event::InputClosed => {
+                chat.input_closed = true;
+                if let Some(turn) = turn.as_mut() {
+                    turn.refuse_all(chat.agent(turn.slot)?, screen)?;
+                }
+                continue;
+            }
+            Event::Interrupt => match turn.as_mut() {
+                Some(turn) if !turn.cancelling => {
+                    chat.cancel(screen, turn)?;
+                    screen.note("(stopping this turn; interrupt again to end the chat)")?;
+                    continue;
+                }
+                // ⚠ Pressed to stop the turn: it ended as the key went down.
+                None if rests.take().is_some_and(|since| !screen.read(since)) => {
+                    prompted = false;
+                    screen.aside("(this turn has ended; interrupt again to end the chat)")?;
+                    continue;
+                }
+                _ => return Ok(()),
+            },
+            Event::Agent(slot, sent) => {
+                names_stand = chat.sent(screen, turn, slot, sent)?;
+                continue;
+            }
+        };
+        prompted = false;
+        chat.typed(screen, turn, line)?;
+    }
+}
+
+/// The parts of a chat that outlast a turn.
+struct Chat<'a> {
+    seats: Vec<Seat>,
+    /// The slot of the agent working now.
+    current: usize,
+    next_slot: usize,
+    /// What came while something else was waited for, in order.
+    deferred: VecDeque<Event>,
+    events: &'a Receiver<Event>,
+    /// Lines typed while an agent was busy, taken in order when none is.
+    held: VecDeque<Line>,
+    input_closed: bool,
+    leaving: Option<Leaving>,
+    /// Changes of model or mode whose answer was no longer waited for: the
+    /// agent's slot, the request, and what was asked for.
+    unheard: Vec<(usize, u64, Wanted)>,
+    /// The person's other agents, as they last said what they can do.
+    looked: Option<Vec<Other>>,
+    /// The choices last listed with numbers to pick by: one of each kind.
+    listed: Vec<Listed>,
+    /// Whether the first agent has opened a session.
+    opened: bool,
+    /// What each agent has said of its use, in the order they first did.
+    used: Vec<Use>,
+    record: Record,
+    /// The snapshots of the files here, and what they say of the turns.
+    files: Files,
+    pending: Option<Pending>,
+    /// Since when the last question was shown that went with no answer, until
+    /// the first line typed under it or after.
+    gone: Option<Instant>,
+    /// Since when a line of those that ask for a yes has had nothing to ask,
+    /// until the next line.
+    unasked: Option<Instant>,
+    /// The slot of the agent a message is about to go to, while what the
+    /// agents have sent by then is taken.
+    bound: Option<usize>,
+    astray: Option<Astray>,
+    /// The agent that worked before the chat moved, until the one it moved
+    /// to has finished a turn: a first turn that fails goes back to it.
+    before: Option<usize>,
+    place: Place<'a>,
+}
+
+impl Drop for Chat<'_> {
+    /// Its agents end together, each given the same time.
+    fn drop(&mut self) {
+        Process::stop_all(self.seats.iter_mut().map(|seat| &mut seat.agent));
+    }
+}
+
+impl Chat<'_> {
+    /// Takes what the agent in `slot` sent. Whether it was only drawn.
+    fn sent(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: &mut Option<Turn>,
+        slot: usize,
+        sent: Incoming,
+    ) -> Result<bool> {
+        match sent {
+            Incoming::Notification { method, params } => match method.as_str() {
+                UPDATE => return self.update(screen, turn.as_mut(), slot, &params),
+                "$/cancel_request" => {
+                    self.taken_back(screen, turn.as_mut(), slot, &params["requestId"])?;
+                }
+                _ => {}
+            },
+            Incoming::Request { id, method, params } => {
+                self.asks(screen, turn.as_mut(), slot, id, &method, &params)?;
+            }
+            Incoming::Response { id, result } => {
+                if let Some(active) = turn.take_if(|t| t.slot == slot && t.awaits(id)) {
+                    *turn = self.prompt_answer(screen, active, result)?;
+                } else if let Some(at) = self
+                    .unheard
+                    .iter()
+                    .position(|(of, asked, _)| *of == slot && *asked == id)
+                {
+                    let (_, _, wanted) = self.unheard.remove(at);
+                    self.answered(screen, slot, &wanted, &result)?;
+                }
+            }
+            Incoming::Closed => self.closed(screen, turn, slot)?,
+        }
+        Ok(false)
+    }
+
+    /// Takes a `session/update` of the agent in `slot`, part of `turn` when
+    /// that is its own. Whether it was only drawn.
+    fn update(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: Option<&mut Turn>,
+        slot: usize,
+        params: &Value,
+    ) -> Result<bool> {
+        let current = self.current;
+        let Ok(seat) = self.seat_mut(slot) else {
+            return Ok(true);
+        };
+        let Some(update) = seat.session.heard(params) else {
+            return Ok(true);
+        };
+        let update = &*update;
+        match text(update, "sessionUpdate").unwrap_or_default() {
+            "config_option_update" => {
+                self.options_said(screen, slot, update.get("configOptions"))?;
+            }
+            "current_mode_update" if seat.protocol.has_mode() => {
+                self.mode_said(screen, slot, text(update, "currentModeId"))?;
+            }
+            "available_commands_update" => {
+                seat.commands_by = None;
+                seat.commands = Seat::commands_from(update);
+            }
+            "usage_update" => {
+                if let Some(used) = self.used_by(slot) {
+                    used.heard(update, now());
+                }
+            }
+            "state_update" => {
+                if let Some(begins) = seat.session.state(update)
+                    && let Some(turn) = turn.filter(|turn| turn.slot == slot)
+                {
+                    turn.state(begins, update);
+                }
+            }
+            "token_usage" => {
+                if let Some(turn) = turn.filter(|turn| turn.slot == slot) {
+                    turn.used(&update["usage"]);
+                }
+            }
+            // What an agent not working now says has nobody to read it.
+            _ if slot != current => return Ok(true),
+            _ => {
+                let late = seat.over.goes_on(update);
+                // A tool of a turn that has ended was drawn with it, and so
+                // was a message that is now told whole.
+                let kind = text(update, "sessionUpdate").unwrap_or_default();
+                if late && matches!(kind, "tool_call_update" | "agent_message") {
+                    return Ok(true);
+                }
+                // ⚠ What is left of an earlier message is drawn, since it was
+                // said, and is no part of the answer being recorded.
+                let turn = turn.filter(|turn| turn.slot == slot);
+                let draws = turn.as_ref().is_none_or(|turn| !turn.undrawn);
+                if !late && let Some(turn) = turn {
+                    turn.heard(update, self.place.cwd);
+                }
+                if draws {
+                    screen.update(slot, update)?;
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The agent in `slot` has stopped. One that joined and has finished no
+    /// turn leaves the chat with the agent before; any other that was
+    /// working ends the chat.
+    fn closed(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: &mut Option<Turn>,
+        slot: usize,
+    ) -> Result<()> {
+        let Ok(seat) = self.seat(slot) else {
+            return Ok(());
+        };
+        let (id, title) = (seat.id.clone(), seat.title.clone());
+        screen.end_line()?;
+        let working = slot == self.current;
+        if working && self.before.is_none_or(|before| self.seat(before).is_err()) {
+            return Err(Stopped { id }.into());
+        }
+        // One stopped in its turn has gone back, and said so, as that ended.
+        let mut goes_back = working;
+        if let Some(turn) = turn.take_if(|_| working) {
+            self.over(screen, turn, Err(RpcError::unanswered(STOPPED)))?;
+            goes_back = false;
+        }
+        let unsent = self.lost(screen, slot)?;
+        if unsent || goes_back {
+            self.back();
+            self.stays(screen, if unsent { NOT_SENT } else { "" }, title)?;
+        }
+        Ok(())
+    }
+
+    /// Drops the agent in `slot`, which has stopped, and what waited on it:
+    /// whether a message did, about to go to it or shown for a yes.
+    fn lost(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+        let Some(at) = self.seats.iter().position(|seat| seat.slot == slot) else {
+            return Ok(false);
+        };
+        let gone = self.seats.remove(at);
+        self.unheard.retain(|(of, _, _)| *of != slot);
+        screen.note(&format!(
+            "({} stopped; naming it again starts it anew)",
+            gone.title
+        ))?;
+        // A first turn that fails has nothing here to go back to.
+        self.before.take_if(|before| *before == slot);
+        let awaited = self.pending.take_if(|pending| match &pending.asked {
+            Asked::Send(Recipient::Open(to), _) => *to == slot,
+            Asked::Send(Recipient::Retry(target), _) => target.id == gone.id,
+            Asked::Here(_) | Asked::PutBack(_) => false,
+        });
+        if let Some(pending) = &awaited {
+            self.gone = Some(pending.shown);
+            screen.settle()?;
+        }
+        Ok(self.bound == Some(slot) || awaited.is_some())
+    }
+
+    /// What to take next, waited for where nothing has come. ⚠ In a turn an
+    /// interrupt is taken before all that came ahead of it: an agent can send
+    /// more than is drawn in any time a person waits.
+    fn next_event(&mut self, in_turn: bool) -> Result<Event> {
+        while in_turn && let Ok(event) = self.events.try_recv() {
+            if matches!(event, Event::Interrupt) {
+                return Ok(event);
+            }
+            self.deferred.push_back(event);
+        }
+        match self.deferred.pop_front() {
+            Some(event) => Ok(event),
+            None => self.events.recv().map_err(|_| anyhow!(INPUT_LOST)),
+        }
+    }
+
+    /// Takes what the agents have sent by now, before a message goes to the
+    /// one in `slot`: that rests on it, and it is no part of the answer.
+    /// What the person typed keeps its turn. Whether that agent is still
+    /// there: if not, that nothing was sent has been said.
+    fn hear_out(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+        while let Ok(event) = self.events.try_recv() {
+            self.deferred.push_back(event);
+        }
+        // Left so where the chat ends over it: that message is not sent.
+        self.bound = Some(slot);
+        self.hear_deferred(screen, true)?;
+        self.bound = None;
+        screen.end_line()?;
+        Ok(self.seat(slot).is_ok())
+    }
+
+    /// Takes what the agents sent while something else was waited for, and
+    /// leaves what the person typed in its turn. With `all`, every message
+    /// of theirs, where what comes next rests on them. Without, only what
+    /// they said of their sessions, the rest left in its turn too: a line can
+    /// name what they told of, and may move the chat away from one that has
+    /// stopped since.
+    fn hear_deferred(&mut self, screen: &mut Screen<'_, '_>, all: bool) -> Result<()> {
+        for event in std::mem::take(&mut self.deferred) {
+            match event {
+                Event::Agent(slot, sent)
+                    if all || matches!(sent, Incoming::Notification { .. }) =>
+                {
+                    self.sent(screen, &mut None, slot, sent)?;
+                }
+                event => self.deferred.push_back(event),
+            }
+        }
+        Ok(())
+    }
+
+    /// Does what a line asks between turns: an answer, a command, a move to
+    /// what it names, or a message for the agent working now.
+    fn take(&mut self, screen: &mut Screen<'_, '_>, line: Line) -> Result<Option<Turn>> {
+        if quits(&line.text) {
+            self.quit(screen, false)?;
+            return Ok(None);
+        }
+        if let Some(pending) = self.pending.take() {
+            return self.decide(screen, pending, &line);
+        }
+        if self.answers_gone(screen, &line)?
+            || self.answers_nothing(screen, &line)?
+            || self.strayed(screen, &line)?
+        {
+            return Ok(None);
+        }
+        let line = line.text.as_str();
+        if let Some((command, rest)) = command(line) {
+            match (command, rest) {
+                (Command::Model, "") => self.list_models(screen)?,
+                (Command::Model, pick) => return self.pick_model(screen, pick),
+                (Command::Mode, "") => self.list_modes(screen)?,
+                (Command::Mode, pick) => self.pick_mode(screen, pick)?,
+                (Command::Brief, name) => self.brief(screen, name)?,
+                (Command::Changes, path) => self.changes(screen, path)?,
+                (Command::Undo, "") => self.undo(screen, false)?,
+                (Command::Undo, "all") => self.undo(screen, true)?,
+                (Command::Undo, _) => {
+                    screen.aside("(/undo takes no more than `all`: nothing was put back)")?
+                }
+                (Command::Handoff, "") => match self.record.change.clone() {
+                    Some(change) => change.standing().show(screen)?,
+                    None => screen.aside("(no handoff recorded in this chat)")?,
+                },
+                (Command::Retry, "") => self.retry(screen)?,
+                (Command::Help, "") => {
+                    screen.listed(&HELP.lines().map(plain).collect::<Vec<_>>())?
+                }
+                (Command::Usage, "") => self.usage(screen, now())?,
+                (Command::Redo, "") => self.redo(screen)?,
+                // A bare /quit or /exit was taken before any pending question.
+                (
+                    Command::Handoff
+                    | Command::Retry
+                    | Command::Help
+                    | Command::Usage
+                    | Command::Redo
+                    | Command::Quit
+                    | Command::Exit,
+                    _,
+                ) => {
+                    screen.aside(&format!("(use /{} on its own)", command.name()))?;
+                }
+            }
+            if matches!(command, Command::Undo | Command::Redo | Command::Retry) {
+                self.may_have_asked();
+            }
+            return Ok(None);
+        }
+        if let Some((name, _)) = addressed(line)
+            && !self.is_theirs(name)
+            && self.matching(name).is_empty()
+        {
+            self.hear_commands(screen, self.current)?;
+        }
+        if let Some((name, message)) = addressed(line)
+            && !self.is_theirs(name)
+        {
+            let Some(target) = self.resolve(screen, name)? else {
+                self.strays(format!("`{}`", printable(name)), false);
+                return Ok(None);
+            };
+            let turn = self.go(screen, &target, message)?;
+            if turn.is_some() {
+                self.may_have_asked();
+            }
+            return Ok(turn);
+        }
+        // The first message since the chat moved hands work over too.
+        let hands_over = self.before.is_some();
+        let turn = self.send(screen, line, None, false)?;
+        if hands_over && turn.is_some() {
+            self.may_have_asked();
+        }
+        Ok(turn)
+    }
+}
