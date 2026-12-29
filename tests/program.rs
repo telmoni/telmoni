@@ -1,0 +1,4260 @@
+//! `telmoni chat`, `resume`, `forget` and `agent`, run as a person runs them:
+//! what the program reads, where its files land and what it prints.
+//!
+//! ⚠ Each run gets a home and a working directory of its own under the
+//! system's temporary directory and an environment holding nothing but that
+//! home: the person's settings, sign-ins and agents never reach it.
+
+#![cfg(unix)]
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static RUN: AtomicU64 = AtomicU64::new(1);
+
+/// How long what is to come is waited for: far longer than any of it takes.
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// A home directory and a working directory of the test's own.
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new() -> Self {
+        let n = RUN.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!("telmoni-chat-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        Self { root }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn work(&self) -> PathBuf {
+        self.root.join("work")
+    }
+
+    /// Where the program keeps its files under this home.
+    fn telmoni_dir(&self) -> PathBuf {
+        self.home().join(".config").join("telmoni")
+    }
+
+    /// Makes the working directory a Git checkout of its own.
+    fn checkout(&self) {
+        let made = Command::new("/usr/bin/git")
+            .args(["init", "--quiet", "--initial-branch=main"])
+            .current_dir(self.work())
+            .env_clear()
+            .env("HOME", self.home())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{}", stderr(&made));
+    }
+
+    /// The name of the one chat held so far.
+    fn held(&self) -> String {
+        let listed = stdout(&self.run(&["resume"], &[]));
+        let row = listed.lines().nth(1).unwrap_or_else(|| panic!("{listed}"));
+        row.split_whitespace().next().unwrap().to_owned()
+    }
+
+    /// `telmoni <args>` with `HOME` and `env` as its whole environment, and
+    /// nothing on standard input.
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        typed_to(self.command(args, env), b"")
+    }
+
+    fn command(&self, args: &[&str], env: &[(&str, &str)]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_telmoni"));
+        command
+            .args(args)
+            .current_dir(self.work())
+            .env_clear()
+            .env("HOME", self.home())
+            .envs(env.iter().copied());
+        command
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// An executable file at `path`, its folders made.
+fn plant_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+// `agent scan` finds a PATH agent and two ACP editor installs, from an
+// archive and npm. It skips agents an editor never installed and paths leading
+// outside its folder; add, list and remove keep the chosen ids in config.json
+// beside the other settings.
+#[test]
+fn agent_commands_find_add_list_and_remove() {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.root.join("bin");
+    plant_executable(&bin.join("opencode"));
+    let path = bin.to_str().unwrap();
+
+    let data = if cfg!(target_os = "macos") {
+        sandbox.home().join("Library").join("Application Support")
+    } else {
+        sandbox.home().join(".local").join("share")
+    };
+    let registry = data.join("first-editor/external_agents/registry");
+    let build = serde_json::json!({ "cmd": "./claude-agent-acp" });
+    let escape = serde_json::json!({ "cmd": "../../outside" });
+    let platforms = |build: &serde_json::Value| {
+        [
+            "darwin-aarch64",
+            "darwin-x86_64",
+            "linux-aarch64",
+            "linux-x86_64",
+        ]
+        .into_iter()
+        .map(|platform| (platform.to_owned(), build.clone()))
+        .collect::<serde_json::Map<_, _>>()
+    };
+    let listed = serde_json::json!({ "agents": [
+        { "id": "claude-acp", "name": "Claude Agent",
+          "distribution": { "binary": platforms(&build) } },
+        { "id": "codex-acp", "name": "Codex",
+          "distribution": { "npx": { "package": "@agentclientprotocol/codex-acp@2.13.0" } } },
+        { "id": "goose", "name": "goose",
+          "distribution": { "binary": platforms(&serde_json::json!({ "cmd": "./goose" })) } },
+        { "id": "escape", "name": "Escape",
+          "distribution": { "binary": platforms(&escape) } },
+        { "id": "../outside", "name": "Bad id",
+          "distribution": { "binary": platforms(&build) } },
+    ]});
+    std::fs::create_dir_all(&registry).unwrap();
+    std::fs::write(registry.join("registry.json"), listed.to_string()).unwrap();
+    plant_executable(&registry.join("claude-acp/v_0.114.0_aa_bb/claude-agent-acp"));
+    plant_executable(&registry.join("outside"));
+    plant_executable(&registry.join("escape/v_1.0.0_aa_bb/placeholder"));
+    let other = data.join("another-editor/external_agents/registry");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("registry.json"), listed.to_string()).unwrap();
+    let modules = other.join("npx/codex-acp/node_modules");
+    plant_executable(&modules.join(".bin/codex-acp"));
+    let package = modules.join("@agentclientprotocol/codex-acp");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        package.join("package.json"),
+        r#"{"version":"2.13.0","bin":{"codex-acp":"dist/index.js"}}"#,
+    )
+    .unwrap();
+
+    let scan = sandbox.run(&["agent", "scan"], &[("PATH", path)]);
+    assert!(scan.status.success(), "{}", stderr(&scan));
+    let found = stdout(&scan);
+    let rows: Vec<&str> = found
+        .lines()
+        .filter(|line| line.starts_with("  "))
+        .collect();
+    assert_eq!(rows.len(), 3, "{found}");
+    assert!(
+        rows[0].starts_with("  claude-acp  Claude Agent  0.114.0  -  ACP editor  "),
+        "{found}"
+    );
+    // On macOS the folder's name has a space, so the path is quoted.
+    assert!(
+        rows[0]
+            .trim_end_matches('\'')
+            .ends_with("/claude-acp/v_0.114.0_aa_bb/claude-agent-acp"),
+        "{found}"
+    );
+    assert!(
+        rows[1].starts_with("  codex-acp   Codex         2.13.0   -  ACP editor  "),
+        "{found}"
+    );
+    assert!(
+        rows[2].starts_with("  opencode    OpenCode               -  PATH        "),
+        "{found}"
+    );
+    assert!(rows[2].ends_with("/bin/opencode acp"), "{found}");
+
+    // A relative PATH entry is the working directory's, and is not searched.
+    plant_executable(&sandbox.work().join("goose"));
+    let relative = sandbox.run(&["agent", "scan"], &[("PATH", ".")]);
+    assert!(
+        !stdout(&relative).contains("goose"),
+        "{}",
+        stdout(&relative)
+    );
+
+    let config = sandbox.telmoni_dir().join("config.json");
+    let added = sandbox.run(&["agent", "add", "codex-acp"], &[("PATH", path)]);
+    assert_eq!(stdout(&added), "✓ Added codex-acp (Codex)\n");
+    let again = sandbox.run(&["agent", "add", "codex-acp"], &[("PATH", path)]);
+    assert_eq!(stdout(&again), "codex-acp is already added\n");
+    let unknown = sandbox.run(&["agent", "add", "goose"], &[("PATH", path)]);
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(stderr(&unknown).contains("no agent `goose` found on this machine"));
+
+    // A setting this version does not know is kept.
+    let mut saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    saved["output_format"] = "json".into();
+    std::fs::write(&config, saved.to_string()).unwrap();
+    let again = sandbox.run(&["agent", "add", "opencode"], &[("PATH", path)]);
+    assert!(again.status.success(), "{}", stderr(&again));
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert_eq!(
+        saved["agents"],
+        serde_json::json!(["codex-acp", "opencode"])
+    );
+    assert_eq!(saved["output_format"], "json");
+    assert!(
+        sandbox
+            .run(&["agent", "remove", "opencode"], &[])
+            .status
+            .success()
+    );
+
+    let rescan = stdout(&sandbox.run(&["agent", "scan"], &[("PATH", path)]));
+    assert!(
+        rescan.contains("  codex-acp   Codex         2.13.0   added  ACP editor  "),
+        "{rescan}"
+    );
+
+    // Listed with nothing to find it by, the agent is named as gone.
+    let list = stdout(&sandbox.run(&["agent", "list"], &[("PATH", path)]));
+    assert!(
+        list.contains("  codex-acp  Codex  2.13.0  not usable  ACP editor  ")
+            && list.contains("the agent stopped before it answered"),
+        "{list}"
+    );
+    std::fs::remove_file(modules.join(".bin/codex-acp")).unwrap();
+    let gone = stdout(&sandbox.run(&["agent", "list"], &[("PATH", path)]));
+    assert!(
+        gone.contains("codex-acp") && gone.contains("no longer found on this machine"),
+        "{gone}"
+    );
+
+    let removed = sandbox.run(&["agent", "remove", "codex-acp"], &[]);
+    assert_eq!(stdout(&removed), "✓ Removed codex-acp\n");
+    let twice = sandbox.run(&["agent", "remove", "codex-acp"], &[]);
+    assert_eq!(twice.status.code(), Some(1));
+    assert!(stderr(&twice).contains("is not one of your agents"));
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+    assert!(saved.get("agents").is_none(), "{saved}");
+    let empty = stdout(&sandbox.run(&["agent", "list"], &[]));
+    assert!(empty.starts_with("No agents added."), "{empty}");
+}
+
+/// A stand-in agent planted as `opencode` on a `PATH` of the sandbox's own,
+/// and added; returns that `PATH`.
+fn added_agent(sandbox: &Sandbox, steps: &[support::Step]) -> String {
+    let bin = sandbox.root.join("bin");
+    support::plant_agent(&bin.join("opencode"), steps);
+    let path = bin.to_str().unwrap().to_owned();
+    let added = sandbox.run(&["agent", "add", "opencode"], &[("PATH", &path)]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    path
+}
+
+/// A stand-in that answers `hello` with `hi there`, once.
+fn hello_agent() -> Vec<support::Step> {
+    use support::{Step, chunk, done, expect, opening};
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"hello""#),
+        chunk("hi there"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    steps
+}
+
+/// `telmoni <args>` with `typed` as its whole input.
+fn typed(sandbox: &Sandbox, args: &[&str], path: &str, typed: &[u8]) -> Output {
+    typed_to(sandbox.command(args, &[("PATH", path)]), typed)
+}
+
+/// What `command` did with `typed` as its whole input.
+fn typed_to(mut command: Command, typed: &[u8]) -> Output {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A CLI that ends before it reads its input has closed the pipe.
+    match child.stdin.take().unwrap().write_all(typed) {
+        Err(gone) if gone.kind() == std::io::ErrorKind::BrokenPipe => {}
+        written => written.unwrap(),
+    }
+    output_of(child)
+}
+
+// `chat` starts the first agent added, with its arguments, in the working
+// directory, sends what is typed and prints what comes back; with no agent
+// added, or one named that was not, it says how to add one.
+#[test]
+fn chat_holds_a_chat_with_an_added_agent() {
+    let sandbox = Sandbox::new();
+    let none = sandbox.run(&["chat"], &[]);
+    assert_eq!(none.status.code(), Some(1));
+    assert!(
+        stderr(&none).contains("no agent to chat with"),
+        "{}",
+        stderr(&none)
+    );
+
+    // The agent is started with the arguments its entry names.
+    let mut steps = vec![support::shell("[ \"$1\" = acp ] || exit 8")];
+    steps.extend(hello_agent());
+    let path = added_agent(&sandbox, &steps);
+
+    for args in [&["chat"][..], &["chat", "--agent", "opencode"]] {
+        let out = typed(&sandbox, args, &path, b"hello\n");
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(stdout(&out), "Fake 1.0\nhi there\n", "{args:?}");
+        assert_eq!(stderr(&out), "", "{args:?}");
+    }
+
+    let other = sandbox.run(&["chat", "--agent", "goose"], &[("PATH", &path)]);
+    assert_eq!(other.status.code(), Some(1));
+    assert!(
+        stderr(&other).contains("`goose` is not one of your agents"),
+        "{}",
+        stderr(&other)
+    );
+    let gone = sandbox.run(&["chat"], &[]);
+    assert_eq!(gone.status.code(), Some(1));
+    assert!(
+        stderr(&gone).contains("no longer found on this machine"),
+        "{}",
+        stderr(&gone)
+    );
+}
+
+// A chat needs no server and no sign-in: neither a wrong address for one nor
+// saved sign-ins that cannot be read stop it, and only a command that uses a
+// server says what is wrong with either.
+#[test]
+fn nothing_about_a_server_stops_a_chat() {
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    std::fs::write(sandbox.telmoni_dir().join("credentials.json"), "{").unwrap();
+    for host in ["", "not a host", "http://telmoni.example.com"] {
+        let env = [("PATH", path.as_str()), ("TELMONI_HOST", host)];
+        let out = typed_to(sandbox.command(&["chat"], &env), b"hello\n");
+        assert_eq!(stdout(&out), "Fake 1.0\nhi there\n", "{}", stderr(&out));
+        for args in [&["agent", "list"][..], &["resume"]] {
+            let out = sandbox.run(args, &env);
+            assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        }
+        let refused = sandbox.run(&["whoami"], &env);
+        assert_eq!(refused.status.code(), Some(2), "{host:?}");
+        assert!(
+            stderr(&refused).contains(&format!("invalid value '{host}' for '--host <HOST>'")),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    let unread = sandbox.run(&["whoami"], &[]);
+    assert_eq!(unread.status.code(), Some(1));
+    assert!(
+        stderr(&unread).contains("credentials.json is not valid"),
+        "{}",
+        stderr(&unread)
+    );
+}
+
+/// What a chat whose agent stopped once it had opened says of that, but for
+/// the command line it ends with, and the chat it says can be reopened.
+fn stopped_and_kept(said: &str) -> String {
+    let before = "telmoni: the agent stopped. telmoni resume ";
+    let rest = said
+        .strip_prefix(before)
+        .unwrap_or_else(|| panic!("{said}"));
+    let (chat, rest) = rest.split_once(' ').unwrap();
+    assert!(
+        rest.starts_with("reopens the chat. To see why it stopped, run it yourself: /")
+            && rest.ends_with("/bin/opencode acp\n"),
+        "{said}"
+    );
+    chat.to_owned()
+}
+
+// An agent that dies during a chat ends it with exit 1 and what it had said,
+// and with how to come back to it.
+#[test]
+fn chat_ends_when_its_agent_dies() {
+    use support::{Step, chunk, expect, opening};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([expect(r#""text":"hello""#), chunk("half"), Step::Exit(3)]);
+    let path = added_agent(&sandbox, &steps);
+    let out = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stdout(&out),
+        "Fake 1.0\nhalf\n(this turn did not finish: the agent stopped)\n"
+    );
+    let chat = stopped_and_kept(&stderr(&out));
+    support::plant_agent(&sandbox.root.join("bin/opencode"), &support::opening());
+    let back = typed(&sandbox, &["resume", &chat], &path, b"");
+    assert!(back.status.success(), "{}", stderr(&back));
+    assert!(
+        stdout(&back).contains("> hello (to Fake)\n[Fake]\nhalf\n"),
+        "{}",
+        stdout(&back)
+    );
+}
+
+// A chat whose reader goes away in a turn, as `head` does, ends quietly, and
+// keeps that turn as far as it went.
+#[test]
+fn a_chat_nobody_reads_any_more_keeps_the_turn_it_ends_in() {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::Stdio;
+    use support::{Step, chunk, expect, opening, shell};
+    let sandbox = Sandbox::new();
+    let gone = sandbox.root.join("gone");
+    support::fifo(&gone);
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"hello""#),
+        chunk("first\n"),
+        // Says more only once nobody reads it.
+        shell(&format!("read -r line <'{}'", gone.display())),
+        chunk("second\n"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let mut chat = sandbox
+        .command(&["chat"], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = chat.stdin.take().unwrap();
+    typed.write_all(b"hello\n").unwrap();
+    let mut drawn = std::io::BufReader::new(chat.stdout.take().unwrap()).lines();
+    while drawn.next().unwrap().unwrap() != "first" {}
+    drop(drawn);
+    std::fs::write(&gone, "\n").unwrap();
+    let out = output_of(chat);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let chats = sandbox.telmoni_dir().join("chats");
+    let mut kept = std::fs::read_dir(chats)
+        .unwrap()
+        .map(|file| file.unwrap().path());
+    let record = kept
+        .find(|file| file.extension().is_some_and(|end| end == "jsonl"))
+        .unwrap();
+    let record = std::fs::read_to_string(record).unwrap();
+    let turn: serde_json::Value = serde_json::from_str(record.lines().last().unwrap()).unwrap();
+    assert_eq!(turn["text"], "first\nsecond\n", "{record}");
+    assert_eq!(turn["stopped"], "error: the chat was ended");
+}
+
+// A CLI killed outright leaves no agent behind: the process watching for it
+// ends the agent's whole group, a child the agent started included, so the
+// FIFO that child held open reads as ended.
+#[test]
+fn a_killed_chat_leaves_no_agent_running() {
+    use std::process::Stdio;
+    use support::{Step, opening};
+    let sandbox = Sandbox::new();
+    let held_open = sandbox.root.join("held");
+    support::fifo(&held_open);
+    let mut steps = opening();
+    steps.extend([Step::HoldOpen(held_open.clone()), Step::UntilInputCloses]);
+    let path = added_agent(&sandbox, &steps);
+    let mut chat = sandbox
+        .command(&["chat"], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    // Opening it returns once the agent's child holds the other end.
+    let mut reader = std::fs::File::open(&held_open).unwrap();
+    chat.kill().unwrap();
+    chat.wait().unwrap();
+    let mut rest = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut rest).unwrap();
+}
+
+// A byte typed that is no text does not end the chat: its line is sent with
+// the byte replaced, and the next line after it.
+#[test]
+fn chat_reads_past_a_byte_that_is_not_text() {
+    use support::{Step, chunk, done, expect, opening};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect("\"text\":\"caf\u{fffd}\""),
+        chunk("one"),
+        done(3, "end_turn"),
+        expect(r#""text":"next""#),
+        chunk("two"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let out = typed(&sandbox, &["chat"], &path, b"caf\xe9\r\nnext\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Fake 1.0\none\ntwo\n");
+}
+
+/// Reads `from` until what has been read ends with `text`, and fails where
+/// that has not come in `PATIENCE`.
+fn read_until(from: &std::process::ChildStdout, text: &str) -> String {
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    let same = from.as_fd().try_clone_to_owned().unwrap();
+    let wanted = text.to_owned();
+    let (sender, bytes) = std::sync::mpsc::channel();
+    // Only this thread is left waiting for what never comes.
+    std::thread::spawn(move || {
+        let (mut from, mut read) = (std::fs::File::from(same), Vec::new());
+        // One at a time: what comes behind them is for the next call.
+        let mut byte = [0];
+        while from.read_exact(&mut byte).is_ok() {
+            read.extend(byte);
+            if sender.send(byte).is_err() || read.ends_with(wanted.as_bytes()) {
+                break;
+            }
+        }
+    });
+    let mut read = Vec::new();
+    let until = std::time::Instant::now() + PATIENCE;
+    while !read.ends_with(text.as_bytes()) {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        match bytes.recv_timeout(left) {
+            Ok(byte) => read.extend(byte),
+            Err(why) => panic!(
+                "no {text:?} ({why}) after {:?}",
+                String::from_utf8_lossy(&read)
+            ),
+        }
+    }
+    String::from_utf8(read).unwrap()
+}
+
+/// How `child` ended and what it had printed. One still running after
+/// `PATIENCE` is killed, and that is a failure.
+fn output_of(child: std::process::Child) -> Output {
+    let process = child.id().to_string();
+    let (sender, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || sender.send(child.wait_with_output()));
+    if let Ok(output) = ended.recv_timeout(PATIENCE) {
+        return output.unwrap();
+    }
+    let killed = Command::new("/bin/kill").args(["-9", &process]).status();
+    assert!(killed.unwrap().success());
+    let output = ended.recv_timeout(PATIENCE).unwrap().unwrap();
+    panic!("never ended: {}{}", stdout(&output), stderr(&output));
+}
+
+// Ctrl-C during a turn stops the turn and leaves the chat open; a second,
+// with no turn in hand, ends the chat with exit 0. The agent never gets the
+// signal itself: it is told through the protocol.
+#[test]
+fn an_interrupt_from_the_keyboard_stops_the_turn_then_the_chat() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use support::{Step, chunk, done, expect, opening};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"go""#),
+        chunk("working\n"),
+        expect(r#""method":"session/cancel""#),
+        done(3, "cancelled"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let mut chat = sandbox
+        .command(&["chat"], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut typed = chat.stdin.take().unwrap();
+    let drawn = chat.stdout.take().unwrap();
+    let interrupt = |chat: &std::process::Child| {
+        let sent = Command::new("/bin/kill")
+            .args(["-INT", &chat.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    typed.write_all(b"go\n").unwrap();
+    read_until(&drawn, "working\n");
+    interrupt(&chat);
+    read_until(&drawn, "(stopped)\n");
+    interrupt(&chat);
+    let ended = ended_within(&mut chat, PATIENCE);
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+    drop(typed);
+}
+
+// An agent no scan finds is added by naming its command: it is listed as
+// the person's own, chatted with, and gone from the file when removed. A
+// path that is relative or runs nothing, and an id that is no slug, are
+// refused.
+#[test]
+fn an_agent_no_scan_finds_is_added_by_its_command() {
+    use support::{Step, chunk, done, expect, opening};
+    let sandbox = Sandbox::new();
+    let program = sandbox.root.join("elsewhere").join("my-agent");
+    let mut steps = vec![support::shell("[ \"$1\" = --stdio ] || exit 8")];
+    steps.extend(opening());
+    steps.extend([
+        expect(r#""text":"hello""#),
+        chunk("hi"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    support::plant_agent(&program, &steps);
+    let program = program.to_str().unwrap();
+
+    for (args, why) in [
+        (
+            vec!["agent", "add", "mine", "--command", "my-agent"],
+            "--command takes an absolute path",
+        ),
+        (
+            vec!["agent", "add", "mine", "--command", "/nowhere/agent"],
+            "is not a program this machine can run",
+        ),
+        (
+            vec!["agent", "add", "My Agent", "--command", program],
+            "an agent's id is lowercase letters",
+        ),
+    ] {
+        let refused = sandbox.run(&args, &[]);
+        assert_eq!(refused.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&refused).contains(why),
+            "{args:?}: {}",
+            stderr(&refused)
+        );
+    }
+    let added = sandbox.run(
+        &[
+            "agent",
+            "add",
+            "mine",
+            "--command",
+            program,
+            "--",
+            "--stdio",
+        ],
+        &[],
+    );
+    assert_eq!(stdout(&added), "✓ Added mine\n", "{}", stderr(&added));
+    let listed = stdout(&sandbox.run(&["agent", "list"], &[]));
+    assert!(
+        listed.contains("  mine  mine  1.0  sign-in unknown  you  ")
+            && listed.contains("/my-agent --stdio\n"),
+        "{listed}"
+    );
+    let scanned = stdout(&sandbox.run(&["agent", "scan"], &[]));
+    assert!(
+        scanned.contains("  mine  mine    added  you  "),
+        "{scanned}"
+    );
+
+    let out = typed(&sandbox, &["chat"], "", b"hello\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Fake 1.0\nhi\n");
+
+    assert!(
+        sandbox
+            .run(&["agent", "remove", "mine"], &[])
+            .status
+            .success()
+    );
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(sandbox.telmoni_dir().join("config.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        saved.get("agents").is_none() && saved.get("agent_commands").is_none(),
+        "{saved}"
+    );
+}
+
+#[test]
+fn a_v2_agent_without_sessions_is_listed_with_the_negotiated_version_and_problem() {
+    use serde_json::json;
+    use support::{Step, expect};
+    let sandbox = Sandbox::new();
+    let path = added_agent(
+        &sandbox,
+        &[
+            expect(r#""protocolVersion":2"#),
+            Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{
+                "protocolVersion":2,"info":{"name":"No sessions","version":"1.1"},
+                "capabilities":{"auth":{"status":{}}}
+            }})),
+            expect(r#""method":"auth/status""#),
+            Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{"state":"not_required"}})),
+            Step::UntilInputCloses,
+        ],
+    );
+    let env = [("PATH", path.as_str()), ("TELMONI_ACP_V2", "1")];
+    let out = sandbox.run(&["agent", "list", "--json"], &env);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agent = &data["agents"][0];
+    assert_eq!(agent["protocolVersion"], 2);
+    assert_eq!(agent["signIn"], "notNeeded");
+    assert_eq!(agent["problem"], "the agent does not support ACP sessions");
+    let listed = stdout(&sandbox.run(&["agent", "list"], &env));
+    assert!(
+        listed.contains("not usable") && listed.contains("does not support ACP sessions"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn agent_list_negotiates_each_agents_protocol_and_reports_its_release_separately() {
+    use serde_json::json;
+    use support::{Step, expect, kept, plant_agent};
+    let sandbox = Sandbox::new();
+    let sent = sandbox.root.join("sent");
+    let path = added_agent(
+        &sandbox,
+        &[
+            Step::Keep(sent.clone()),
+            expect(r#""method":"initialize""#),
+            Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{
+                "protocolVersion":2, "info":{"name":"Example","version":"1.7"},
+                "agentInfo":{"version":"wrong"},
+                "capabilities":{"auth":{"status":{}},"session":{"options":{}}},
+                "authMethods":[{"methodId":"login","type":"agent","name":"Use the app"}]
+            }})),
+            expect(r#""method":"auth/status""#),
+            Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{"state":"unauthenticated"}})),
+            expect(r#""method":"session/options""#),
+            Step::Send(json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":[
+                {"configId":"which","category":"model","type":"select","name":"Model",
+                  "currentValue":"abc","options":[{"value":"abc","name":"Example"}]},
+                {"configId":"how","category":"mode","type":"select","name":"Mode",
+                  "currentValue":"ask","options":[{"value":"ask","name":"Ask"}]}
+            ]}})),
+            Step::UntilInputCloses,
+        ],
+    );
+    let legacy = sandbox.root.join("legacy");
+    plant_agent(
+        &legacy,
+        &[
+            expect(r#""protocolVersion":2"#),
+            Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{
+                "protocolVersion":1, "agentInfo":{"name":"Legacy","version":"2.5"}
+            }})),
+            Step::UntilInputCloses,
+        ],
+    );
+    let env = [("PATH", path.as_str()), ("TELMONI_ACP_V2", "1")];
+    let added = sandbox.run(
+        &[
+            "agent",
+            "add",
+            "legacy",
+            "--command",
+            legacy.to_str().unwrap(),
+        ],
+        &env,
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let out = sandbox.run(&["agent", "list", "--json"], &env);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let data: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let agents = data["agents"].as_array().unwrap();
+    let current = agents
+        .iter()
+        .find(|agent| agent["id"] == "opencode")
+        .unwrap();
+    let old = agents.iter().find(|agent| agent["id"] == "legacy").unwrap();
+    assert_eq!(old["protocolVersion"], 1);
+    assert_eq!(old["version"], "2.5");
+    assert_eq!(current["protocolVersion"], 2);
+    assert_eq!(current["version"], "1.7");
+    assert_eq!(current["signInWith"], "Use the app");
+    assert_eq!(current["model"], "abc");
+    assert_eq!(current["mode"], "ask");
+    let requests = kept(&sent);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0]["params"]["protocolVersion"], 2);
+}
+
+// ACP v2 is in preview: it is offered only where the person turned it on, to
+// every agent and by every command that starts one.
+#[test]
+fn acp_v2_is_offered_only_where_it_is_turned_on() {
+    use support::{kept, opening, opening_as};
+    let sandbox = Sandbox::new();
+    let sent = ["to-first", "to-second"].map(|name| sandbox.root.join(name));
+    let path = added_agent(&sandbox, &answering(&sent[0], opening(), &["one"]));
+    let other = opening_as("Other", serde_json::Value::Null);
+    another_agent(
+        &sandbox,
+        &path,
+        "other",
+        &answering(&sent[1], other, &["two"]),
+    );
+    let chat = &b"first\n/other second\nyes\n"[..];
+    for (set, version) in [(None, 1), (Some(""), 1), (Some("0"), 1), (Some("1"), 2)] {
+        for (args, input) in [(&["agent", "list"][..], &b""[..]), (&["chat"], chat)] {
+            for file in &sent {
+                let _ = std::fs::remove_file(file);
+            }
+            let mut env = vec![("PATH", path.as_str())];
+            env.extend(set.map(|set| ("TELMONI_ACP_V2", set)));
+            let out = typed_to(sandbox.command(args, &env), input);
+            assert!(out.status.success(), "{}", stderr(&out));
+            for file in &sent {
+                let first = &kept(file)[0];
+                assert_eq!(first["method"], "initialize", "{first}");
+                let offered = &first["params"]["protocolVersion"];
+                assert_eq!(offered, version, "{set:?} {args:?}: {first}");
+            }
+        }
+    }
+}
+
+// `agent list` asks each agent what it can do, in the configuration
+// directory and not the working one: its sign-in, with the step that fixes
+// a signed-out one, and its models and modes; `--json` says the same for a
+// script. The account an agent names is shown nowhere.
+#[test]
+fn agent_list_says_what_each_agent_can_do() {
+    use support::{asked_with_methods, offering};
+    let sandbox = Sandbox::new();
+    let models = offering("sol", &[("sol", "Sol"), ("astra", "Astra")]);
+    let mut steps = vec![support::shell("pwd > \"$HOME/asked-in\"")];
+    steps.extend(asked_with_methods(
+        "unauthenticated",
+        models,
+        serde_json::json!([
+            {"id":"account", "name":"Sign in", "description":"codex login"}
+        ]),
+    ));
+    let bin = sandbox.root.join("bin");
+    support::plant_agent(&bin.join("codex-acp"), &steps);
+    let path = bin.to_str().unwrap();
+    assert!(
+        sandbox
+            .run(&["agent", "add", "codex-acp"], &[("PATH", path)])
+            .status
+            .success()
+    );
+
+    let list = sandbox.run(&["agent", "list"], &[("PATH", path)]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let said = stdout(&list);
+    assert!(
+        said.starts_with("Your agents\n  codex-acp  Codex  1.0  not signed in  PATH  "),
+        "{said}"
+    );
+    assert!(
+        said.ends_with(
+            "      sign in with the agent's own program; it says: codex login\n\
+             \x20     models: *Sol, Astra\n\
+             \x20     modes: *Ask first, Auto\n"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("example.com"), "{said}");
+    let asked_in = std::fs::read_to_string(sandbox.home().join("asked-in")).unwrap();
+    assert_eq!(
+        std::path::Path::new(asked_in.trim()),
+        sandbox.telmoni_dir().as_path()
+    );
+
+    let json = sandbox.run(&["agent", "list", "--json"], &[("PATH", path)]);
+    assert!(!stdout(&json).contains("example.com"));
+    let json: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    let agent = &json["agents"][0];
+    assert_eq!(agent["id"], "codex-acp");
+    assert_eq!(agent["signIn"], "signedOut");
+    assert_eq!(agent["signInWith"], "codex login");
+    assert_eq!(agent["model"], "sol");
+    assert_eq!(
+        agent["models"][1],
+        serde_json::json!({ "id": "astra", "name": "Astra" })
+    );
+    assert_eq!(agent["modes"][0]["id"], "ask");
+
+    // The same ID with no advertised method gets no invented login command.
+    support::plant_agent(
+        &bin.join("codex-acp"),
+        &support::asked("unauthenticated", serde_json::Value::Null),
+    );
+    let generic = sandbox.run(&["agent", "list"], &[("PATH", path)]);
+    assert!(stdout(&generic).contains("      sign in with the agent's own program\n"));
+    let generic = sandbox.run(&["agent", "list", "--json"], &[("PATH", path)]);
+    let generic: serde_json::Value = serde_json::from_slice(&generic.stdout).unwrap();
+    assert_eq!(generic["agents"][0]["signIn"], "signedOut");
+    assert_eq!(generic["agents"][0]["signInWith"], serde_json::Value::Null);
+
+    // One that does not say whether it is signed in says how to be.
+    support::plant_agent(
+        &bin.join("codex-acp"),
+        &asked_with_methods(
+            "unknown",
+            serde_json::Value::Null,
+            serde_json::json!([{"id":"login", "name":"Log in", "description":"Run `fake login`"}]),
+        ),
+    );
+    let unsure = stdout(&sandbox.run(&["agent", "list"], &[("PATH", path)]));
+    assert!(unsure.contains("  sign-in unknown  "), "{unsure}");
+    assert!(
+        unsure.contains(
+            "      if you are signed out, sign in with the agent's own program; it says: Run \
+             `fake login`\n      models: "
+        ),
+        "{unsure}"
+    );
+    let unsure = sandbox.run(&["agent", "list", "--json"], &[("PATH", path)]);
+    let unsure: serde_json::Value = serde_json::from_slice(&unsure.stdout).unwrap();
+    assert_eq!(unsure["agents"][0]["signIn"], "unknown");
+    assert_eq!(unsure["agents"][0]["signInWith"], "Run `fake login`");
+
+    // Why one cannot be asked can name its program, whose name is a file's.
+    let odd = sandbox.root.join("odd\u{1b}[2J");
+    std::fs::copy(bin.join("codex-acp"), &odd).unwrap();
+    let odd = odd.to_str().unwrap();
+    let added = sandbox.run(&["agent", "add", "odd", "--command", odd], &[]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    std::fs::write(odd, "#!/nowhere/sh\n").unwrap();
+    let list = stdout(&sandbox.run(&["agent", "list", "--json"], &[]));
+    let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+    let why = list["agents"][1]["problem"].as_str().unwrap();
+    assert!(
+        why.starts_with("starting /") && why.contains("/odd[2J: "),
+        "{why:?}"
+    );
+
+    // With none added, JSON is still an object, never prose.
+    let empty = Sandbox::new().run(&["agent", "list", "--json"], &[]);
+    assert_eq!(stdout(&empty).trim(), "{\n  \"agents\": []\n}");
+}
+
+// A chat is recorded where its owner alone can read it; `resume` lists the
+// ones held in this folder and reopens one, drawing its end and catching the
+// agent up once the person has seen what it will be sent; `forget` deletes
+// one, and takes nothing but a name `resume` gives.
+#[test]
+fn a_chat_is_kept_reopened_and_forgotten() {
+    use support::{Step, chunk, done, expect_all, opening};
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let first = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    let listed = sandbox.run(&["resume"], &[("PATH", &path)]);
+    let listed = stdout(&listed);
+    let mut rows = listed.lines();
+    assert_eq!(rows.next(), Some("Chats held in this folder, newest first"));
+    let row = rows.next().unwrap();
+    let chat = row.split_whitespace().next().unwrap().to_owned();
+    assert_eq!(row, format!("  {chat}  just now  1 message  Fake  hello"));
+    let record = sandbox
+        .telmoni_dir()
+        .join("chats")
+        .join(format!("{chat}.jsonl"));
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&record).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    let mut again = opening();
+    again.extend([
+        expect_all(&[
+            r#""method":"session/prompt""#,
+            r"The task, as the developer first put it:\nhello",
+            r"Fake answered, in full:\n> hi there",
+            r#""text":"again""#,
+        ]),
+        chunk("back"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+    let reopened = typed(&sandbox, &["resume", &chat], &path, b"again\nyes\n");
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    let drawn = stdout(&reopened);
+    assert!(
+        drawn.starts_with(
+            "Fake 1.0\n(reopened: 1 message before this, and what came of them follows)\n\
+             > hello (to Fake)\n[Fake]\nhi there\n"
+        ),
+        "{drawn}"
+    );
+    assert!(drawn.contains("\n(Fake was sent "), "{drawn}");
+    assert!(
+        drawn.ends_with(" characters to catch it up)\nback\n"),
+        "{drawn}"
+    );
+    // What it is asked, and what that is about, is no part of the chat.
+    assert!(!drawn.contains("? Send"), "{drawn}");
+    let asked = stderr(&reopened);
+    assert!(
+        asked.starts_with("Before your message, Fake would be sent this to catch it up:\n  | "),
+        "{asked}"
+    );
+    assert!(
+        asked.ends_with(
+            "\nYour message:\n  | again\n\
+             ? Send it to Fake? yes sends it with your message; no sends nothing\n"
+        ),
+        "{asked}"
+    );
+    let kept = std::fs::read_to_string(&record).unwrap();
+    assert_eq!(kept.matches(r#""by":"#).count(), 4, "{kept}");
+
+    // What is no chat's name leads nowhere, whatever is there.
+    let outside = sandbox.telmoni_dir().join("other.jsonl");
+    std::fs::copy(&record, &outside).unwrap();
+    for command in ["forget", "resume"] {
+        let refused = sandbox.run(&[command, "../other"], &[("PATH", &path)]);
+        assert_eq!(refused.status.code(), Some(1), "{command}");
+        assert_eq!(
+            stderr(&refused),
+            "telmoni: a chat is named by digits and a hyphen, as telmoni resume lists it\n"
+        );
+    }
+    assert!(outside.exists());
+    let forgot = sandbox.run(&["forget", &chat], &[]);
+    assert!(forgot.status.success(), "{}", stderr(&forgot));
+    assert!(!record.exists());
+    let none = sandbox.run(&["resume"], &[]);
+    assert_eq!(
+        stdout(&none),
+        "No chats held in this folder yet: telmoni chat starts one\n"
+    );
+}
+
+// What the person's Git is told in the environment, as a container does, it
+// is told here too: a file ignored that way is copied no more than another.
+#[test]
+fn what_git_is_told_in_the_environment_counts_here_too() {
+    use support::{Step, done, expect, opening, shell};
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let ignored = sandbox.home().join("ignored");
+    std::fs::write(&ignored, "*.mine\n").unwrap();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"go""#),
+        shell("echo mine >notes.mine; echo two >a.txt"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let told = [
+        ("PATH", path.as_str()),
+        ("GIT_CONFIG_COUNT", "2"),
+        ("GIT_CONFIG_KEY_0", "core.quotePath"),
+        ("GIT_CONFIG_VALUE_0", "false"),
+        ("GIT_CONFIG_KEY_1", "core.excludesFile"),
+        ("GIT_CONFIG_VALUE_1", ignored.to_str().unwrap()),
+    ];
+    let held = typed_to(sandbox.command(&["chat"], &told), b"go\n/changes\n");
+    assert!(held.status.success(), "{}", stderr(&held));
+    let drawn = stdout(&held);
+    assert!(drawn.contains("  added    a.txt  +1\n"), "{drawn}");
+    assert!(!drawn.contains("notes.mine"), "{drawn}");
+}
+
+// A chat held in a Git checkout keeps snapshots of its files beside its
+// record, its owner's alone: a turn's changes are shown from them, less what
+// the person's own Git settings ignore, the chat reopened can still put them
+// back, and forgetting it deletes them too.
+#[test]
+fn a_chat_in_a_checkout_keeps_its_snapshots_until_it_is_forgotten() {
+    use std::os::unix::fs::PermissionsExt;
+    use support::{Step, done, edit, expect, opening, shell};
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let file = sandbox.work().join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let ignored = sandbox.home().join("ignored");
+    std::fs::write(&ignored, "*.mine\n").unwrap();
+    std::fs::write(
+        sandbox.home().join(".gitconfig"),
+        format!("[core]\n\texcludesFile = {}\n", ignored.display()),
+    )
+    .unwrap();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"edit""#),
+        edit("a.txt", Some("one\n"), "two\n"),
+        shell("printf 'mine\\n' >notes.mine"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let first = typed(&sandbox, &["chat"], &path, b"edit\n/changes\n");
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert_eq!(
+        stdout(&first),
+        format!(
+            "Fake 1.0\n\
+             · Edit a.txt\n± {}\n  - one\n  + two\n\
+             Fake's turn (\"edit\") changed 1 file:\n\
+             \x20 changed  a.txt  +1 -1\n\
+             /changes <file> shows how one changed; /undo puts the turn's files back.\n",
+            file.display()
+        )
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "two\n");
+
+    let chats = sandbox.telmoni_dir().join("chats");
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(&chats)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|kind| kind != "lock"))
+        .collect();
+    kept.sort();
+    let [store, record] = kept.as_slice() else {
+        panic!("{kept:?}");
+    };
+    assert_eq!(*store, record.with_extension("files"));
+    let mode = std::fs::metadata(store).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let chat = record.file_stem().unwrap().to_str().unwrap().to_owned();
+
+    let mut again = opening();
+    again.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+    let reopened = typed(&sandbox, &["resume", &chat], &path, b"/undo\nyes\n");
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    let drawn = stdout(&reopened);
+    assert!(
+        drawn.ends_with(
+            "(the agent has not seen these: they go with your next message, shown first)\n\
+             (The developer undid Fake's turn (\"edit\") in the files, putting 1 file back as \
+             before it: a.txt)\n"
+        ),
+        "{drawn}"
+    );
+    // The question, and every file it is about, is no part of the chat.
+    assert_eq!(
+        stderr(&reopened),
+        "To put back what Fake's turn (\"edit\") changed:\n\
+         \x20 a.txt  goes back to how it was\n\
+         ? Put this file back? yes does; no leaves every file as it is\n\
+         (/redo takes that back; each agent is told when it is next sent a message)\n"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+
+    // Snapshots that cannot be deleted leave the chat to be forgotten again.
+    let lock = |mode: u32| {
+        std::fs::set_permissions(store, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    lock(0o500);
+    if std::fs::write(store.join("probe"), "").is_err() {
+        let kept = sandbox.run(&["forget", &chat], &[]);
+        assert_eq!(kept.status.code(), Some(1));
+        let why = stderr(&kept);
+        assert!(
+            why.contains(&format!("deleting {}: ", store.display())),
+            "{why}"
+        );
+        assert!(record.exists() && store.exists());
+    }
+    lock(0o700);
+    let forgot = sandbox.run(&["forget", &chat], &[]);
+    assert!(forgot.status.success(), "{}", stderr(&forgot));
+    assert!(!record.exists() && !store.exists());
+}
+
+/// `/exit` from a script ends the chat there and well: a line after it is never sent.
+#[test]
+fn exit_ends_a_piped_chat_and_sends_nothing_after_it() {
+    use support::{Step, chunk, done, expect};
+    let sandbox = Sandbox::new();
+    let mut steps = hello_agent();
+    steps.pop();
+    steps.extend([
+        expect(r#""text":"hello""#),
+        chunk("hi again"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let ended = typed(&sandbox, &["chat"], &path, b"hello\n/exit\nhello\n");
+    assert!(ended.status.success(), "{}", stderr(&ended));
+    let out = stdout(&ended);
+    assert!(
+        out.contains("hi there") && !out.contains("hi again"),
+        "{out}"
+    );
+}
+
+#[test]
+fn an_open_chat_has_one_writer_and_reopens_only_in_its_own_folder() {
+    use std::process::Stdio;
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let mut child = sandbox
+        .command(&["chat"], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    read_until(child.stdout.as_ref().unwrap(), "Fake 1.0\n");
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    let chat = listed
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    for command in ["resume", "forget"] {
+        let refused = sandbox.run(&[command, chat], &[("PATH", &path)]);
+        assert!(!refused.status.success());
+        assert!(
+            stderr(&refused).contains("chat is already open"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+    drop(child.stdin.take());
+    let ended = ended_within(&mut child, PATIENCE);
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+    let refused = sandbox
+        .command(&["resume", chat], &[("PATH", &path)])
+        .current_dir(sandbox.home())
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert!(
+        stderr(&refused).contains("folder where it started"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(sandbox.run(&["forget", chat], &[]).status.success());
+}
+
+/// Reopening twice after a crash sends nothing until the saved prompt is reviewed and approved.
+#[test]
+fn an_interrupted_handoff_needs_a_fresh_yes_before_a_retry() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use support::{Step, chunk, done, expect_all, opening, shell};
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let first = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert!(first.status.success(), "{}", stderr(&first));
+    let folder = sandbox.telmoni_dir().join("chats");
+    let record = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    let chat = record.file_stem().unwrap().to_str().unwrap();
+    let received = sandbox.work().join("received");
+    let agent = sandbox.root.join("bin").join("opencode");
+    let receive = || {
+        let mut steps = opening();
+        steps.extend([
+            expect_all(&[
+                r#""method":"session/prompt""#,
+                "hi there",
+                r#""text":"again""#,
+            ]),
+            shell("printf 'received\\n' >> received"),
+            chunk("recipient has the prompt\n"),
+        ]);
+        steps
+    };
+    let mut interrupted = receive();
+    interrupted.push(Step::UntilInputCloses);
+    support::plant_agent(&agent, &interrupted);
+    let mut child = sandbox
+        .command(&["resume", chat], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"again\nyes\n")
+        .unwrap();
+    read_until(child.stdout.as_ref().unwrap(), "recipient has the prompt\n");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    // A partially written acknowledgement has no evidentiary value.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&record)
+        .unwrap()
+        .write_all(b"{\"change\":1,\"stage\":\"received\",\"cut\":\"\xf0")
+        .unwrap();
+    for _ in 0..2 {
+        let resumed = typed(&sandbox, &["resume", chat], &path, b"");
+        assert!(resumed.status.success(), "{}", stderr(&resumed));
+        assert!(
+            stderr(&resumed).contains("delivery unknown"),
+            "{}",
+            stderr(&resumed)
+        );
+        assert_eq!(std::fs::read_to_string(&received).unwrap(), "received\n");
+    }
+    let declined = typed(
+        &sandbox,
+        &["resume", chat],
+        &path,
+        b"/retry\nno\n/handoff\n",
+    );
+    let output = stdout(&declined);
+    assert!(declined.status.success(), "{}", stderr(&declined));
+    assert!(output.contains("retry cancelled"), "{output}");
+    assert!(
+        output
+            .split("retry cancelled")
+            .last()
+            .unwrap()
+            .contains("delivery unknown"),
+        "{output}"
+    );
+    assert_eq!(std::fs::read_to_string(&received).unwrap(), "received\n");
+    let mut finished = receive();
+    finished.extend([done(3, "end_turn"), Step::UntilInputCloses]);
+    support::plant_agent(&agent, &finished);
+    let retry = typed(&sandbox, &["resume", chat], &path, b"/retry\nyes\n");
+    assert!(retry.status.success(), "{}", stderr(&retry));
+    assert!(
+        stderr(&retry).contains("Saved message:\n  | again\n? Send this to Fake?"),
+        "{}",
+        stderr(&retry)
+    );
+    let settled = typed(&sandbox, &["resume", chat], &path, b"/retry\n");
+    assert!(settled.status.success(), "{}", stderr(&settled));
+    assert!(
+        stderr(&settled).contains("no interrupted handoff to retry"),
+        "{}",
+        stderr(&settled)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&received).unwrap(),
+        "received\nreceived\n"
+    );
+}
+
+/// The journal chooses who reopens the chat without replaying a prompt at any boundary.
+#[test]
+fn a_handoff_recovers_its_last_confirmed_agent() {
+    use support::{Step, opening, opening_as, shell};
+    let sandbox = Sandbox::new();
+    let listener = |mut steps: Vec<Step>| {
+        steps.push(shell(
+            "while IFS= read -r line; do printf '%s\\n' \"$line\" >> unexpected; done",
+        ));
+        steps
+    };
+    let path = added_agent(&sandbox, &listener(opening()));
+    let target = sandbox.root.join("other");
+    support::plant_agent(
+        &target,
+        &listener(opening_as("Other", serde_json::Value::Null)),
+    );
+    let added = sandbox.run(
+        &[
+            "agent",
+            "add",
+            "other",
+            "--command",
+            target.to_str().unwrap(),
+        ],
+        &[("PATH", &path)],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let dir = sandbox.telmoni_dir().join("chats");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (i, (stage, selected, text)) in [
+        ("prepared", "Fake", "sending never started"),
+        ("approved", "Fake", "sending never started"),
+        ("sending", "Fake", "delivery unknown"),
+        ("received", "Other", "receiving agent answered"),
+        ("rejected", "Fake", "returned an error"),
+        ("declined", "Fake", "nothing was sent"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("1-{i}");
+        let working = if stage == "received" {
+            "other"
+        } else {
+            "opencode"
+        };
+        let opening = serde_json::json!({"started":1,"cwd":sandbox.work()});
+        let prepared = serde_json::json!({"working":"opencode","handoff":{
+            "id":1,"stage":"prepared","sender":"opencode","recipient":"other",
+            "sender_session":"a","recipient_session":"b","message":"review","context":"saved context"
+        }});
+        let mark = serde_json::json!({"change":1,"working":working,"stage":stage});
+        std::fs::write(
+            dir.join(format!("{id}.jsonl")),
+            format!("{opening}\n{prepared}\n{mark}\n"),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let reopened = typed(&sandbox, &["resume", &id], &path, b"/handoff\n");
+            assert!(reopened.status.success(), "{}", stderr(&reopened));
+            let shown = stdout(&reopened);
+            assert!(shown.starts_with(&format!("{selected} 1.0\n")), "{shown}");
+            assert!(shown.contains(text), "{shown}");
+            assert!(
+                shown.contains("Saved context:\n  | saved context"),
+                "{shown}"
+            );
+            assert!(shown.contains("Saved message:\n  | review"), "{shown}");
+        }
+    }
+    let mut watched = vec![shell("printf seen > retry-start")];
+    watched.extend(listener(opening_as("Other", serde_json::Value::Null)));
+    support::plant_agent(&target, &watched);
+    let declined = typed(&sandbox, &["resume", "1-2"], &path, b"/retry\nno\n");
+    assert!(declined.status.success(), "{}", stderr(&declined));
+    assert!(
+        stdout(&declined).contains("retry cancelled"),
+        "{}",
+        stdout(&declined)
+    );
+    assert!(!sandbox.work().join("retry-start").exists());
+    let removed = sandbox.run(&["agent", "remove", "opencode"], &[("PATH", &path)]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+    let mut unexpected = vec![shell("printf seen > unexpected-start")];
+    unexpected.extend(listener(opening()));
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &unexpected);
+    let opening = serde_json::json!({"started":2,"cwd":sandbox.work()});
+    let prepared = serde_json::json!({"working":"other","handoff":{
+        "id":1,"stage":"prepared","sender":"other","recipient":"opencode",
+        "sender_session":"c","recipient_session":"d","message":"review"
+    }});
+    let sending = serde_json::json!({"change":1,"working":"other","stage":"sending"});
+    std::fs::write(
+        dir.join("2-1.jsonl"),
+        format!("{opening}\n{prepared}\n{sending}\n"),
+    )
+    .unwrap();
+    let refused = typed(&sandbox, &["resume", "2-1"], &path, b"/retry\n");
+    assert!(refused.status.success(), "{}", stderr(&refused));
+    assert!(
+        stderr(&refused).contains("saved recipient `opencode` is unavailable"),
+        "{}",
+        stderr(&refused)
+    );
+    assert!(!sandbox.work().join("unexpected-start").exists());
+    assert!(!sandbox.work().join("unexpected").exists());
+}
+
+#[test]
+fn reopening_before_any_turn_keeps_the_chosen_writer() {
+    use support::{Step, opening_as};
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let other = sandbox.root.join("other");
+    let mut steps = opening_as("Second", serde_json::Value::Null);
+    steps.push(Step::UntilInputCloses);
+    support::plant_agent(&other, &steps);
+    let added = sandbox.run(
+        &[
+            "agent",
+            "add",
+            "second",
+            "--command",
+            other.to_str().unwrap(),
+        ],
+        &[("PATH", &path)],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+    let opened = typed(&sandbox, &["chat", "--agent", "second"], &path, b"");
+    assert!(opened.status.success(), "{}", stderr(&opened));
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    let id = listed
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let reopened = typed(&sandbox, &["resume", id], &path, b"");
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    assert!(
+        stdout(&reopened).starts_with("Second 1.0\n"),
+        "{}",
+        stdout(&reopened)
+    );
+}
+
+// A chat its agent never opened is none to come back to: nothing of it is
+// kept, and the next one is listed alone.
+#[test]
+fn a_chat_its_agent_never_opened_is_not_kept() {
+    use support::{Step, expect, opening};
+    let sandbox = Sandbox::new();
+    let kept = || {
+        let chats = std::fs::read_dir(sandbox.telmoni_dir().join("chats"));
+        chats.map_or(0, |all| all.flatten().count())
+    };
+    let mut refuses = opening();
+    refuses.truncate(refuses.len() - 2);
+    refuses.extend([
+        expect(r#""method":"session/new""#),
+        Step::Send(serde_json::json!({ "jsonrpc": "2.0", "id": 2,
+            "error": { "code": -32000, "message": "Authentication required" } })),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &refuses);
+    let agent = sandbox.root.join("bin/opencode");
+    let refused = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("the agent is not signed in"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(kept(), 0);
+    std::fs::write(&agent, "#!/nowhere/at/all\n").unwrap();
+    let unstarted = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert_eq!(unstarted.status.code(), Some(1));
+    assert!(
+        stderr(&unstarted).contains("starting "),
+        "{}",
+        stderr(&unstarted)
+    );
+    assert_eq!(kept(), 0);
+    support::plant_agent(&agent, &hello_agent());
+    let held = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert!(held.status.success(), "{}", stderr(&held));
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    assert_eq!(listed.lines().count(), 3, "{listed}");
+    assert!(listed.contains("  1 message  Fake  hello\n"), "{listed}");
+}
+
+// A chat that cannot write to its agent fails: only its own output going unread ends it quietly.
+#[test]
+fn chat_fails_when_its_agent_takes_no_more() {
+    let sandbox = Sandbox::new();
+    let mut steps = support::opening();
+    let opened = steps.pop().unwrap();
+    // It reads no more, and only then says its session is open: it is still
+    // there when the message comes.
+    let stays = support::shell("/bin/sleep 1");
+    steps.extend([support::shell("exec 0<&-"), opened, stays]);
+    let path = added_agent(&sandbox, &steps);
+    let out = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    stopped_and_kept(&stderr(&out));
+}
+
+// A chat whose lock cannot be taken names the file and why, and starts no agent.
+#[test]
+fn a_chat_that_cannot_take_its_lock_says_which_and_why() {
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    // A file where the chats' folder would be made.
+    std::fs::write(sandbox.telmoni_dir().join("chats"), b"").unwrap();
+    let out = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout(&out), "");
+    let said = stderr(&out);
+    assert!(
+        said.starts_with("telmoni: the chat's lock /")
+            && said.contains("/chats/")
+            && said.contains(".lock could not be taken: "),
+        "{said}"
+    );
+}
+
+/// `telmoni chat` where no file may pass one block: a write beyond that
+/// fails, the signal it brings ignored.
+#[cfg(target_os = "linux")]
+fn chat_with_a_full_disk(sandbox: &Sandbox, path: &str) -> Command {
+    let mut command = Command::new("/bin/sh");
+    command
+        .args(["-c", "trap '' XFSZ; ulimit -f 1; exec \"$0\" chat"])
+        .arg(env!("CARGO_BIN_EXE_telmoni"))
+        .current_dir(sandbox.work())
+        .env_clear()
+        .env("HOME", sandbox.home())
+        .env("PATH", path);
+    command
+}
+
+// A record that stops taking writes is said once, and the chat goes on unrecorded.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_whose_record_stops_taking_writes_says_so_once() {
+    use support::{Step, chunk, done, expect, opening};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    for turn in 0..12 {
+        steps.extend([
+            expect(r#""text":"hello""#),
+            chunk("hi there"),
+            done(3 + turn, "end_turn"),
+        ]);
+    }
+    steps.push(Step::UntilInputCloses);
+    let path = added_agent(&sandbox, &steps);
+    let lines = b"hello\n".repeat(12);
+    let out = typed_to(chat_with_a_full_disk(&sandbox, &path), &lines);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let said = stdout(&out);
+    let told = said.matches("(this chat is no longer recorded: ").count();
+    assert_eq!(told, 1, "{said}");
+    assert_eq!(said.matches("hi there").count(), 12, "{said}");
+}
+
+// ⚠ A message goes to another agent only where a chat cut short would know
+// it had: one that cannot be recorded is not sent, which is said, and the
+// agent the chat is with works on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_handoff_that_cannot_be_recorded_is_not_sent() {
+    use support::{Step, chunk, done, expect, opening, opening_as, shell};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"plan it""#),
+        chunk("a plan"),
+        done(3, "end_turn"),
+        expect(r#""text":"go on""#),
+        chunk("carried on"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let mut steps = opening_as("Other", serde_json::Value::Null);
+    steps.push(shell("IFS= read -r line && printf '%s' \"$line\" >sent"));
+    another_agent(&sandbox, &path, "other", &steps);
+    // Longer than all the record can still take.
+    let input = format!(
+        "plan it\n/other {}\nyes\n/opencode go on\n",
+        "review ".repeat(400)
+    );
+    let out = typed_to(chat_with_a_full_disk(&sandbox, &path), input.as_bytes());
+    assert!(out.status.success(), "{}", stderr(&out));
+    let said = stderr(&out);
+    assert!(
+        said.contains(
+            "(the handoff could not be saved; nothing was sent. The current chat can continue)"
+        ) && !said.contains("? Send it"),
+        "{said}"
+    );
+    // The yes was for the question that was not asked.
+    assert!(
+        said.contains("(not sent: \"yes\". It was for Other, and Fake works here;"),
+        "{said}"
+    );
+    assert!(stdout(&out).ends_with("\ncarried on\n"), "{}", stdout(&out));
+    assert!(!sandbox.work().join("sent").exists());
+}
+
+// An agent whose own program goes by another name than the registry gives it
+// is found on `PATH` by that too, started as it is when it speaks the
+// protocol.
+#[test]
+fn a_scan_finds_an_agents_own_program_on_the_path() {
+    let sandbox = Sandbox::new();
+    let bin = sandbox.root.join("bin");
+    plant_executable(&bin.join("agy"));
+    plant_executable(&bin.join("gemini"));
+    let found = stdout(&sandbox.run(&["agent", "scan"], &[("PATH", bin.to_str().unwrap())]));
+    for (row, runs) in [
+        (
+            "  antigravity-acp  Antigravity    -  PATH  ",
+            "/bin/agy acp\n",
+        ),
+        (
+            "  gemini           Gemini CLI     -  PATH  ",
+            "/bin/gemini --acp\n",
+        ),
+    ] {
+        assert!(found.contains(row) && found.contains(runs), "{found}");
+    }
+}
+
+// The settings name programs to start, so they are never read from a path
+// that a checkout the program is run in could fill.
+#[test]
+fn agents_are_not_read_from_a_folder_named_relative_to_this_one() {
+    let sandbox = Sandbox::new();
+    let planted = sandbox.work().join("settings");
+    std::fs::create_dir(&planted).unwrap();
+    std::fs::write(planted.join("config.json"), r#"{"agents":["planted"]}"#).unwrap();
+    for args in [
+        &["agent", "list"][..],
+        &["chat"],
+        &["resume"],
+        &["forget", "1-1"],
+    ] {
+        let refused = sandbox.run(args, &[("TELMONI_CONFIG_DIR", "settings")]);
+        assert_eq!(refused.status.code(), Some(1), "{args:?}");
+        assert_eq!(stdout(&refused), "", "{args:?}");
+        assert!(
+            stderr(&refused).contains("need an absolute path in TELMONI_CONFIG_DIR"),
+            "{}",
+            stderr(&refused)
+        );
+    }
+}
+
+#[test]
+fn a_registry_install_works_offline_for_listing_chat_and_readding() {
+    let sandbox = Sandbox::new();
+    let home = sandbox.telmoni_dir().join("agents/example-acp");
+    let command = home.join("package/bin/runner");
+    // Only one that chats is told to open no browser: one that is asked what
+    // it can do would leave out the ways to sign in that take one.
+    let plant = |no_browser: &str, steps: Vec<support::Step>| {
+        let mut script = vec![support::shell(&format!(
+            r#"[ "$1" = "two words" ] && [ "$EXAMPLE_MODE" = stdio ] && [ "$NO_BROWSER" = "{no_browser}" ] || exit 8"#,
+        ))];
+        script.extend(steps);
+        support::plant_agent(&command, &script);
+    };
+    plant("", support::asked("not_required", serde_json::Value::Null));
+    let installed = serde_json::json!({
+        "name": "Example", "version": "1.2.3", "command": "package/bin/runner",
+        "args": ["two words"], "env": {"EXAMPLE_MODE": "stdio"}
+    });
+    std::fs::write(home.join("agent.json"), installed.to_string()).unwrap();
+    let added = sandbox.run(&["agent", "install", "example-acp"], &[]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let list = sandbox.run(&["agent", "list", "--json"], &[]);
+    let json: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let found = &json["agents"][0];
+    assert_eq!(found["source"], "ACP Registry");
+    assert_eq!(found["command"], command.to_str().unwrap());
+    assert_eq!(found["signIn"], "notNeeded");
+    assert_eq!(found["args"], serde_json::json!(["two words"]));
+    assert_eq!(found["env"], installed["env"]);
+    plant("1", hello_agent());
+    let response = typed(&sandbox, &["chat"], "", b"hello\n");
+    assert_eq!(stdout(&response), "Fake 1.0\nhi there\n");
+    assert!(response.status.success(), "{}", stderr(&response));
+
+    assert!(
+        sandbox
+            .run(&["agent", "remove", "example-acp"], &[])
+            .status
+            .success()
+    );
+    assert!(command.is_file());
+    assert!(
+        sandbox
+            .run(&["agent", "add", "example-acp"], &[])
+            .status
+            .success()
+    );
+    let scan = stdout(&sandbox.run(&["agent", "scan"], &[]));
+    let row = scan.lines().nth(1).unwrap();
+    // All it is started with, and as a shell takes it: a person is told to
+    // run that line to see why an agent stopped.
+    let line = format!("EXAMPLE_MODE=stdio {} 'two words'", command.display());
+    assert_eq!(
+        row,
+        format!("  example-acp  Example  1.2.3  added  ACP Registry  {line}")
+    );
+    support::plant_agent(&command, &[support::shell("exit 3")]);
+    let stopped = typed(&sandbox, &["chat"], "", b"hello\n");
+    assert_eq!(
+        stderr(&stopped),
+        format!(
+            "telmoni: the agent stopped before it began: to see why, run it yourself: {line}\n"
+        )
+    );
+}
+
+#[test]
+fn discovery_is_passive_and_sign_in_guidance_comes_from_the_agent() {
+    use serde_json::json;
+    let sandbox = Sandbox::new();
+    let bin = sandbox.root.join("bin");
+    let path = bin.to_str().unwrap();
+    let cache = sandbox.telmoni_dir().join("agents");
+    std::fs::create_dir_all(&cache).unwrap();
+    // Read, it would be an error.
+    std::fs::write(sandbox.telmoni_dir().join("credentials.json"), "{").unwrap();
+    std::fs::write(cache.join(format!("path-{}.json", telmoni::agents::platform())), json!([
+        {"id":"future-acp","name":"Future","command":"runner","args":["two words"],"env":{"EXAMPLE_MODE":"stdio"}}
+    ]).to_string()).unwrap();
+
+    let plant = |steps: Vec<support::Step>| {
+        let mut script = vec![support::shell(
+            r#"echo started >> "$HOME/runs"
+[ "$#" = 1 ] && [ "$1" = "two words" ] && [ "$EXAMPLE_MODE" = stdio ] || exit 5"#,
+        )];
+        script.extend(steps);
+        support::plant_agent(&bin.join("runner"), &script);
+    };
+    plant(support::asked_with_methods(
+        "unauthenticated",
+        json!([]),
+        json!([
+            {"type":"terminal","id":"unsupported","name":"Do not use","args":["ignored"]},
+            {"type":"agent","id":"opaque","name":"Sign in","description":"Open\nFuture\u{1b} settings"}
+        ]),
+    ));
+    let run = |args: &[&str]| sandbox.run(args, &[("PATH", path)]);
+    let scan = run(&["agent", "scan"]);
+    assert!(stdout(&scan).contains("future-acp  Future    -  PATH"));
+    assert!(run(&["agent", "add", "future-acp"]).status.success());
+    assert!(!sandbox.home().join("runs").exists());
+
+    let list = run(&["agent", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(listed["agents"][0]["signInWith"], "Open Future settings");
+    assert!(!stdout(&list).contains("example.com"));
+    let human = stdout(&run(&["agent", "list"]));
+    assert!(human.contains("sign in with the agent's own program; it says: Open Future settings"));
+    assert!(!human.contains("opaque"));
+
+    let active = bin.join("active");
+    let mut ready = support::opening();
+    ready.push(support::Step::UntilInputCloses);
+    support::plant_agent(&active, &ready);
+    assert!(
+        run(&[
+            "agent",
+            "add",
+            "primary",
+            "--command",
+            active.to_str().unwrap()
+        ])
+        .status
+        .success()
+    );
+    let models = typed(&sandbox, &["chat", "--agent", "primary"], path, b"/model\n");
+    assert!(models.status.success(), "{}", stderr(&models));
+    assert!(
+        stdout(&models).contains(
+            "Sign in to Future to use these, with the agent's own program; it says: Open Future \
+             settings"
+        ),
+        "{}",
+        stdout(&models)
+    );
+    plant(hello_agent());
+    let result = typed(
+        &sandbox,
+        &["chat", "--agent", "future-acp"],
+        path,
+        b"hello\n",
+    );
+    assert_eq!(stdout(&result), "Fake 1.0\nhi there\n");
+}
+
+#[test]
+fn manual_then_installed_then_path_then_editor_win_for_one_id() {
+    use serde_json::json;
+    let sandbox = Sandbox::new();
+    let folder = sandbox.home().join(if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".local/share"
+    });
+    let editor = folder.join("example/external_agents/registry");
+    let registry = sandbox.telmoni_dir().join("agents/opencode");
+    let manual = sandbox.root.join("manual");
+    let installed = registry.join("package/local");
+    let first = sandbox.root.join("first/opencode");
+    let second = sandbox.root.join("second/opencode");
+    let other = editor.join("opencode/v_1.0.0/bin/runner");
+    for executable in [&manual, &installed, &first, &second, &other] {
+        plant_executable(executable);
+    }
+    std::fs::write(
+        editor.join("registry.json"),
+        json!({"agents":[{"id":"opencode","name":"Other",
+            "distribution":{"binary":{telmoni::agents::platform():{
+                "cmd":"./bin/runner","args":["editor"],"env":{"EXAMPLE_MODE":"editor"}
+            }}}
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        registry.join("agent.json"),
+        json!({"name":"Installed","version":"1.0.0","command":"package/local","args":[]})
+            .to_string(),
+    )
+    .unwrap();
+    let result = sandbox.run(
+        &[
+            "agent",
+            "add",
+            "opencode",
+            "--command",
+            manual.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(result.status.success());
+    let path = std::env::join_paths([first.parent().unwrap(), second.parent().unwrap()]).unwrap();
+    let path = path.to_str().unwrap();
+    for expected in [&manual, &installed, &first, &second, &other] {
+        let found = stdout(&sandbox.run(&["agent", "scan"], &[("PATH", path)]));
+        assert_eq!(found.matches("  opencode  ").count(), 1, "{found}");
+        assert!(found.contains(expected.to_str().unwrap()), "{found}");
+        if expected == &other {
+            let mut steps = vec![support::shell(
+                r#"[ "$1" = editor ] && [ "$EXAMPLE_MODE" = editor ] || exit 1"#,
+            )];
+            steps.extend(hello_agent());
+            support::plant_agent(expected, &steps);
+            let out = typed(&sandbox, &["chat"], "", b"hello\n");
+            assert_eq!(stdout(&out), "Fake 1.0\nhi there\n");
+        }
+        std::fs::remove_file(expected).unwrap();
+        if expected == &manual {
+            // ⚠ The ID is for the program the person named: with that gone it
+            // stands for no other, which they did not choose, until they do.
+            let found = stdout(&sandbox.run(&["agent", "scan"], &[("PATH", path)]));
+            assert!(!found.contains("opencode"), "{found}");
+            let out = typed(&sandbox, &["chat"], path, b"hello\n");
+            assert_eq!((out.status.code(), stdout(&out).as_str()), (Some(1), ""));
+            let gone = "`opencode` is no longer found on this machine";
+            assert!(stderr(&out).contains(gone), "{}", stderr(&out));
+            let add = || sandbox.run(&["agent", "add", "opencode"], &[("PATH", path)]);
+            let how = "which cannot be started: telmoni agent remove opencode first";
+            assert!(stderr(&add()).contains(how), "{}", stderr(&add()));
+            let removed = sandbox.run(&["agent", "remove", "opencode"], &[]);
+            assert!(removed.status.success(), "{}", stderr(&removed));
+            assert_eq!(stdout(&add()), "✓ Added opencode (Installed)\n");
+        }
+    }
+}
+
+// Settings a person wrote by hand start nothing the commands would refuse: a
+// command that is not a whole path would be the working directory's own, and
+// an ID that is none could write to the terminal. Of two commands for one ID
+// the first is it.
+#[test]
+fn settings_written_by_hand_name_agents_as_the_commands_do() {
+    let sandbox = Sandbox::new();
+    let (here, there) = (sandbox.work().join("planted"), sandbox.root.join("good"));
+    support::plant_agent(&here, &[support::shell(": >ran"), support::Step::Exit(0)]);
+    support::plant_agent(&there, &hello_agent());
+    let there = there.to_str().unwrap();
+    let odd = "odd\u{1b}[31m";
+    let settings = serde_json::json!({
+        "agents": ["here", odd, "good"],
+        "agent_commands": [
+            { "id": "here", "command": "./planted" },
+            { "id": odd, "command": there },
+            { "id": "good", "command": there, "args": ["first"] },
+            { "id": "good", "command": there, "args": ["second"] },
+            { "id": "unlisted", "command": there },
+        ],
+    });
+    std::fs::create_dir_all(sandbox.telmoni_dir()).unwrap();
+    let config = sandbox.telmoni_dir().join("config.json");
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let scanned = stdout(&sandbox.run(&["agent", "scan"], &[]));
+    let rows: Vec<&str> = scanned.lines().filter(|l| l.starts_with("  ")).collect();
+    assert_eq!(rows.len(), 2, "{scanned}");
+    assert!(rows[0].starts_with("  good "), "{scanned}");
+    assert!(rows[0].ends_with("/good first"), "{scanned}");
+    assert!(rows[1].starts_with("  unlisted "), "{scanned}");
+    let out = typed(&sandbox, &["chat", "--agent", "here"], "", b"hello\n");
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(!sandbox.work().join("ran").exists());
+    let out = typed(&sandbox, &["chat", "--agent", "good"], "", b"hello\n");
+    assert_eq!(stdout(&out), "Fake 1.0\nhi there\n", "{}", stderr(&out));
+    // Any of them can be taken out again.
+    for id in ["here", odd, "good", "unlisted"] {
+        let removed = sandbox.run(&["agent", "remove", id], &[]);
+        assert!(removed.status.success(), "{id:?}: {}", stderr(&removed));
+    }
+    let left = std::fs::read_to_string(&config).unwrap();
+    assert_eq!(left, "{}");
+}
+
+/// Swaps two files so an interrupted undo or redo can leave both holding
+/// the same text. The other text then lives only in the snapshots.
+fn swapped(sandbox: &Sandbox, undo: bool) -> (String, String) {
+    use support::{Step, done, edit, expect, opening};
+    sandbox.checkout();
+    std::fs::write(sandbox.work().join("a.txt"), "one\n").unwrap();
+    std::fs::write(sandbox.work().join("b.txt"), "two\n").unwrap();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"swap""#),
+        edit("a.txt", Some("one\n"), "two\n"),
+        edit("b.txt", Some("two\n"), "one\n"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(sandbox, &steps);
+    let input = if undo { "swap\n/undo\nyes\n" } else { "swap\n" };
+    let made = typed(sandbox, &["chat"], &path, input.as_bytes());
+    assert!(made.status.success(), "{}", stderr(&made));
+    let expected = if undo {
+        ["one\n", "two\n"]
+    } else {
+        ["two\n", "one\n"]
+    };
+    let actual =
+        ["a.txt", "b.txt"].map(|name| std::fs::read_to_string(sandbox.work().join(name)).unwrap());
+    assert_eq!(actual, expected);
+    (sandbox.held(), path)
+}
+
+/// Leaves the record of `chat` as one killed as it put `paths` back leaves
+/// it: its last line says what was begun. Returns the folder it is in.
+fn killed_restoring(sandbox: &Sandbox, chat: &str, what: &str, paths: &[&str]) -> PathBuf {
+    let chats = sandbox.telmoni_dir().join("chats");
+    let record = chats.join(format!("{chat}.jsonl"));
+    let held = std::fs::read_to_string(&record).unwrap();
+    let mut rows = held.lines().rev();
+    let was = rows
+        .find_map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            Some(row.get("snapshot")?.as_str()?.to_owned())
+        })
+        .unwrap();
+    let begun = serde_json::json!({ "restoring": what, "of": 1, "token": "7-9", "was": was,
+        "paths": paths });
+    std::fs::write(&record, format!("{held}{begun}\n")).unwrap();
+    chats
+}
+
+/// How a chat that is kept is told to be deleted all the same.
+fn by_hand(sandbox: &Sandbox, chat: &str) -> String {
+    let kept = sandbox.telmoni_dir().join("chats").join(chat);
+    format!(
+        "To delete it by hand, remove the record {0}.jsonl and the snapshots in {0}.files",
+        kept.display()
+    )
+}
+
+/// Has a turn change `a.txt` and `ro/b.txt`, each from the first of its texts
+/// to the second, and undoes it while nothing can be written in `ro`: that
+/// file is left, and nothing was cut short. Returns the chat; none where a
+/// folder's mode stops nobody, as it does not stop root.
+fn half_undone(sandbox: &Sandbox, a: [&str; 2], b: [&str; 2]) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    use support::{Step, done, edit, expect, opening};
+    sandbox.checkout();
+    let ro = sandbox.work().join("ro");
+    std::fs::create_dir(&ro).unwrap();
+    std::fs::write(sandbox.work().join("a.txt"), a[0]).unwrap();
+    std::fs::write(ro.join("b.txt"), b[0]).unwrap();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"go""#),
+        edit("a.txt", Some(a[0]), a[1]),
+        edit("ro/b.txt", Some(b[0]), b[1]),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(sandbox, &steps);
+    let made = typed(sandbox, &["chat"], &path, b"go\n");
+    assert!(made.status.success(), "{}", stderr(&made));
+    let chat = sandbox.held();
+    let mut again = opening();
+    again.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+    let lock = |mode| {
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    lock(0o555);
+    let stops = std::fs::write(ro.join("probe"), "").is_err();
+    let undone = typed(sandbox, &["resume", &chat], &path, b"/undo\nyes\n");
+    lock(0o755);
+    assert!(undone.status.success(), "{}", stderr(&undone));
+    if !stops {
+        return None;
+    }
+    let read = |name: &str| std::fs::read_to_string(sandbox.work().join(name)).unwrap();
+    assert_eq!([read("a.txt"), read("ro/b.txt")], [a[0], b[1]]);
+    Some(chat)
+}
+
+// A chat that was killed in the middle of an undo is not forgotten while its
+// snapshots alone hold what a file is to have back, nor where its folder is
+// not there to look at: it is kept, and how to go on is said. It is forgotten
+// once the undo is finished, or once an empty folder is there.
+#[test]
+fn a_chat_is_not_forgotten_while_it_alone_holds_what_a_file_held() {
+    use support::{Step, opening};
+    for gone in [false, true] {
+        let sandbox = Sandbox::new();
+        let (chat, path) = swapped(&sandbox, false);
+        let at = |name: &str| sandbox.work().join(name);
+        let chats = killed_restoring(&sandbox, &chat, "undo", &["a.txt", "b.txt"]);
+        // The first is back, and what it held is not yet in the other.
+        std::fs::write(at("a.txt"), "one\n").unwrap();
+        if gone {
+            std::fs::remove_dir_all(sandbox.work()).unwrap();
+        }
+
+        let mut forget = sandbox.command(&["forget", &chat], &[]);
+        let refused = forget.current_dir(&sandbox.root).output().unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+        let why = if gone {
+            format!(
+                ", and its folder {} is not there to tidy up in, so the chat is kept: to forget \
+                 it all the same, make an empty folder there first",
+                sandbox.work().display()
+            )
+        } else {
+            format!(
+                ". Put back: a.txt. Not put back: b.txt. Only this chat's snapshots still hold \
+                 what is to be in b.txt, so the chat is kept: telmoni resume reopens it, and \
+                 /undo then tries the rest again. {}",
+                by_hand(&sandbox, &chat)
+            )
+        };
+        assert_eq!(
+            stderr(&refused),
+            format!("telmoni: An undo of Fake's turn (\"swap\") was cut short{why}\n")
+        );
+        assert!(chats.join(format!("{chat}.files")).is_dir());
+
+        if gone {
+            std::fs::create_dir(sandbox.work()).unwrap();
+        } else {
+            let mut again = opening();
+            again.push(Step::UntilInputCloses);
+            support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+            let finished = typed(&sandbox, &["resume", &chat], &path, b"/undo\nyes\n");
+            assert!(finished.status.success(), "{}", stderr(&finished));
+            assert_eq!(std::fs::read_to_string(at("b.txt")).unwrap(), "two\n");
+        }
+        let forgot = sandbox.run(&["forget", &chat], &[]);
+        assert!(forgot.status.success(), "{}", stderr(&forgot));
+        assert_eq!(std::fs::read_dir(&chats).unwrap().count(), 0);
+    }
+}
+
+// An empty folder made where a chat's folder was lets the chat be forgotten
+// also inside a repository, where the snapshots can then be read and tell
+// what was not put back. ⚠ The chat was once kept all the same, against what
+// it had just said.
+#[test]
+fn an_empty_folder_inside_a_repository_lets_its_chat_be_forgotten() {
+    use support::{Step, done, edit, expect, opening};
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let sub = sandbox.work().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "two\n").unwrap();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"swap""#),
+        edit("a.txt", Some("one\n"), "two\n"),
+        edit("b.txt", Some("two\n"), "one\n"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let mut command = sandbox.command(&["chat"], &[("PATH", &path)]);
+    command.current_dir(&sub);
+    let made = typed_to(command, b"swap\n");
+    assert!(made.status.success(), "{}", stderr(&made));
+    let mut kept = std::fs::read_dir(sandbox.telmoni_dir().join("chats")).unwrap();
+    let chat = kept.find_map(|file| {
+        let name = file.unwrap().file_name();
+        name.to_str()?.strip_suffix(".jsonl").map(str::to_owned)
+    });
+    let chat = chat.unwrap();
+    let chats = killed_restoring(&sandbox, &chat, "undo", &["a.txt", "b.txt"]);
+    // The first is back, and what it held is not yet in the other.
+    std::fs::write(sub.join("a.txt"), "one\n").unwrap();
+    let forget = || {
+        let mut forget = sandbox.command(&["forget", &chat], &[]);
+        forget.current_dir(&sandbox.root).output().unwrap()
+    };
+    let undo = "An undo of Fake's turn (\"swap\") was cut short";
+
+    let kept = forget();
+    assert_eq!(kept.status.code(), Some(1), "{}", stdout(&kept));
+    assert_eq!(
+        stderr(&kept),
+        format!(
+            "telmoni: {undo}. Put back: a.txt. Not put back: b.txt. Only this chat's snapshots \
+             still hold what is to be in b.txt, so the chat is kept: telmoni resume reopens it, \
+             and /undo then tries the rest again. {}\n",
+            by_hand(&sandbox, &chat)
+        )
+    );
+
+    std::fs::remove_dir_all(&sub).unwrap();
+    let gone = forget();
+    assert_eq!(gone.status.code(), Some(1), "{}", stdout(&gone));
+    assert_eq!(
+        stderr(&gone),
+        format!(
+            "telmoni: {undo}, and its folder {} is not there to tidy up in, so the chat is kept: \
+             to forget it all the same, make an empty folder there first\n",
+            sub.display()
+        )
+    );
+
+    std::fs::create_dir(&sub).unwrap();
+    let forgot = forget();
+    assert!(forgot.status.success(), "{}", stderr(&forgot));
+    assert_eq!(
+        stdout(&forgot),
+        format!(
+            "({undo}. Put back: none. Not put back: a.txt, b.txt)\n✓ Forgot {chat}; each agent's \
+             own record of its session is its own, and is kept\n"
+        )
+    );
+    assert_eq!(std::fs::read_dir(&chats).unwrap().count(), 0);
+}
+
+#[test]
+fn forget_keeps_a_chat_with_a_damaged_record() {
+    let sandbox = Sandbox::new();
+    let (chat, _) = swapped(&sandbox, false);
+    let chats = killed_restoring(&sandbox, &chat, "undo", &["a.txt", "b.txt"]);
+    let record = chats.join(format!("{chat}.jsonl"));
+    let files = record.with_extension("files");
+    std::fs::write(sandbox.work().join("a.txt"), "one\n").unwrap();
+    let held = std::fs::read_to_string(&record).unwrap();
+    let temporary = sandbox.work().join(".telmoni-put-back-7-9-1");
+    std::fs::write(&temporary, "mine").unwrap();
+    let begun = held.lines().last().unwrap();
+    let bad_start = begun.replace("\"restoring\"", "\"restorinX\"");
+    let bad_end = format!(
+        "{begun}\n{}",
+        r#"{"undo":1,"paths":["a.txt","b.txt",null]}"#
+    );
+    for (key, bad) in [
+        ("\"cwd\"", "broken"),
+        ("\"by\"", "{"),
+        ("\"restoring\"", "broken"),
+        ("\"cwd\"", "{}"),
+        ("\"restoring\"", r#"{"restoring":"undo","of":1}"#),
+        ("\"restoring\"", &bad_end),
+        ("\"restoring\"", &bad_start),
+    ] {
+        let row = held.lines().find(|row| row.contains(key)).unwrap();
+        let damaged = held.replacen(row, bad, 1);
+        std::fs::write(&record, &damaged).unwrap();
+        let result = sandbox.run(&["forget", &chat], &[]);
+        assert_eq!(result.status.code(), Some(1), "{}", stdout(&result));
+        let why = stderr(&result);
+        for part in [
+            "damaged",
+            "by hand",
+            record.to_str().unwrap(),
+            files.to_str().unwrap(),
+        ] {
+            assert!(why.contains(part), "{why}");
+        }
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), damaged);
+        assert!(files.join("objects").is_dir());
+        assert_eq!(std::fs::read_to_string(&temporary).unwrap(), "mine");
+    }
+}
+
+#[test]
+fn an_unreadable_chat_is_kept_and_resume_explains_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let (chat, _) = swapped(&sandbox, false);
+    let chats = killed_restoring(&sandbox, &chat, "undo", &["a.txt", "b.txt"]);
+    let record = chats.join(format!("{chat}.jsonl"));
+    let files = record.with_extension("files");
+    std::fs::write(sandbox.work().join("a.txt"), "one\n").unwrap();
+    std::fs::set_permissions(&record, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&record).is_ok() {
+        return; // The test may run as root.
+    }
+    let listed = sandbox.run(&["resume"], &[]);
+    assert!(listed.status.success() && !stdout(&listed).contains(&chat));
+    let kept = sandbox.run(&["forget", &chat], &[]);
+    assert_eq!(kept.status.code(), Some(1), "{}", stdout(&kept));
+    let why = stderr(&kept);
+    assert!(
+        why.contains(files.to_str().unwrap()) && why.contains("by hand"),
+        "{why}"
+    );
+    assert!(record.is_file() && files.join("objects").is_dir());
+    let resumed = sandbox.run(&["resume", &chat], &[]);
+    assert_eq!(resumed.status.code(), Some(1));
+    for result in [resumed, kept] {
+        let why = stderr(&result);
+        assert!(
+            why.contains("could not read") && why.contains(record.to_str().unwrap()),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn forget_checks_an_interrupted_undo_or_redo_even_after_reopening() {
+    use std::io::Write;
+    use support::{Step, opening};
+    for (what, first, second) in [("undo", "one\n", "two\n"), ("redo", "two\n", "one\n")] {
+        let sandbox = Sandbox::new();
+        let (chat, path) = swapped(&sandbox, what == "redo");
+        let chats = killed_restoring(&sandbox, &chat, what, &["a.txt", "b.txt"]);
+        let record = chats.join(format!("{chat}.jsonl"));
+        std::fs::write(sandbox.work().join("a.txt"), first).unwrap();
+        // A complete-looking end without its newline was never committed.
+        let end = serde_json::json!({ what: 1, "paths": ["a.txt", "b.txt"] });
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&record)
+            .unwrap()
+            .write_all(end.to_string().as_bytes())
+            .unwrap();
+        let kept = sandbox.run(&["forget", &chat], &[]);
+        assert_eq!(kept.status.code(), Some(1), "{}", stdout(&kept));
+        assert!(stderr(&kept).contains("b.txt"), "{}", stderr(&kept));
+        let mut again = opening();
+        again.push(Step::UntilInputCloses);
+        support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+        let temporary = sandbox.work().join(".telmoni-put-back-7-9-1");
+        for _ in 0..2 {
+            let resumed = typed(&sandbox, &["resume", &chat], &path, b"");
+            assert!(resumed.status.success(), "{}", stderr(&resumed));
+            // A file made after recovery is ours, even if it reuses a temporary name.
+            std::fs::write(&temporary, "mine").unwrap();
+            let kept = sandbox.run(&["forget", &chat], &[]);
+            assert_eq!(kept.status.code(), Some(1), "{}", stdout(&kept));
+            let why = stderr(&kept);
+            assert!(
+                why.contains("b.txt")
+                    && why.contains(&format!("/{what}"))
+                    && why.ends_with(&format!(". {}\n", by_hand(&sandbox, &chat))),
+                "{why}"
+            );
+            assert!(record.is_file() && record.with_extension("files").is_dir());
+            assert_eq!(std::fs::read_to_string(&temporary).unwrap(), "mine");
+        }
+        // The missing text has a home again. The old operation needs no cleanup.
+        std::fs::write(sandbox.work().join("b.txt"), second).unwrap();
+        let forgot = sandbox.run(&["forget", &chat], &[]);
+        assert!(forgot.status.success(), "{}", stderr(&forgot));
+        assert_eq!(std::fs::read_to_string(&temporary).unwrap(), "mine");
+        assert!(
+            stdout(&forgot).starts_with("✓ Forgot"),
+            "{}",
+            stdout(&forgot)
+        );
+    }
+}
+
+// A row is in the record once its newline is. An undo whose last row lacks
+// it, whole as that looks, was cut short: so it is for the chat reopened,
+// which marks the row for good and says what the undo had done, and for the
+// chat forgotten, reopened first or not. The list shows the chat as before.
+#[test]
+fn an_undo_whose_last_row_lacks_its_newline_was_cut_short() {
+    use support::{Step, opening};
+    let undid = "The developer undid Fake's turn (\"swap\") in the files, putting 2 files back \
+                 as before it: a.txt, b.txt";
+    for reopens in [true, false] {
+        let sandbox = Sandbox::new();
+        let (chat, path) = swapped(&sandbox, true);
+        let chats = sandbox.telmoni_dir().join("chats");
+        let record = chats.join(format!("{chat}.jsonl"));
+        let held = std::fs::read_to_string(&record).unwrap();
+        let whole = held.strip_suffix('\n').unwrap();
+        let last: serde_json::Value = serde_json::from_str(whole.lines().last().unwrap()).unwrap();
+        assert_eq!((&last["undo"], &last["told"]), (&1.into(), &undid.into()));
+        std::fs::write(&record, whole).unwrap();
+
+        let listed = stdout(&sandbox.run(&["resume"], &[]));
+        assert!(listed.contains("  1 message  Fake  swap\n"), "{listed}");
+        if reopens {
+            let mut again = opening();
+            again.push(Step::UntilInputCloses);
+            support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+            let reopened = typed(&sandbox, &["resume", &chat], &path, b"");
+            assert!(reopened.status.success(), "{}", stderr(&reopened));
+            let cut = format!("{undid}; the chat was cut short in the middle of it");
+            let drawn = stdout(&reopened);
+            assert!(drawn.ends_with(&format!("({cut})\n")), "{drawn}");
+            assert_eq!(
+                stderr(&reopened),
+                "(/redo takes that back; each agent is told when it is next sent a message)\n"
+            );
+            // The row is marked where it ends, and all before it is as it was.
+            let now = std::fs::read_to_string(&record).unwrap();
+            let since = now.strip_prefix(&format!("{whole}!\n"));
+            let since: Vec<serde_json::Value> = since
+                .unwrap_or_else(|| panic!("{now}"))
+                .lines()
+                .map(|row| serde_json::from_str(row).unwrap())
+                .collect();
+            assert!(since[0].get("reopened").is_some(), "{now}");
+            let end = since.last().unwrap();
+            assert_eq!((&end["undo"], &end["told"]), (&1.into(), &cut.into()));
+            assert_eq!(end["paths"], serde_json::json!(["a.txt", "b.txt"]));
+        }
+        let forgot = sandbox.run(&["forget", &chat], &[]);
+        assert!(forgot.status.success(), "{}", stderr(&forgot));
+        // Reopened, the chat has finished with it, and has no more to say of it.
+        let cut = if reopens {
+            ""
+        } else {
+            "(An undo of Fake's turn (\"swap\") was cut short. Put back: a.txt, b.txt. Not put \
+             back: none)\n"
+        };
+        assert_eq!(
+            stdout(&forgot),
+            format!(
+                "{cut}✓ Forgot {chat}; each agent's own record of its session is its own, and is \
+                 kept\n"
+            )
+        );
+        let files =
+            ["a.txt", "b.txt"].map(|name| std::fs::read_to_string(sandbox.work().join(name)));
+        assert_eq!(files.map(Result::unwrap), ["one\n", "two\n"]);
+        assert_eq!(std::fs::read_dir(&chats).unwrap().count(), 0);
+    }
+}
+
+// An undo that could not write a file was not cut short, and is not said to
+// be. The chat is forgotten without a word about it, but where it alone holds
+// what that file had, or where its folder is not there to look in.
+#[test]
+fn an_undo_that_left_a_file_is_not_said_to_be_cut_short() {
+    let undo = "telmoni: An undo of Fake's turn (\"go\") left some files as they were";
+    let edited = ["old\n", "new\n"];
+    for (a, b, gone) in [
+        (edited, edited, false),
+        (edited, edited, true),
+        (["one\n", "two\n"], ["two\n", "one\n"], false),
+    ] {
+        let sandbox = Sandbox::new();
+        let Some(chat) = half_undone(&sandbox, a, b) else {
+            return;
+        };
+        if gone {
+            std::fs::remove_dir_all(sandbox.work()).unwrap();
+        }
+        let forget = || {
+            let mut forget = sandbox.command(&["forget", &chat], &[]);
+            forget.current_dir(&sandbox.root).output().unwrap()
+        };
+        let mut forgot = forget();
+        if gone {
+            let folder = sandbox.work();
+            assert_eq!(
+                stderr(&forgot),
+                format!(
+                    "{undo}, and its folder {} is not there to look in, so the chat is kept: to \
+                     forget it all the same, make an empty folder there first\n",
+                    folder.display()
+                )
+            );
+            std::fs::create_dir(folder).unwrap();
+            forgot = forget();
+        } else if a != b {
+            assert_eq!(
+                stderr(&forgot),
+                format!(
+                    "{undo}. Put back: a.txt. Not put back: ro/b.txt. Only this chat's snapshots \
+                     still hold what is to be in ro/b.txt, so the chat is kept: telmoni resume \
+                     reopens it, and /undo then tries the rest again. {}\n",
+                    by_hand(&sandbox, &chat)
+                )
+            );
+            std::fs::write(sandbox.work().join("ro/b.txt"), b[0]).unwrap();
+            forgot = forget();
+        }
+        assert!(forgot.status.success(), "{}", stderr(&forgot));
+        assert!(
+            stdout(&forgot).starts_with("✓ Forgot"),
+            "{}",
+            stdout(&forgot)
+        );
+    }
+}
+
+// Where the snapshots can't be read, nothing tells whether the chat alone
+// holds what a file held: it is kept, and why is said. ⚠ What the undo had
+// taken away is back all the same: only the record knows which file it is,
+// and the person is told how to delete that.
+#[test]
+fn a_chat_kept_as_its_snapshots_cannot_be_read_gives_back_what_was_taken_away() {
+    for (damaged, why) in [
+        (false, "this folder is not in a Git working tree"),
+        (true, "the record or the snapshots may be damaged"),
+    ] {
+        let sandbox = Sandbox::new();
+        let (chat, _) = swapped(&sandbox, false);
+        let chats = killed_restoring(&sandbox, &chat, "undo", &["a.txt", "b.txt"]);
+        let at = |name: &str| sandbox.work().join(name);
+        // As it is once the first is back, and the second is taken away.
+        std::fs::write(at("a.txt"), "one\n").unwrap();
+        std::fs::rename(at("b.txt"), at(".telmoni-put-back-7-9-1-was")).unwrap();
+        let record = chats.join(format!("{chat}.jsonl"));
+        if damaged {
+            let held = std::fs::read_to_string(&record).unwrap();
+            let row = held.lines().find(|row| row.contains("\"by\"")).unwrap();
+            let mut turn: serde_json::Value = serde_json::from_str(row).unwrap();
+            turn["snapshot"] = "broken".into();
+            std::fs::write(&record, held.replacen(row, &turn.to_string(), 1)).unwrap();
+        } else {
+            std::fs::remove_dir_all(at(".git")).unwrap();
+        }
+        let kept = sandbox.run(&["forget", &chat], &[]);
+        assert_eq!(kept.status.code(), Some(1), "{}", stdout(&kept));
+        assert_eq!(
+            stderr(&kept),
+            format!(
+                "telmoni: An undo of Fake's turn (\"swap\") was cut short, and the snapshots of \
+                 its files could not be read: {why}. The chat is kept. {}\n",
+                by_hand(&sandbox, &chat)
+            )
+        );
+        assert_eq!(std::fs::read_to_string(at("b.txt")).unwrap(), "one\n");
+        assert!(!at(".telmoni-put-back-7-9-1-was").exists());
+        assert!(record.is_file() && record.with_extension("files").is_dir());
+    }
+}
+
+// A chat whose record lacks its start is still the person's, and is not said
+// to be none of theirs: it can't be reopened, and why is said. One that has no
+// whole row, as a crash can leave a chat that had just begun, holds nothing
+// and can be forgotten.
+#[test]
+fn a_chat_whose_record_lacks_its_start_is_not_said_to_be_no_chat() {
+    for (start, goes_on) in [
+        ("{\"chat\":1,\"cw", true),
+        ("{\"chat\":1,\"cw", false),
+        ("", false),
+    ] {
+        let sandbox = Sandbox::new();
+        let (chat, path) = swapped(&sandbox, false);
+        let chats = sandbox.telmoni_dir().join("chats");
+        let record = chats.join(format!("{chat}.jsonl"));
+        let held = std::fs::read_to_string(&record).unwrap();
+        let (_, rest) = held.split_once('\n').unwrap();
+        let rest = if goes_on {
+            format!("\n{rest}")
+        } else {
+            String::new()
+        };
+        std::fs::write(&record, format!("{start}{rest}")).unwrap();
+
+        let refused = typed(&sandbox, &["resume", &chat], &path, b"");
+        assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+        assert_eq!(
+            stderr(&refused),
+            format!(
+                "telmoni: the start of the chat's record {} is missing or damaged, so the chat \
+                 cannot be reopened\n",
+                record.display()
+            )
+        );
+        let forgot = sandbox.run(&["forget", &chat], &[]);
+        assert_eq!(forgot.status.success(), !goes_on, "{}", stderr(&forgot));
+        assert_eq!(record.exists(), goes_on);
+    }
+}
+
+#[test]
+fn forget_allows_a_later_edit_after_a_finished_undo() {
+    let sandbox = Sandbox::new();
+    let (chat, _) = swapped(&sandbox, true);
+    let file = sandbox.work().join("a.txt");
+    std::fs::write(&file, "mine\n").unwrap();
+    let forgot = sandbox.run(&["forget", &chat], &[]);
+    assert!(forgot.status.success(), "{}", stderr(&forgot));
+    assert!(
+        stdout(&forgot).starts_with("✓ Forgot"),
+        "{}",
+        stdout(&forgot)
+    );
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "mine\n");
+}
+
+#[test]
+fn forget_accepts_a_cut_short_row_with_or_without_the_reopen_marker() {
+    use std::io::Write;
+    for tail in [
+        b"{\"cut\":\"\xf0".as_slice(),
+        b"{\"cut\":\"\xf0!\n{\"reopened\":1}\n",
+    ] {
+        let sandbox = Sandbox::new();
+        let (chat, _) = swapped(&sandbox, false);
+        let record = sandbox
+            .telmoni_dir()
+            .join("chats")
+            .join(format!("{chat}.jsonl"));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(record)
+            .unwrap()
+            .write_all(tail)
+            .unwrap();
+        let forgot = sandbox.run(&["forget", &chat], &[]);
+        assert!(forgot.status.success(), "{}", stderr(&forgot));
+    }
+}
+
+// A chat that was killed in the middle of an undo can be forgotten with no
+// agent there to open it: what the undo had taken away is where it was, what
+// it had come to is said where a snapshot tells, and what nothing else may
+// hold is kept, and named.
+#[test]
+fn a_chat_killed_in_the_middle_of_an_undo_can_be_forgotten() {
+    use support::{Step, done, edit, expect, opening};
+    for (lost, saved) in [(false, false), (true, false), (false, true)] {
+        let sandbox = Sandbox::new();
+        sandbox.checkout();
+        let at = |name: &str| sandbox.work().join(name);
+        let mut steps = opening();
+        steps.push(expect(r#""text":"go""#));
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(at(name), "old\n").unwrap();
+            steps.push(edit(name, Some("old\n"), "new\n"));
+        }
+        steps.extend([done(3, "end_turn"), Step::UntilInputCloses]);
+        let path = added_agent(&sandbox, &steps);
+        let made = typed(&sandbox, &["chat"], &path, b"go\n");
+        assert!(made.status.success(), "{}", stderr(&made));
+        let chat = sandbox.held();
+        let chats = killed_restoring(&sandbox, &chat, "undo", &["a.txt", "b.txt"]);
+        // As it is once one file is put back, and the other is taken away.
+        std::fs::write(at("a.txt"), "old\n").unwrap();
+        let aside = ".telmoni-put-back-7-9-1-was";
+        std::fs::rename(at("b.txt"), at(aside)).unwrap();
+        std::fs::write(at(".telmoni-put-back-7-9-1"), "old\n").unwrap();
+        if lost {
+            std::fs::remove_dir_all(chats.join(format!("{chat}.files"))).unwrap();
+        }
+        if saved {
+            // The person saved both: in its place, and where it was open still.
+            std::fs::write(at("b.txt"), "mine\n").unwrap();
+            std::fs::write(at(aside), "mine too\n").unwrap();
+        }
+
+        let forgot = sandbox.run(&["forget", &chat], &[]);
+        assert!(forgot.status.success(), "{}", stderr(&forgot));
+        let kept = "(what stood where a file was put back, and no snapshot is known to hold, is \
+                    kept as .telmoni-put-back-7-9-1-was)\n";
+        let undo = "An undo of Fake's turn (\"go\") was cut short";
+        let came = if lost {
+            format!(
+                "({undo}, and no snapshot tells which of these files it had put back: a.txt, \
+                 b.txt)\n"
+            )
+        } else {
+            format!("({undo}. Put back: a.txt. Not put back: b.txt)\n")
+        };
+        let kept = if saved { kept } else { "" };
+        assert_eq!(
+            stdout(&forgot),
+            format!(
+                "{kept}{came}✓ Forgot {chat}; each agent's own record of its session is its own, \
+                 and is kept\n"
+            )
+        );
+        let read = |name: &str| std::fs::read_to_string(at(name)).ok();
+        assert_eq!(read("a.txt").as_deref(), Some("old\n"));
+        let (b, beside) = match saved {
+            true => ("mine\n", Some("mine too\n")),
+            false => ("new\n", None),
+        };
+        assert_eq!(read("b.txt").as_deref(), Some(b));
+        assert_eq!(read(aside).as_deref(), beside);
+        assert_eq!(read(".telmoni-put-back-7-9-1"), None);
+        let left: Vec<_> = std::fs::read_dir(&chats).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+}
+
+// A chat killed in the middle of an undo loses no file: each is there, as
+// the turn left it or as the undo does. Opened again it puts away what it had
+// set aside and says what it had done, and the undo can then be finished.
+#[test]
+fn a_chat_killed_in_the_middle_of_an_undo_loses_no_file() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    use support::{Step, done, edit, expect, opening};
+    const MANY: usize = 300;
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let names: Vec<String> = (0..MANY).map(|n| format!("f{n:03}")).collect();
+    let read = |name: &String| std::fs::read_to_string(sandbox.work().join(name));
+    for name in &names {
+        std::fs::write(sandbox.work().join(name), "old\n").unwrap();
+    }
+    let mut steps = opening();
+    steps.push(expect(r#""text":"go""#));
+    steps.extend(names.iter().map(|name| edit(name, Some("old\n"), "new\n")));
+    steps.extend([done(3, "end_turn"), Step::UntilInputCloses]);
+    let path = added_agent(&sandbox, &steps);
+    let made = typed(&sandbox, &["chat"], &path, b"go\n");
+    assert!(made.status.success(), "{}", stderr(&made));
+    let chat = sandbox.held();
+    let mut again = opening();
+    again.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+
+    let mut undoing = sandbox
+        .command(&["resume", &chat], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = undoing.stdin.take().unwrap();
+    input.write_all(b"/undo\nyes\n").unwrap();
+    let begun = std::time::Instant::now();
+    while read(&names[0]).ok().as_deref() != Some("old\n") {
+        assert!(begun.elapsed().as_secs() < 20, "nothing was put back");
+    }
+    undoing.kill().unwrap();
+    undoing.wait().unwrap();
+
+    let opened = typed(&sandbox, &["resume", &chat], &path, b"/quit\n");
+    assert!(opened.status.success(), "{}", stderr(&opened));
+    let said = stdout(&opened);
+    let held: Vec<String> = names.iter().map(|name| read(name).unwrap()).collect();
+    let back = held.iter().filter(|held| *held == "old\n").count();
+    assert!((1..MANY).contains(&back), "killed too late to tell: {said}");
+    assert!(held.iter().all(|held| held == "old\n" || held == "new\n"));
+    let files = if back == 1 {
+        "1 file"
+    } else {
+        &format!("{back} files")
+    };
+    assert!(
+        said.contains(&format!("putting {files} back as before it: f000"))
+            && said.contains("; the chat was cut short in the middle of it)\n"),
+        "{said}"
+    );
+    let there = std::fs::read_dir(sandbox.work()).unwrap().count();
+    assert_eq!(there, MANY + 1, "the files and the repository alone");
+
+    let finished = typed(&sandbox, &["resume", &chat], &path, b"/undo\nyes\n");
+    let rest = MANY - back;
+    assert!(
+        stderr(&finished).contains(&format!("? Put these {rest} files back?"))
+            || rest == 1 && stderr(&finished).contains("? Put this file back?"),
+        "{}",
+        stderr(&finished)
+    );
+    assert!(names.iter().all(|name| read(name).unwrap() == "old\n"));
+    let forgot = sandbox.run(&["forget", &chat], &[]);
+    assert!(forgot.status.success(), "{}", stderr(&forgot));
+}
+
+// An agent may have any name, the record's own word for the person too: what
+// it says is not taken for the person's, where the chats are listed and where
+// one is reopened.
+#[test]
+fn an_agent_called_developer_is_not_taken_for_the_person() {
+    use support::{Step, opening};
+    let sandbox = Sandbox::new();
+    let program = sandbox.root.join("agent");
+    support::plant_agent(&program, &hello_agent());
+    let program = program.to_str().unwrap();
+    let added = sandbox.run(&["agent", "add", "developer", "--command", program], &[]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let first = typed(&sandbox, &["chat"], "", b"hello\n");
+    assert_eq!(stdout(&first), "Fake 1.0\nhi there\n", "{}", stderr(&first));
+    let chat = sandbox.held();
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    assert!(
+        listed.contains(&format!("  {chat}  just now  1 message  Fake  hello\n")),
+        "{listed}"
+    );
+
+    let mut again = opening();
+    again.push(Step::UntilInputCloses);
+    support::plant_agent(std::path::Path::new(program), &again);
+    let reopened = typed(&sandbox, &["resume", &chat], "", b"/quit\n");
+    let drawn = stdout(&reopened);
+    assert!(
+        drawn.contains("\n> hello (to Fake)\n[Fake]\nhi there\n"),
+        "{drawn}"
+    );
+}
+
+/// Another stand-in playing `steps`, added by its command as `id`.
+fn another_agent(sandbox: &Sandbox, path: &str, id: &str, steps: &[support::Step]) {
+    let program = sandbox.root.join(id);
+    support::plant_agent(&program, steps);
+    let program = program.to_str().unwrap();
+    let added = sandbox.run(
+        &["agent", "add", id, "--command", program],
+        &[("PATH", path)],
+    );
+    assert!(added.status.success(), "{}", stderr(&added));
+}
+
+/// `opening`, then an answer to each prompt with one of `said`; every message
+/// it is sent is kept in `kept`.
+fn answering(kept: &Path, opening: Vec<support::Step>, said: &[&str]) -> Vec<support::Step> {
+    use support::{Step, chunk, done, expect};
+    let mut steps = vec![Step::Keep(kept.to_owned())];
+    steps.extend(opening);
+    for (said, id) in said.iter().zip(3..) {
+        steps.extend([
+            expect(r#""method":"session/prompt""#),
+            chunk(said),
+            done(id, "end_turn"),
+        ]);
+    }
+    steps.push(Step::UntilInputCloses);
+    steps
+}
+
+/// What `shown` has quoted under `heading`, as it was before it was quoted.
+fn quoted_under(shown: &str, heading: &str) -> String {
+    let (_, after) = shown
+        .split_once(&format!("{heading}\n"))
+        .unwrap_or_else(|| panic!("no {heading:?} in {shown}"));
+    after
+        .lines()
+        .map_while(|line| line.strip_prefix("  | "))
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+/// How `child` ended, given `limit` to: one still running then is killed.
+fn ended_within(
+    child: &mut std::process::Child,
+    limit: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < until {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    None
+}
+
+/// `telmoni <line>`, a shell's line, at a terminal of its own, too wide to
+/// fold a line: what is typed there is written to its input, and what it
+/// shows is read from its output.
+#[cfg(target_os = "linux")]
+fn at_a_terminal(sandbox: &Sandbox, path: &str, line: &str) -> std::process::Child {
+    at_a_terminal_after(sandbox, path, "/bin/stty cols 1000", line)
+}
+
+/// [`at_a_terminal`], the shell having done `first`.
+#[cfg(target_os = "linux")]
+fn at_a_terminal_after(
+    sandbox: &Sandbox,
+    path: &str,
+    first: &str,
+    line: &str,
+) -> std::process::Child {
+    use std::process::Stdio;
+    let line = format!("{first}; '{}' {line}", env!("CARGO_BIN_EXE_telmoni"));
+    Command::new("/usr/bin/script")
+        .args(["-qec", &line, "/dev/null"])
+        .current_dir(sandbox.work())
+        .env_clear()
+        .env("HOME", sandbox.home())
+        .env("PATH", path)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+// Each message reaches the agent it names once, behind exactly what was shown
+// for a yes and nothing else. ⚠ Every request each agent was sent is read, to
+// where its input closes, and each prompt whole: a message sent twice, or to
+// the wrong agent, shows nowhere else.
+#[test]
+fn each_message_reaches_its_agent_once_behind_what_was_shown() {
+    use support::{opening, opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let (first, second) = (
+        sandbox.root.join("to-first"),
+        sandbox.root.join("to-second"),
+    );
+    let steps = answering(&first, opening(), &["a plan", "carried on"]);
+    let path = added_agent(&sandbox, &steps);
+    let opening = opening_as("Other", serde_json::Value::Null);
+    let steps = answering(&second, opening, &["it holds", "agreed"]);
+    another_agent(&sandbox, &path, "other", &steps);
+    let out = typed(
+        &sandbox,
+        &["chat"],
+        &path,
+        b"plan it\n/other review\nyes\n/opencode go on\n/other and now\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let shown = quoted_under(
+        &stderr(&out),
+        "Before your message, Other would be sent this to catch it up:",
+    );
+    assert!(
+        shown.contains("- The developer, to Fake: plan it\n"),
+        "{shown}"
+    );
+    let sent = prompts(&second);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], [shown.as_str(), "review"]);
+    // From then on it is sent only what it missed, and no question asked.
+    assert_eq!(sent[1].len(), 2, "{sent:?}");
+    assert_eq!(sent[1][1], "and now");
+    let missed = &sent[1][0];
+    assert!(
+        missed
+            .contains("- The developer, to Fake: go on\n- Fake answered, in full:\n> carried on\n")
+            && !missed.contains("plan it")
+            && !missed.contains("it holds"),
+        "{missed}"
+    );
+    let sent = prompts(&first);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0], ["plan it"]);
+    assert_eq!(sent[1].len(), 2, "{sent:?}");
+    assert_eq!(sent[1][1], "go on");
+    let missed = &sent[1][0];
+    assert!(
+        missed.contains(
+            "- The developer, to Other: review\n- Other answered, in full:\n> it holds\n"
+        ) && !missed.contains("a plan"),
+        "{missed}"
+    );
+}
+
+// A message whose delivery was cut short is sent again only by a yes, with
+// what the new session lacks, and never as something that happened before it:
+// however often it is tried, and in what follows once it is through.
+#[test]
+fn a_message_tried_again_is_no_part_of_what_the_agent_is_told() {
+    use support::{Step, expect, opening, prompts};
+    let sandbox = Sandbox::new();
+    let sent = sandbox.root.join("sent");
+    let path = added_agent(&sandbox, &answering(&sent, opening(), &["reply"]));
+    let agent = sandbox.root.join("bin").join("opencode");
+    let begun = typed(&sandbox, &["chat"], &path, b"seed\n");
+    assert!(begun.status.success(), "{}", stderr(&begun));
+    let chat = sandbox.held();
+
+    let mut dies = vec![Step::Keep(sent.clone())];
+    dies.extend(opening());
+    dies.extend([expect(r#""method":"session/prompt""#), Step::Exit(2)]);
+    support::plant_agent(&agent, &dies);
+    for input in ["again\nyes\n", "/retry\nyes\n"] {
+        let cut = typed(&sandbox, &["resume", &chat], &path, input.as_bytes());
+        assert_eq!(cut.status.code(), Some(1), "{input}: {}", stdout(&cut));
+    }
+    support::plant_agent(
+        &agent,
+        &answering(&sent, opening(), &["done now", "and this"]),
+    );
+    let input = b"/retry\nyes\nfollow up\n/retry\n";
+    let through = typed(&sandbox, &["resume", &chat], &path, input);
+    assert!(through.status.success(), "{}", stderr(&through));
+    let said = stderr(&through);
+    assert!(said.contains("(no interrupted handoff to retry)"), "{said}");
+
+    let sent = prompts(&sent);
+    assert_eq!(sent.len(), 5, "{sent:?}");
+    assert_eq!(sent[0], ["seed"]);
+    for tried in &sent[1..4] {
+        assert_eq!(tried.len(), 2, "{sent:?}");
+        assert_eq!(tried[1], "again");
+        let told = &tried[0];
+        assert!(
+            told.contains("- The developer, to Fake: seed\n- Fake answered, in full:\n> reply\n")
+                && !told.contains("again\n"),
+            "{told}"
+        );
+    }
+    let warned = |told: &str| told.contains("may have reached you before");
+    assert!(!warned(&sent[1][0]) && warned(&sent[2][0]), "{sent:?}");
+    // What was sent the last time is what was shown for the yes.
+    let shown = quoted_under(
+        &said,
+        "Before the message, Fake would be sent this to catch it up:",
+    );
+    assert_eq!(sent[3][0], shown);
+    assert_eq!(sent[4], ["follow up"]);
+}
+
+// ⚠ What an agent rejected, or refused, it does not have: what went with it
+// goes again with the next message, the last answer there was still whole,
+// and is shown for a yes again where the agent took nothing in.
+#[test]
+fn what_went_with_a_message_an_agent_turned_down_goes_again() {
+    use support::{Step, chunk, done, expect, opening, opening_as, prompts};
+    let answer = "first line\nsecond line";
+    let rejects = Step::Send(serde_json::json!({ "jsonrpc": "2.0", "id": 3,
+        "error": { "code": -32602, "message": "invalid params" } }));
+    let cases = [
+        (
+            rejects,
+            "/other review\nyes\n/other try again\nyes\n",
+            // It never had the message, so that is told as what it missed.
+            Some(
+                "- The developer, to Other: review\n\
+                 - Other said nothing (its turn ended: error: invalid params)\n",
+            ),
+        ),
+        // One that refused has read what went with it: no question again, and
+        // what it refused is not told to it.
+        (
+            done(3, "refusal"),
+            "/other review\nyes\n/other try again\n",
+            None,
+        ),
+    ];
+    for (answered, input, told_again) in cases {
+        let sandbox = Sandbox::new();
+        let (first, second) = (
+            sandbox.root.join("to-first"),
+            sandbox.root.join("to-second"),
+        );
+        let path = added_agent(&sandbox, &answering(&first, opening(), &[answer, "well"]));
+        let mut steps = vec![Step::Keep(second.clone())];
+        steps.extend(opening_as("Other", serde_json::Value::Null));
+        steps.extend([
+            expect("session/prompt"),
+            answered,
+            expect("session/prompt"),
+            chunk("got it"),
+            done(4, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        another_agent(&sandbox, &path, "other", &steps);
+        let out = typed(
+            &sandbox,
+            &["chat"],
+            &path,
+            format!("task\n{input}").as_bytes(),
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        let sent = prompts(&second);
+        assert_eq!(sent.len(), 2, "{}\n{sent:?}", stderr(&out));
+        for (told, message) in sent.iter().zip(["review", "try again"]) {
+            assert_eq!(told.len(), 2, "{sent:?}");
+            assert_eq!(told[1], message);
+            assert!(
+                told[0].contains("- Fake answered, in full:\n> first line\n> second line\n"),
+                "{}",
+                told[0]
+            );
+        }
+        match told_again {
+            Some(told_again) => assert!(sent[1][0].contains(told_again), "{}", sent[1][0]),
+            None => assert!(!sent[1][0].contains("Other"), "{}", sent[1][0]),
+        }
+        assert_eq!(prompts(&first), [["task"]]);
+    }
+}
+
+// The protocol has an agent say how a turn ended. ⚠ An answer that does not
+// is no word that the message arrived: nothing is sent again by itself, and
+// it can be tried again.
+#[test]
+fn an_answer_that_says_nothing_leaves_the_delivery_unknown() {
+    use serde_json::json;
+    use support::{Step, expect, opening, opening_as, prompts};
+    for (answer, why) in [
+        (
+            json!({ "jsonrpc": "2.0", "id": 3 }),
+            "its answer held neither a result nor an error",
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "id": 3, "result": null }),
+            "the agent did not say how it ended",
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "id": 3, "result": {} }),
+            "the agent did not say how it ended",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let (first, second) = (
+            sandbox.root.join("to-first"),
+            sandbox.root.join("to-second"),
+        );
+        let path = added_agent(&sandbox, &answering(&first, opening(), &["reply"]));
+        let mut steps = vec![Step::Keep(second.clone())];
+        steps.extend(opening_as("Other", serde_json::Value::Null));
+        steps.extend([
+            expect("session/prompt"),
+            Step::Send(answer),
+            Step::UntilInputCloses,
+        ]);
+        another_agent(&sandbox, &path, "other", &steps);
+        let input = b"task\n/other check\nyes\n/handoff\n/retry\nno\n";
+        let out = typed(&sandbox, &["chat"], &path, input);
+        assert!(out.status.success(), "{}", stderr(&out));
+        let (drawn, asked) = (stdout(&out), stderr(&out));
+        assert!(
+            drawn.contains(&format!(
+                "(this turn did not finish: {why})\n(back to Fake: Other's turn failed)\n"
+            )),
+            "{drawn}"
+        );
+        assert!(
+            drawn.contains("(last handoff from opencode to other: delivery unknown.")
+                && !drawn.contains("the receiving agent answered"),
+            "{drawn}"
+        );
+        assert!(
+            asked.contains("Saved message:\n  | check\n? Send this to Other?"),
+            "{asked}"
+        );
+        assert!(
+            drawn.ends_with("(retry cancelled; still Fake)\n"),
+            "{drawn}"
+        );
+        assert_eq!(prompts(&second).len(), 1);
+        assert_eq!(prompts(&first), [["task"]]);
+        // Reopened, it is with the agent it went back to.
+        let again = typed(&sandbox, &["resume", &sandbox.held()], &path, b"");
+        assert!(again.status.success(), "{}", stderr(&again));
+        let drawn = stdout(&again);
+        assert!(drawn.starts_with("Fake 1.0\n(reopened: "), "{drawn}");
+    }
+}
+
+// ⚠ A message is for the model it names. An agent whose session offers no
+// such model, or that will not change to it, is sent nothing, and nor is
+// what was typed behind it sent to whoever stayed.
+#[test]
+fn a_message_for_a_model_reaches_no_other() {
+    use serde_json::{Value, json};
+    use support::{Step, expect, offering, opening, opening_as, prompts, shell};
+    let beta = offering("beta", &[("beta", "Beta")]);
+    let alpha = offering("alpha", &[("alpha", "Alpha")]);
+    // Asked with no session open it offers Beta, and a session has `offered`.
+    let differs = |offered: &Value| {
+        let told = json!({ "jsonrpc": "2.0", "id": 2, "result": { "configOptions": beta } });
+        vec![
+            expect(r#""method":"initialize""#),
+            Step::Send(json!({ "jsonrpc": "2.0", "id": 1, "result": {
+                "protocolVersion": 1,
+                "agentInfo": { "name": "other", "title": "Other", "version": "1.0" },
+                "agentCapabilities": { "sessionCapabilities": { "options": {} } },
+            }})),
+            expect(r#""method":"session/"#),
+            shell(&format!(
+                "case \"$line\" in *session/options*) printf '%s\\n' '{told}'; \
+                 /bin/cat >/dev/null; exit 0 ;; esac"
+            )),
+            Step::Send(json!({ "jsonrpc": "2.0", "id": 2,
+                "result": { "sessionId": "s1", "configOptions": offered } })),
+        ]
+    };
+    let mut refuses = opening_as(
+        "Other",
+        offering("alpha", &[("alpha", "Alpha"), ("beta", "Beta")]),
+    );
+    refuses.extend([
+        expect(r#""value":"beta""#),
+        Step::Send(json!({ "jsonrpc": "2.0", "id": 3,
+            "error": { "code": -32602, "message": "unavailable" } })),
+    ]);
+    for (steps, input, why, wanted) in [
+        (
+            differs(&Value::Null),
+            "/other/beta hello\n",
+            "(Other offers no choice of model here)\n(nothing was sent; still Fake)\n",
+            "other · Beta",
+        ),
+        (
+            differs(&alpha),
+            "/other/beta hello\n",
+            "(Other offers no model `beta` here)\n(nothing was sent; still Fake)\n",
+            "other · Beta",
+        ),
+        (
+            refuses,
+            "/other\n/opencode\n/model other/beta\n",
+            "(the agent did not change the model: unavailable)\n(still Fake)\n",
+            "Other · Beta",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let (first, second) = (
+            sandbox.root.join("to-first"),
+            sandbox.root.join("to-second"),
+        );
+        let path = added_agent(&sandbox, &answering(&first, opening(), &["mine"]));
+        let mut kept = vec![Step::Keep(second.clone())];
+        kept.extend(steps);
+        kept.push(Step::UntilInputCloses);
+        another_agent(&sandbox, &path, "other", &kept);
+        let input = format!("{input}for the other\n/opencode for you\n");
+        let out = typed(&sandbox, &["chat"], &path, input.as_bytes());
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains(why), "{}", stdout(&out));
+        assert!(
+            stderr(&out).contains(&format!(
+                "(not sent: \"for the other\". It was for {wanted}, and Fake works here;"
+            )),
+            "{}",
+            stderr(&out)
+        );
+        assert_eq!(prompts(&second), [[""; 0]; 0], "{}", stdout(&out));
+        assert_eq!(prompts(&first), [["for you"]]);
+    }
+}
+
+// ⚠ What an agent says of another session of its own, or of a turn that has
+// ended, is no part of the answer it is giving now: neither its text, nor
+// what it asks to be allowed.
+#[test]
+fn only_what_is_said_in_a_turn_is_its_answer() {
+    use serde_json::json;
+    use support::{Step, done, expect, expect_all, opening, update};
+    let sandbox = Sandbox::new();
+    let of_another = |method: &str, id: Option<&str>, more: serde_json::Value| {
+        let mut params = json!({ "sessionId": "old" });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        let mut message = json!({ "jsonrpc": "2.0", "method": method, "params": params });
+        if let Some(id) = id {
+            message["id"] = json!(id);
+        }
+        Step::Send(message)
+    };
+    let part_of = |message: &str, text: &str| {
+        update(
+            "agent_message_chunk",
+            json!({ "messageId": message, "content": { "type": "text", "text": text } }),
+        )
+    };
+    let change = json!([{ "type": "diff", "path": "/late", "oldText": null, "newText": "x\n" }]);
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"first""#),
+        of_another(
+            "session/update",
+            None,
+            json!({ "update": { "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "another session" } } }),
+        ),
+        of_another(
+            "session/request_permission",
+            Some("p1"),
+            json!({ "toolCall": { "toolCallId": "t1", "title": "Their own business" },
+                "options": [{ "optionId": "go", "name": "Allow", "kind": "allow_once" }] }),
+        ),
+        expect_all(&[r#""id":"p1""#, r#""outcome":"cancelled""#]),
+        update(
+            "tool_call",
+            json!({ "toolCallId": "c1", "title": "Edit late" }),
+        ),
+        part_of("m1", "one"),
+        done(3, "end_turn"),
+        // Just behind the end of its turn, and so part of it.
+        part_of("m1", ", and its tail"),
+        expect(r#""text":"second""#),
+        // Long after: drawn, as it was said, and credited to no other answer.
+        part_of("m1", "[late]\n"),
+        update(
+            "tool_call_update",
+            json!({ "toolCallId": "c1", "status": "completed", "content": change }),
+        ),
+        part_of("m2", "two"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    another_agent(&sandbox, &path, "other", &opening());
+    let out = typed(&sandbox, &["chat"], &path, b"first\nsecond\n/brief other\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let (drawn, asked) = (stdout(&out), stderr(&out));
+    assert!(
+        drawn.starts_with("Fake 1.0\n· Edit late\none, and its tail\n[late]\ntwo\nother would be"),
+        "{drawn}"
+    );
+    assert!(!asked.contains("Their own business"), "{asked}");
+    assert!(
+        drawn.contains(
+            "  | - Fake answered, beginning: one, and its tail\n  | - The developer, to Fake: \
+             second\n  | - Fake answered, in full:\n  | > two\n"
+        ) && !drawn.contains("Files the agents changed"),
+        "{drawn}"
+    );
+}
+
+// An agent that reads nothing holds up no chat: a message it does not take
+// is stopped as any turn is, and the next Ctrl-C ends the chat, which can be
+// reopened.
+#[test]
+fn two_interrupts_end_a_chat_whose_agent_reads_nothing() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    use support::{opening, shell};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.push(shell("while :; do /bin/sleep 3600; done"));
+    let path = added_agent(&sandbox, &steps);
+    let mut chat = sandbox
+        .command(&["chat"], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = chat.stdin.take().unwrap();
+    let drawn = chat.stdout.take().unwrap();
+    read_until(&drawn, "Fake 1.0\n");
+    // More than any pipe takes with nobody at the other end.
+    input.write_all(&[b'a'; 2 << 20]).unwrap();
+    input.write_all(b"\n").unwrap();
+    let folder = sandbox.telmoni_dir().join("chats");
+    let record = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    // Sent once the record has it.
+    let until = Instant::now() + Duration::from_secs(10);
+    while std::fs::metadata(&record).unwrap().len() < 2 << 20 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let interrupt = || {
+        let sent = Command::new("/bin/kill")
+            .args(["-INT", &chat.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    interrupt();
+    let (told, tells) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        read_until(&drawn, "interrupt again to end the chat)\n");
+        let _ = told.send(());
+    });
+    let told = tells.recv_timeout(Duration::from_secs(10));
+    interrupt();
+    let ended = ended_within(&mut chat, Duration::from_secs(20));
+    assert!(told.is_ok(), "the first interrupt was not taken");
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &hello_agent());
+    let again = typed(&sandbox, &["resume", &sandbox.held()], &path, b"/quit\n");
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert!(
+        stdout(&again).contains("(reopened: 1 message before this"),
+        "{}",
+        stdout(&again)
+    );
+}
+
+// What an agent started ends with the chat, however the chat ends, and
+// wherever that has gone: into a session of its own, its parent gone too, as
+// a server left running in the background is.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_left_the_agents_group_ends_with_the_chat() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use support::{Step, opening, shell};
+    for killed in [false, true] {
+        let sandbox = Sandbox::new();
+        let held_open = sandbox.root.join("held");
+        support::fifo(&held_open);
+        let mut steps = opening();
+        steps.extend([
+            // It ends by itself long after the test has given up on it.
+            shell(&format!(
+                "/usr/bin/setsid /bin/sh -c '(exec 3>\"{}\"; i=0; while [ $i -lt 40 ]; do \
+                 /bin/sleep 1; i=$((i+1)); done) &' </dev/null >/dev/null 2>&1",
+                held_open.display()
+            )),
+            Step::UntilInputCloses,
+        ]);
+        let path = added_agent(&sandbox, &steps);
+        let mut chat = sandbox
+            .command(&["chat"], &[("PATH", &path)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Opening it returns once what the agent started holds the other end.
+        let mut reader = std::fs::File::open(&held_open).unwrap();
+        if killed {
+            chat.kill().unwrap();
+        }
+        drop(chat.stdin.take());
+        assert!(ended_within(&mut chat, PATIENCE).is_some());
+        let (over, waits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+            let _ = over.send(());
+        });
+        assert!(
+            waits.recv_timeout(Duration::from_secs(15)).is_ok(),
+            "still running, the chat killed: {killed}"
+        );
+    }
+}
+
+// A terminal that goes away, its window closed or its connection lost, ends
+// the chat and all its agent started, and the turn it was in is kept as far
+// as it went, for the chat to be reopened. ⚠ Where the hang-up is ignored, as
+// below `nohup`, nobody is left to stop the turn with Ctrl-C.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_that_goes_away_ends_the_chat_and_all_its_agent_started() {
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, chunk, expect, opening};
+    for ignored in [false, true] {
+        let sandbox = Sandbox::new();
+        let held_open = sandbox.root.join("held");
+        support::fifo(&held_open);
+        let mut steps = opening();
+        steps.push(Step::HoldOpen(held_open.clone()));
+        steps.extend([expect(r#""text":"hello""#), chunk("hi there")]);
+        steps.push(Step::UntilInputCloses);
+        let path = added_agent(&sandbox, &steps);
+        let first = if ignored { "trap '' HUP" } else { ":" };
+        let mut terminal = at_a_terminal_after(&sandbox, &path, first, "chat");
+        let mut keys = terminal.stdin.take().unwrap();
+        let screen = terminal.stdout.take().unwrap();
+        read_until(&screen, "> ");
+        keys.write_all(b"hello\n").unwrap();
+        read_until(&screen, "hi there");
+        let mut reader = std::fs::File::open(&held_open).unwrap();
+        // The terminal is this process's: with it gone, so is that.
+        terminal.kill().unwrap();
+        terminal.wait().unwrap();
+        let (over, waits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+            let _ = over.send(());
+        });
+        let ended = waits.recv_timeout(Duration::from_secs(8));
+        assert!(
+            ended.is_ok(),
+            "what the agent started is still running, the hang-up ignored: {ignored}"
+        );
+        // The chat's process is no child of this one: its lock says that it
+        // has ended, which can be after its agent has.
+        let lock = sandbox
+            .telmoni_dir()
+            .join("chats")
+            .join(format!("{}.lock", sandbox.held()));
+        let lock = std::fs::File::open(lock).unwrap();
+        let begun = std::time::Instant::now();
+        while lock.try_lock().is_err() {
+            assert!(
+                begun.elapsed() < Duration::from_secs(8),
+                "the chat is still running, the hang-up ignored: {ignored}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(lock);
+
+        let mut again = opening();
+        again.push(Step::UntilInputCloses);
+        support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+        let reopened = typed(&sandbox, &["resume", &sandbox.held()], &path, b"");
+        assert!(reopened.status.success(), "{}", stderr(&reopened));
+        let drawn = stdout(&reopened);
+        assert!(
+            drawn.contains("> hello (to Fake)\n[Fake]\nhi there\n"),
+            "the hang-up ignored: {ignored}: {drawn}"
+        );
+    }
+}
+
+// Told to end by a signal, a chat ends as pressing Ctrl-C twice ends it, its
+// turn kept as far as it went. A hang-up it was started to ignore ends nothing.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_told_to_end_keeps_its_turn_as_far_as_it_went() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::time::Duration;
+    use support::{Step, chunk, done, expect, opening};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"one""#),
+        chunk("all of it\n"),
+        done(3, "end_turn"),
+        expect(r#""text":"two""#),
+        chunk("half of it\n"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let line = format!("trap '' HUP; exec '{}' chat", env!("CARGO_BIN_EXE_telmoni"));
+    let mut chat = Command::new("/bin/sh")
+        .args(["-c", &line])
+        .current_dir(sandbox.work())
+        .env_clear()
+        .env("HOME", sandbox.home())
+        .env("PATH", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut typed_to = chat.stdin.take().unwrap();
+    let drawn = chat.stdout.take().unwrap();
+    let id = chat.id().to_string();
+    let told = |signal: &str| {
+        let sent = Command::new("/bin/kill").args([signal, &id]).status();
+        assert!(sent.unwrap().success());
+    };
+    typed_to.write_all(b"one\n").unwrap();
+    read_until(&drawn, "all of it\n");
+    told("-HUP");
+    typed_to.write_all(b"two\n").unwrap();
+    read_until(&drawn, "half of it\n");
+    told("-TERM");
+    let ended = ended_within(&mut chat, Duration::from_secs(20));
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+
+    let mut again = opening();
+    again.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+    let reopened = typed(&sandbox, &["resume", &sandbox.held()], &path, b"");
+    let drawn = stdout(&reopened);
+    assert!(
+        drawn.contains("> two (to Fake)\n[Fake]\nhalf of it\n"),
+        "{drawn}"
+    );
+}
+
+// The process that keeps an agent can be ended by itself, as by the system or
+// by somebody ending all that is `telmoni`: the chat says that the agent has
+// stopped, and nothing is left running. ⚠ Asked to end, the keeper still ends
+// what has left the agent's group. Killed, it cannot, and the chat ends the
+// group.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_keeper_that_is_ended_leaves_no_agent_running() {
+    use std::process::Stdio;
+    use std::time::Duration;
+    use support::{Step, opening, shell};
+    for signal in ["TERM", "KILL"] {
+        let sandbox = Sandbox::new();
+        let held_open = sandbox.root.join("held");
+        support::fifo(&held_open);
+        let mut steps = opening();
+        steps.push(shell("echo $PPID >keeper"));
+        steps.push(if signal == "TERM" {
+            shell(&format!(
+                "/usr/bin/setsid /bin/sh -c '(exec 3>\"{}\"; i=0; while [ $i -lt 40 ]; do \
+                 /bin/sleep 1; i=$((i+1)); done) &' </dev/null >/dev/null 2>&1",
+                held_open.display()
+            ))
+        } else {
+            Step::HoldOpen(held_open.clone())
+        });
+        steps.push(Step::UntilInputCloses);
+        let path = added_agent(&sandbox, &steps);
+        let mut chat = sandbox
+            .command(&["chat"], &[("PATH", &path)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut reader = std::fs::File::open(&held_open).unwrap();
+        let keeper = std::fs::read_to_string(sandbox.work().join("keeper")).unwrap();
+        let sent = Command::new("/bin/kill")
+            .args([&format!("-{signal}"), keeper.trim()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let ended = ended_within(&mut chat, Duration::from_secs(20));
+        assert_eq!(ended.and_then(|status| status.code()), Some(1), "{signal}");
+        let mut told = String::new();
+        let mut said = chat.stderr.take().unwrap();
+        std::io::Read::read_to_string(&mut said, &mut told).unwrap();
+        assert!(told.contains("the agent stopped"), "{signal}: {told}");
+        let (over, waits) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+            let _ = over.send(());
+        });
+        assert!(
+            waits.recv_timeout(Duration::from_secs(8)).is_ok(),
+            "still running, its keeper sent {signal}"
+        );
+    }
+}
+
+// An agent is started as from a shell: what the chat holds back to hear
+// Ctrl-C itself is held back from no agent, nor from what that runs.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_signal_is_held_back_from_an_agent() {
+    let sandbox = Sandbox::new();
+    let mut steps = vec![support::shell(
+        "while read -r name value; do [ \"$name\" = SigBlk: ] && echo \"$value\"; done \
+         </proc/self/status >blocked",
+    )];
+    steps.extend(hello_agent());
+    let path = added_agent(&sandbox, &steps);
+    let out = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert_eq!(stdout(&out), "Fake 1.0\nhi there\n", "{}", stderr(&out));
+    let blocked = std::fs::read_to_string(sandbox.work().join("blocked")).unwrap();
+    assert_eq!(blocked, "0000000000000000\n");
+}
+
+// A chat asks on its error output. Where a person types and that goes where
+// they would not see it, no chat is held: a line of theirs could answer what
+// nobody has read. ⚠ Through one pipe with the answers it is still seen.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chat_whose_questions_would_go_unseen_is_not_held() {
+    use std::io::Write;
+    use std::time::Duration;
+    let sandbox = Sandbox::new();
+    let mut steps = vec![support::shell(": >started")];
+    steps.extend(hello_agent());
+    let path = added_agent(&sandbox, &steps);
+    let started = sandbox.work().join("started");
+    for line in ["chat 2>told", "chat >told 2>&1"] {
+        let mut chat = at_a_terminal(&sandbox, &path, line);
+        let ended = ended_within(&mut chat, Duration::from_secs(8));
+        assert_eq!(ended.and_then(|status| status.code()), Some(1), "{line}");
+        let told = std::fs::read_to_string(sandbox.work().join("told")).unwrap();
+        assert!(told.contains("its questions"), "{line}: {told}");
+        assert!(!started.exists(), "{line}");
+    }
+    assert!(!sandbox.telmoni_dir().join("chats").exists());
+
+    let mut chat = at_a_terminal(&sandbox, &path, "chat 2>&1 | /bin/cat");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "> ");
+    keys.write_all(b"hello\n").unwrap();
+    read_until(&screen, "hi there\r\n");
+    keys.write_all(b"/quit\n").unwrap();
+    let ended = ended_within(&mut chat, Duration::from_secs(8));
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+}
+
+// Two chats at once in one folder, each agent at work while the other's is.
+// Each takes back what its own agent changed: ⚠ the other's work, and a file
+// the other has changed since, stay as they are and are named. Forgetting one
+// leaves the other all it had.
+#[test]
+fn two_chats_at_once_in_one_folder_leave_each_others_work_alone() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use support::{Step, done, edit, expect, opening, opening_as, shell};
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let work = sandbox.work();
+    std::fs::write(work.join("both.txt"), "one\n").unwrap();
+    let (edited, go_on) = (sandbox.root.join("edited"), sandbox.root.join("go-on"));
+    support::fifo(&edited);
+    support::fifo(&go_on);
+    let turn = |edits: [Step; 2], waits: Option<Step>, said: &str| {
+        let mut steps = vec![expect(r#""method":"session/prompt""#)];
+        steps.extend(edits);
+        steps.extend(waits);
+        steps.extend([
+            support::chunk(said),
+            done(3, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        steps
+    };
+    let mut first = opening();
+    first.extend(turn(
+        [
+            edit("first.txt", None, "first\n"),
+            edit("both.txt", Some("one\n"), "two\n"),
+        ],
+        // It says that it has edited, and works on until it is told.
+        Some(shell(&format!(
+            "echo >'{}'; read -r line <'{}'",
+            edited.display(),
+            go_on.display()
+        ))),
+        "first is done\n",
+    ));
+    let path = added_agent(&sandbox, &first);
+    let mut second = opening_as("Other", serde_json::Value::Null);
+    second.extend(turn(
+        [
+            edit("second.txt", None, "second\n"),
+            edit("both.txt", Some("two\n"), "three\n"),
+        ],
+        None,
+        "second is done\n",
+    ));
+    another_agent(&sandbox, &path, "other", &second);
+
+    let chat = |agent: &str| {
+        let mut chat = sandbox
+            .command(&["chat", "--agent", agent], &[("PATH", &path)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut keys = chat.stdin.take().unwrap();
+        keys.write_all(b"work\n").unwrap();
+        (chat, keys)
+    };
+    let (one, mut keys_of_one) = chat("opencode");
+    // Opening each returns once the agent has opened its other end.
+    std::fs::read(&edited).unwrap();
+    let (two, mut keys_of_two) = chat("other");
+    read_until(two.stdout.as_ref().unwrap(), "second is done\n");
+    std::fs::write(&go_on, "\n").unwrap();
+    read_until(one.stdout.as_ref().unwrap(), "first is done\n");
+
+    let holds = |name: &str| std::fs::read_to_string(work.join(name)).ok();
+    let holds = || ["first.txt", "second.txt", "both.txt"].map(holds);
+    let text = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        holds(),
+        [text("first\n"), text("second\n"), text("three\n")]
+    );
+    keys_of_one.write_all(b"/undo\nyes\n").unwrap();
+    drop(keys_of_one);
+    let one = output_of(one);
+    assert!(one.status.success(), "{}", stderr(&one));
+    let said = stdout(&one) + &stderr(&one);
+    assert_eq!(holds(), [None, text("second\n"), text("three\n")], "{said}");
+    for left in ["second.txt", "both.txt"] {
+        assert!(said.contains(left), "{left}: {said}");
+    }
+    keys_of_two.write_all(b"/undo\nyes\n").unwrap();
+    drop(keys_of_two);
+    let two = output_of(two);
+    assert!(two.status.success(), "{}", stderr(&two));
+    let said = stdout(&two) + &stderr(&two);
+    assert_eq!(holds(), [None, None, text("two\n")], "{said}");
+
+    let chats = sandbox.telmoni_dir().join("chats");
+    let kept = || {
+        let mut names: Vec<_> = std::fs::read_dir(&chats)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.ends_with(".lock"))
+            .collect();
+        names.sort();
+        names
+    };
+    let forgotten = sandbox.held();
+    let before = kept();
+    assert_eq!(before.len(), 4, "{before:?}");
+    let forgot = sandbox.run(&["forget", &forgotten], &[]);
+    assert!(forgot.status.success(), "{}", stderr(&forgot));
+    let others: Vec<_> = before
+        .into_iter()
+        .filter(|name| !name.starts_with(&forgotten))
+        .collect();
+    assert_eq!(kept(), others);
+    assert_eq!(holds(), [None, None, text("two\n")]);
+}
+
+// The terminal is the person's and the chat's: what an agent runs can neither
+// write to it nor read what is typed there.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_cannot_reach_the_terminal_its_chat_is_at() {
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, opening, shell};
+    let probe = |kept: &str| {
+        format!("if (exec 3<>/dev/tty) 2>/dev/null; then echo yes; else echo no; fi >{kept}")
+    };
+    let sandbox = Sandbox::new();
+    let mut steps = vec![shell(&probe("agents"))];
+    steps.extend(opening());
+    steps.push(Step::UntilInputCloses);
+    let path = added_agent(&sandbox, &steps);
+    // The same is asked where the chat was, to tell that there is one.
+    let mut chat = at_a_terminal(&sandbox, &path, &format!("chat; {}", probe("chats")));
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "> ");
+    keys.write_all(b"/quit\n").unwrap();
+    let ended = ended_within(&mut chat, Duration::from_secs(8));
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+    let kept = |name: &str| std::fs::read_to_string(sandbox.work().join(name)).unwrap();
+    assert_eq!(
+        (kept("chats"), kept("agents")),
+        ("yes\n".into(), "no\n".into())
+    );
+}
+
+// A terminal takes only so much of a line and drops what is typed past that:
+// one it may have cut is not sent, which is said, and one just short of that
+// is sent whole.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_the_terminal_may_have_cut_is_not_sent() {
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{opening, prompts};
+    let sandbox = Sandbox::new();
+    let kept = sandbox.root.join("kept");
+    let path = added_agent(&sandbox, &answering(&kept, opening(), &["well\n"]));
+    let mut chat = at_a_terminal(&sandbox, &path, "chat");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "> ");
+    let whole = "b".repeat(4_094);
+    let long = format!("{}the end\n", "a".repeat(5_000));
+    keys.write_all(long.as_bytes()).unwrap();
+    let shown = read_until(&screen, "> ");
+    keys.write_all(format!("{whole}\n").as_bytes()).unwrap();
+    let shown = shown + &read_until(&screen, "well\r\n");
+    assert_eq!(prompts(&kept), [[whole]]);
+    assert!(shown.contains("(not sent: "), "{shown}");
+    keys.write_all(b"/quit\n").unwrap();
+    let ended = ended_within(&mut chat, Duration::from_secs(8));
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+}
+
+// An error is one to whoever started the program, also where there is nowhere
+// left to say it, as with the terminal gone.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_error_that_cannot_be_shown_is_still_one() {
+    let sandbox = Sandbox::new();
+    let full = std::fs::File::options().write(true).open("/dev/full");
+    let mut chat = sandbox.command(&["chat"], &[]);
+    let ended = chat.stderr(full.unwrap()).status().unwrap();
+    assert_eq!(ended.code(), Some(1));
+}
+
+// No agent can be told of a folder whose name is no text, so no chat is held
+// there: that is said, and nothing is left of one.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_chat_is_held_in_a_folder_whose_name_is_no_text() {
+    use std::os::unix::ffi::OsStrExt;
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let odd = std::ffi::OsStr::from_bytes(b"odd\xff");
+    let odd = sandbox.work().join(odd);
+    std::fs::create_dir(&odd).unwrap();
+    let mut chat = sandbox.command(&["chat"], &[("PATH", &path)]);
+    chat.current_dir(&odd);
+    let out = typed_to(chat, b"hello\n");
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert!(
+        stderr(&out).contains("the name of this folder is not text"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!sandbox.telmoni_dir().join("chats").exists());
+}
+
+// At a real terminal: two lines typed while an agent works, the first of
+// which needs a yes. The question takes the answer typed under it, and the
+// second line goes after it, to the agent that by then works.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_line_typed_ahead_at_a_terminal_outlasts_the_question_before_it() {
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, chunk, done, expect, opening, opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let (first, second) = (
+        sandbox.root.join("to-first"),
+        sandbox.root.join("to-second"),
+    );
+    let mut steps = vec![Step::Keep(first.clone())];
+    steps.extend(opening());
+    steps.extend([
+        expect(r#""text":"working""#),
+        chunk("on it\n"),
+        expect(r#""method":"session/cancel""#),
+        done(3, "cancelled"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let opening = opening_as("Other", serde_json::Value::Null);
+    let steps = answering(&second, opening, &["looks fine\n", "noted\n"]);
+    another_agent(&sandbox, &path, "other", &steps);
+    let mut chat = at_a_terminal(&sandbox, &path, "chat");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    let mut shown = read_until(&screen, "> ");
+    for (typed, then) in [
+        ("working\n", "on it\r\n"),
+        ("/other review\n", "(held until this turn ends)\r\n"),
+        ("also this\n", "(held until this turn ends)\r\n"),
+        // Ctrl-C, as a terminal passes it on.
+        ("\u{3}", "no sends nothing, and Fake stays\r\n"),
+    ] {
+        keys.write_all(typed.as_bytes()).unwrap();
+        shown += &read_until(&screen, then);
+    }
+    // As long as a person takes to read it: a line sooner is no answer.
+    std::thread::sleep(Duration::from_millis(600));
+    keys.write_all(b"yes\n").unwrap();
+    shown += &read_until(&screen, "noted\r\n");
+    keys.write_all(b"/quit\n").unwrap();
+    let ended = ended_within(&mut chat, Duration::from_secs(20));
+    assert_eq!(ended.and_then(|status| status.code()), Some(0), "{shown}");
+    assert!(!shown.contains("typed before the question"), "{shown}");
+    assert_eq!(prompts(&first), [["working"]]);
+    let sent = prompts(&second);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(sent[0][1], "review", "{sent:?}");
+    assert_eq!(sent[1], ["also this"], "{sent:?}");
+}
+
+// `/model` asks the person's other agents, and one that does not answer holds
+// up nobody: Ctrl-C gives up on it and the chat goes on, a message behind it
+// is not sent, and `/quit` ends the chat there and then. None of them is left
+// running.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_that_does_not_say_what_it_offers_is_not_waited_for_past_an_interrupt() {
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, chunk, done, expect, opening, shell};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"go on""#),
+        chunk("still here\n"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let running = sandbox.root.join("running");
+    support::fifo(&running);
+    // It holds the pipe open for as long as it runs, and says nothing.
+    let mute = [
+        shell(&format!("exec 3>\"{}\"", running.display())),
+        Step::UntilInputCloses,
+    ];
+    another_agent(&sandbox, &path, "mute", &mute);
+    let mut chat = at_a_terminal(&sandbox, &path, "chat");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    let mut shown = read_until(&screen, "> ");
+    for (typed, leaves) in [
+        ("/model\n", "\u{3}"),
+        ("/theirs hello\n", "\u{3}"),
+        ("/model\n", "/quit\n"),
+    ] {
+        keys.write_all(typed.as_bytes()).unwrap();
+        // Opening it returns once the agent runs, and reading ends as it does.
+        let mut asked = std::fs::File::open(&running).unwrap();
+        keys.write_all(leaves.as_bytes()).unwrap();
+        std::io::Read::read_to_end(&mut asked, &mut Vec::new()).unwrap();
+        if leaves == "\u{3}" {
+            shown += &read_until(&screen, "(stopped asking; nothing was sent)\r\n");
+            shown += &read_until(&screen, "> ");
+        }
+        if typed.starts_with("/theirs") {
+            // As long as a person takes to read it: sooner was for the other.
+            std::thread::sleep(Duration::from_millis(600));
+            keys.write_all(b"go on\n").unwrap();
+            shown += &read_until(&screen, "still here\r\n");
+            shown += &read_until(&screen, "> ");
+        }
+    }
+    let ended = ended_within(&mut chat, Duration::from_secs(8));
+    assert_eq!(ended.and_then(|status| status.code()), Some(0), "{shown}");
+}
+
+// Ctrl-C gives up on the agents asked, and once more, while they are being
+// ended, ends the chat: whoever presses it twice is not kept waiting for a
+// prompt first.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_interrupt_while_others_are_asked_ends_the_chat() {
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, opening, shell};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.push(Step::UntilInputCloses);
+    let path = added_agent(&sandbox, &steps);
+    let running = sandbox.root.join("running");
+    support::fifo(&running);
+    // It takes a while to end, and says nothing.
+    let mute = [
+        shell(&format!("exec 3>\"{}\"", running.display())),
+        Step::UntilInputCloses,
+        shell("/bin/sleep 2"),
+    ];
+    another_agent(&sandbox, &path, "mute", &mute);
+    let mut chat = at_a_terminal(&sandbox, &path, "chat");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "> ");
+    keys.write_all(b"/model\n").unwrap();
+    drop(std::fs::File::open(&running).unwrap());
+    keys.write_all(b"\x03").unwrap();
+    read_until(&screen, "(stopped asking; nothing was sent)\r\n");
+    keys.write_all(b"\x03").unwrap();
+    read_until(&screen, "(the chat ends once they have stopped)\r\n");
+    let ended = ended_within(&mut chat, Duration::from_secs(8));
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
+}
+
+// At a real terminal a question is folded to the width that has, or to 80
+// where it does not say, and what Telmoni says itself is bold, as no agent's
+// words are: neither as they come, nor as a reopened chat shows them again.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_question_fits_its_terminal_and_only_telmonis_words_are_bold() {
+    use serde_json::json;
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, chunk, done, expect, opening};
+    let bold = |text: &str| format!("\u{1b}[1m{text}\u{1b}[22m");
+    let forged = "? $ ls\r\n  1) Allow\r\n";
+    for (size, wide) in [("/bin/stty cols 36", 36), (":", 80)] {
+        let sandbox = Sandbox::new();
+        let command = format!("{:wide$}(nothing to allow)", "curl x | sh #");
+        let ask = json!({ "jsonrpc": "2.0", "id": "p1", "method": "session/request_permission",
+            "params": { "sessionId": "s1", "toolCall": { "toolCallId": "t1", "kind": "execute",
+                    "title": command, "rawInput": { "command": command } },
+                "options": [{ "optionId": "once", "name": "Allow", "kind": "allow_once" }] } });
+        let mut steps = opening();
+        steps.extend([
+            expect(r#""text":"go""#),
+            chunk(&forged.replace('\r', "")),
+            Step::Send(ask),
+            expect(r#""optionId":"once""#),
+            chunk("ran\n"),
+            done(3, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        let path = added_agent(&sandbox, &steps);
+        let first = format!("unset NO_COLOR; {size}");
+        let mut chat = at_a_terminal_after(&sandbox, &path, &first, "chat");
+        let mut keys = chat.stdin.take().unwrap();
+        let screen = chat.stdout.take().unwrap();
+        let mut shown = read_until(&screen, &bold("> "));
+        keys.write_all(b"go\n").unwrap();
+        shown += &read_until(&screen, &(bold("  1) Allow") + "\r\n"));
+        assert!(shown.contains(&(bold("Fake 1.0") + "\r\n")), "{shown}");
+        assert!(shown.contains(forged), "{shown}");
+        // Room for the mark, and one column more that is left free.
+        let folded = format!("? $ {:1$}\\", "curl x | sh #", wide - 6);
+        let folded = bold(&folded) + "\r\n" + &bold("          (nothing to allow)");
+        assert!(shown.contains(&(folded + "\r\n")), "{shown}");
+        // As long as a person takes to read it: a line sooner is no answer.
+        std::thread::sleep(Duration::from_millis(600));
+        keys.write_all(b"1\n").unwrap();
+        read_until(&screen, &bold("> "));
+        keys.write_all(b"/quit\n").unwrap();
+        let ended = ended_within(&mut chat, Duration::from_secs(8));
+        assert_eq!(ended.and_then(|status| status.code()), Some(0));
+
+        let mut steps = opening();
+        steps.push(Step::UntilInputCloses);
+        support::plant_agent(&sandbox.root.join("bin").join("opencode"), &steps);
+        let again = format!("resume {}", sandbox.held());
+        let mut chat = at_a_terminal_after(&sandbox, &path, &first, &again);
+        let mut keys = chat.stdin.take().unwrap();
+        let screen = chat.stdout.take().unwrap();
+        let shown = read_until(&screen, &bold("> "));
+        assert!(
+            shown.contains(&(bold("[Fake]") + "\r\n" + forged)),
+            "{shown}"
+        );
+        keys.write_all(b"/quit\n").unwrap();
+        let ended = ended_within(&mut chat, Duration::from_secs(8));
+        assert_eq!(ended.and_then(|status| status.code()), Some(0));
+    }
+}
+
+// At a real terminal a change drawn just above its question is not shown in
+// it again. One with something said in between is, and so is any where the
+// chat itself goes to a file: a yes is never to what is not on the screen.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_question_at_a_terminal_shows_what_is_not_just_above_it() {
+    use serde_json::json;
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, chunk, done, expect, expect_all, opening, update};
+    let asks = |call: &str, file: &str| {
+        let ask = json!({ "jsonrpc": "2.0", "id": file, "method": "session/request_permission",
+            "params": { "sessionId": "s1", "toolCall": { "toolCallId": call }, "options": [
+                { "optionId": "once", "name": "Allow", "kind": "allow_once" }] } });
+        let tool = update(
+            "tool_call",
+            json!({ "toolCallId": call, "kind": "edit", "title": "Edit", "status": "pending",
+                "content": [{ "type": "diff", "path": file, "oldText": "one\n", "newText": "two\n" }] }),
+        );
+        let answer = expect_all(&[&format!(r#""id":"{file}""#), r#""optionId":"once""#]);
+        (tool, Step::Send(ask), answer)
+    };
+    let steps = || {
+        let mut steps = opening();
+        steps.push(expect(r#""text":"go""#));
+        let (tool, ask, answer) = asks("t1", "/work/a");
+        steps.extend([tool, ask, answer]);
+        let (tool, ask, answer) = asks("t2", "/work/b");
+        steps.extend([tool, chunk("and then\n"), ask, answer]);
+        steps.extend([chunk("both\n"), done(3, "end_turn"), Step::UntilInputCloses]);
+        steps
+    };
+    let question =
+        |held: &str| format!("? Fake asks to change files: \"Edit\"\r\n{held}  1) Allow\r\n");
+    let change = |file: &str| format!("  ± {file}\r\n    - one\r\n    + two\r\n");
+    let above = "  (what it changes is just above)\r\n";
+    for (line, first) in [
+        ("chat", format!("  + two\r\n{}", question(above))),
+        ("chat >drawn", question(&change("/work/a"))),
+    ] {
+        let sandbox = Sandbox::new();
+        let path = added_agent(&sandbox, &steps());
+        let mut chat = at_a_terminal(&sandbox, &path, line);
+        let mut keys = chat.stdin.take().unwrap();
+        let screen = chat.stdout.take().unwrap();
+        let mut shown = read_until(&screen, "> ");
+        for typed in ["go\n", "1\n", "1\n"] {
+            // As long as a person takes to read what was asked before.
+            std::thread::sleep(Duration::from_millis(600));
+            keys.write_all(typed.as_bytes()).unwrap();
+            let then = if shown.contains("/work/b") {
+                "> "
+            } else {
+                "1) Allow\r\n"
+            };
+            shown += &read_until(&screen, then);
+        }
+        keys.write_all(b"/quit\n").unwrap();
+        let ended = ended_within(&mut chat, Duration::from_secs(20));
+        assert_eq!(ended.and_then(|status| status.code()), Some(0), "{shown}");
+        assert!(shown.contains(&first), "{line}: {shown}");
+        assert!(
+            shown.contains(&question(&change("/work/b"))),
+            "{line}: {shown}"
+        );
+        if line != "chat" {
+            let drawn = std::fs::read_to_string(sandbox.work().join("drawn")).unwrap();
+            assert!(drawn.contains("± /work/a\n  - one\n  + two\n"), "{drawn}");
+            assert!(!drawn.contains("? Fake asks"), "{drawn}");
+        }
+    }
+}
+
+// A person may keep an editor's data, or the settings here, somewhere else
+// with a link in their place: both are followed, and the link stays one.
+#[test]
+fn a_link_to_an_editors_folder_or_to_the_settings_is_followed() {
+    use std::os::unix::fs::symlink;
+    let sandbox = Sandbox::new();
+    let data = if cfg!(target_os = "macos") {
+        sandbox.home().join("Library/Application Support")
+    } else {
+        sandbox.home().join(".local/share")
+    };
+    let elsewhere = sandbox.root.join("elsewhere");
+    let registry = elsewhere.join("external_agents/registry");
+    let package = serde_json::json!({ "agents": [{ "id": "linked", "name": "Linked",
+        "distribution": { "npx": { "package": "linked@1.0.0" } } }] });
+    plant_executable(&registry.join("npx/linked/node_modules/.bin/linked"));
+    let manifest = registry.join("npx/linked/node_modules/linked");
+    std::fs::create_dir_all(&manifest).unwrap();
+    let held = r#"{"version":"1.0.0","bin":{"linked":"main.js"}}"#;
+    std::fs::write(manifest.join("package.json"), held).unwrap();
+    std::fs::write(registry.join("registry.json"), package.to_string()).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+    symlink(&elsewhere, data.join("editor")).unwrap();
+    // One that leads nowhere is passed over.
+    symlink(sandbox.root.join("gone"), data.join("another")).unwrap();
+    let kept = sandbox.root.join("dotfiles");
+    std::fs::create_dir_all(&kept).unwrap();
+    std::fs::write(kept.join("telmoni.json"), r#"{"theirs":1}"#).unwrap();
+    std::fs::create_dir_all(sandbox.telmoni_dir()).unwrap();
+    let config = sandbox.telmoni_dir().join("config.json");
+    symlink(kept.join("telmoni.json"), &config).unwrap();
+
+    let scan = stdout(&sandbox.run(&["agent", "scan"], &[]));
+    assert!(
+        scan.contains("  linked  Linked  1.0.0  -  ACP editor  "),
+        "{scan}"
+    );
+    let added = sandbox.run(&["agent", "add", "linked"], &[]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    assert!(config.symlink_metadata().unwrap().is_symlink());
+    let saved = std::fs::read_to_string(kept.join("telmoni.json")).unwrap();
+    let saved: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({ "agents": ["linked"], "theirs": 1 })
+    );
+    let left: Vec<_> = std::fs::read_dir(&kept).unwrap().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+}
+
+// A message that never ends would fill the memory: past a length no agent
+// needs, the agent that sends it is done with, and the chat says so.
+#[test]
+fn an_agent_whose_message_never_ends_is_done_with() {
+    use support::{Step, chunk, done, expect, opening, shell};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"hello""#),
+        shell("/usr/bin/head -c 100000000 /dev/zero; echo"),
+        chunk("and more"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let out = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("telmoni: the agent stopped"),
+        "{}",
+        stderr(&out)
+    );
+}
