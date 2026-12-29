@@ -1,0 +1,98 @@
+# Release: publishes `telmoni` to crates.io, only when started by hand. In the
+# Actions tab: Release, Run workflow, and the version to publish, which is the
+# one Cargo.toml has on `main`. ⚠ A version can be yanked there, never replaced.
+#
+# Once, in the repository's settings: an environment `crates-io`, for `main`
+# alone. crates.io can trust a workflow only with a crate it already has, so
+# the first release needs an API token that may publish new crates, as that
+# environment's secret CARGO_REGISTRY_TOKEN. After it, in the crate's settings
+# on crates.io, add this workflow and that environment under Trusted Publishing
+# and require that for new versions, then delete the secret: each release gets
+# a token of its own, and nothing else can publish.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version to publish, as Cargo.toml has it
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# One release at a time; a second waits rather than cutting the first.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  check:
+    name: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the branch and the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "::error::Release from main, not $GITHUB_REF."
+            exit 1
+          fi
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "telmoni") | .version')
+          if [[ "$VERSION" != "$version" ]]; then
+            echo "::error file=Cargo.toml::Cargo.toml has version $version, not $VERSION."
+            exit 1
+          fi
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-deny@0.19.4
+
+      - name: Run the gate
+        run: cargo xtask check
+
+      - name: Build the package as crates.io will hold it
+        run: cargo package --locked --package telmoni
+
+  publish:
+    name: publish
+    needs: check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/telmoni/${{ inputs.version }}
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HAS_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Get a token for this run
+        id: auth
+        if: env.HAS_TOKEN == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # ⚠ Not built again: that would run the code of every dependency beside
+      # the token. `check` has built this commit.
+      - name: Publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: cargo publish --locked --no-verify --package telmoni
