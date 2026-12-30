@@ -365,7 +365,7 @@ fn hold(wanted: Option<&String>, edge: Edge, record: PathBuf, reopened: bool) ->
                 Some((agent, said)) => Other {
                     id: agent.id.clone(),
                     name: agent.name.clone(),
-                    said,
+                    said: said.map_err(|why| format!("{why:#}")),
                 },
                 None => Other {
                     id: listed.id.to_owned(),

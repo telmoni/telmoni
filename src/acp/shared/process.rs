@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-use super::message::{Incoming, RpcError};
+use super::message::{Incoming, METHOD_NOT_FOUND, RpcError};
 use crate::keeper;
 use crate::keeper::{GRACE, Hold};
 
@@ -164,7 +164,7 @@ impl Process {
         self.send(&json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": -32601, "message": "method not supported" },
+            "error": { "code": METHOD_NOT_FOUND, "message": "method not supported" },
         }));
     }
 

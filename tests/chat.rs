@@ -21,7 +21,10 @@ use support::{
     Step, asked, at_work, chunk, done, edit, expect, expect_all, offering, opening, opening_as,
     opening_offering, plant_agent, reports, reports_rename, shell, update,
 };
-use telmoni::acp::{Choice, Incoming, Offer, Patience, Process, Protocol, Said, SignIn, ask};
+use telmoni::acp::{
+    Capabilities, CheckError, Choice, Incoming, Offer, Patience, Process, Protocol, Said, SignIn,
+    ask,
+};
 use telmoni::chat::{Event, Name, Other, Place, Terminal, run};
 
 static RUN: AtomicU64 = AtomicU64::new(1);
@@ -1608,6 +1611,7 @@ fn a_v2_agent_without_sessions_receives_no_chat_requests() {
         json!({"protocolVersion":2, "info":info(),
             "capabilities":{}, "agentCapabilities":{"sessionCapabilities":{}}}),
         json!({"protocolVersion":2, "info":info(), "capabilities":{"session":null}}),
+        json!({"protocolVersion":2, "info":info(), "capabilities":{"session":true}}),
         json!({"protocolVersion":2, "info":info(), "capabilities":null}),
         json!({"protocolVersion":2, "info":info()}),
     ] {
@@ -1620,7 +1624,8 @@ fn a_v2_agent_without_sessions_receives_no_chat_requests() {
             Step::UntilInputCloses,
         ];
         let said = ask_stand_in(&steps, PATIENT).unwrap();
-        assert_eq!((said.protocol, said.sessions), (Protocol::V2, false));
+        assert_eq!(said.protocol, Protocol::V2);
+        assert_eq!(said.capabilities, Capabilities::default());
         assert_eq!(said.version.as_deref(), Some("1.0"));
         std::fs::remove_file(&sent).unwrap();
         let (held, _) = chat(steps, vec![line("never send"), Event::InputClosed], vec![]);
@@ -2713,6 +2718,79 @@ fn a_v2_agents_modes_are_its_options_alone() {
     let (held, drawn) = chat(steps, vec![line("/mode"), Event::InputClosed], vec![]);
     held.unwrap();
     assert_eq!(drawn, "Fake 1\nFake offers no choice of mode.\n");
+}
+
+#[test]
+fn a_v2_mode_can_disappear_in_the_answer_to_a_change() {
+    let mut selector = json!({"configId":"how","category":"mode","type":"select",
+        "currentValue":"ask","options":[{"value":"ask"},{"value":"plan"}]});
+    let mut steps = opening_v2("Fake");
+    steps[3] = Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{
+        "sessionId":"s1","configOptions":[selector]}}));
+    selector["options"] = json!([]);
+    steps.extend([
+        expect_all(&[
+            r#""method":"session/set_config_option""#,
+            r#""value":"plan""#,
+        ]),
+        Step::Send(json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":[selector]}})),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![line("/mode plan"), line("/mode"), Event::InputClosed],
+        vec![],
+    );
+    held.unwrap();
+    assert_eq!(
+        drawn,
+        "Fake 1\n(Fake no longer offers a choice of mode)\nFake offers no choice of mode.\n"
+    );
+}
+
+#[test]
+fn a_v2_change_needs_a_usable_config_id_and_the_agents_agreement() {
+    let mut steps = opening_v2("Fake");
+    steps[3] = Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{
+    "sessionId":"s1","configOptions":[
+        {"configId":" ","id":"legacy","category":"model","type":"select",
+            "currentValue":"a","options":[{"value":"a"},{"value":"b"}]},
+        {"configId":"how","category":"mode","type":"select",
+            "currentValue":"ask","options":[{"value":"ask"},{"value":"plan"}]}
+    ]}}));
+    let change = || {
+        expect_all(&[
+            r#""method":"session/set_config_option""#,
+            r#""configId":"how""#,
+            r#""value":"plan""#,
+        ])
+    };
+    steps.extend([
+        change(),
+        refused(3, -32601, "Method not found"),
+        change(),
+        refused(4, -32000, "Authentication required"),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![
+            line("/model"),
+            line("/mode plan"),
+            line("/mode plan"),
+            line("/mode ask"),
+            Event::InputClosed,
+        ],
+        vec![],
+    );
+    held.unwrap();
+    assert_eq!(
+        drawn,
+        "Fake 1\nFake offers no choice of model.\n\
+         (the agent does not support changing the mode)\n\
+         (to change the mode, sign in with the agent's own program, which telmoni agent list shows, then try again)\n\
+         (already in ask)\n"
+    );
 }
 
 // An agent on another version of the protocol is refused before a session.
@@ -4602,6 +4680,95 @@ fn the_model_list_is_shown_and_a_model_picked() {
     );
 }
 
+// Empty selectors, including ones with no usable IDs, cannot be set. The
+// agent can still offer working choices later in the same session.
+#[test]
+fn empty_model_and_mode_choices_send_no_change() {
+    let mut steps = opening();
+    steps[3] = Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{
+        "sessionId":"s1",
+        "configOptions":[
+            {"id":"model","type":"select","category":"model","currentValue":"a","options":[]},
+            {"id":"how","type":"select","category":"mode","currentValue":"ask",
+                "options":[{"value":""},{"options":[{"name":"No ID"}]}]}
+        ],
+        "modes":{"currentModeId":"ask","availableModes":[{"id":" "},{}]}
+    }}));
+    steps.extend([
+        prompt("go"),
+        update(
+            "config_option_update",
+            json!({
+                "configOptions":offering("a", &[("a", "Alpha"), ("b", "Beta")])
+            }),
+        ),
+        done(3, "end_turn"),
+        expect_all(&[r#""method":"session/set_config_option""#, r#""value":"b""#]),
+        Step::Send(json!({"jsonrpc":"2.0","id":4,"result":{}})),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![
+            line("/model"),
+            line("/mode"),
+            line("go"),
+            line("/model 2"),
+            line("/model"),
+            line("/model 2"),
+            Event::InputClosed,
+        ],
+        vec![],
+    );
+    held.unwrap();
+    assert_eq!(
+        drawn,
+        "Fake 1.0\nFake offers no choice of model.\nFake offers no choice of mode.\n\
+         (model: Alpha)\n(no model `2` here: /model lists them)\n\
+         Fake\n* 1) Alpha  (a)\n  2) Beta  (b)\n/model <number> changes the model.\n(model: Beta)\n"
+    );
+}
+
+// An advertised choice can still be refused by the running agent. A failed
+// change must leave the current choice in place.
+#[test]
+fn unavailable_changes_explain_what_the_agent_refused() {
+    let mut steps = opening();
+    steps[3] = Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{
+        "sessionId":"s1", "configOptions":offering("alpha", &[("alpha", "Alpha"), ("beta", "Beta")]),
+        "modes":{"currentModeId":"ask","availableModes":[
+            {"id":"ask","name":"Ask First"}, {"id":"auto","name":"Auto"}
+        ]}
+    }}));
+    steps.extend([
+        expect(r#""value":"beta""#),
+        Step::Send(json!({"jsonrpc":"2.0","id":3,
+            "error":{"code":-32601,"message":"Method not found"}})),
+        expect(r#""modeId":"auto""#),
+        Step::Send(json!({"jsonrpc":"2.0","id":4,
+            "error":{"code":-32000,"message":"Authentication required"}})),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn) = chat(
+        steps,
+        vec![
+            line("/model beta"),
+            line("/model alpha"),
+            line("/mode auto"),
+            line("/mode ask"),
+            Event::InputClosed,
+        ],
+        vec![],
+    );
+    held.unwrap();
+    assert_eq!(
+        drawn,
+        "Fake 1.0\n(the agent does not support changing the model)\n\
+        (already on Alpha)\n(to change the mode, sign in with the agent's own program, which telmoni agent list shows, then try again)\n\
+        (already in Ask First)\n"
+    );
+}
+
 // A pick that names no model changes nothing and says so, as does one for
 // the model already chosen; an agent that offers no choice says that. A line
 // that names no agent or model is not sent, unless it starts with one of the
@@ -5014,9 +5181,17 @@ fn other_offering(id: &str, name: &str, sign_in: SignIn, models: &[(&str, &str)]
         name: name.to_owned(),
         said: Ok(Said {
             protocol: Protocol::V1,
-            sessions: true,
+            capabilities: Capabilities {
+                sessions: true,
+                auth_status: true,
+                session_options: true,
+                mcp_stdio: true,
+                ..Capabilities::default()
+            },
             version: None,
             sign_in,
+            sign_in_error: None,
+            options_error: None,
             sign_in_with: (id == "codex-acp").then(|| "codex login".to_owned()),
             models: models.first().map(|(first, _)| Offer {
                 current: (*first).to_owned(),
@@ -5047,7 +5222,7 @@ fn the_model_list_shows_the_other_agents_and_dims_what_cannot_be_used() {
         let mut limited = other("limited", "Limited", SignIn::NotNeeded, None);
         let said = limited.said.as_mut().unwrap();
         said.protocol = Protocol::V2;
-        said.sessions = false;
+        said.capabilities = Capabilities::default();
         vec![
             other("codex-acp", "Codex", SignIn::SignedOut, Some("sol")),
             other("mine", "mine", SignIn::SignedOut, None),
@@ -5096,6 +5271,65 @@ fn the_model_list_shows_the_other_agents_and_dims_what_cannot_be_used() {
         format!("\u{1b}[{style}m{}\u{1b}[22m\n", line.trim_end())
     });
     assert_eq!(listed(true), styled.collect::<String>());
+}
+
+#[test]
+fn the_model_list_explains_why_another_agents_models_are_unknown() {
+    let others = || {
+        let mut later = other("later", "Later", SignIn::NotNeeded, None);
+        later.said.as_mut().unwrap().capabilities.session_options = false;
+        vec![later, other("empty", "Empty", SignIn::SignedIn, None)]
+    };
+    let mut steps = opening();
+    steps.push(Step::UntilInputCloses);
+    let (held, _, hints) = chat_with_others(
+        steps,
+        vec![line("/model"), Event::InputClosed],
+        vec![],
+        Some(vec![]),
+        (Duration::ZERO, false),
+        &others,
+    );
+    held.unwrap();
+    assert!(hints.contains("Later is ready: /later moves the chat to it\n    models: the agent does not support listing choices before a chat (session/options)\n"), "{hints}");
+    assert!(hints.contains("Empty is ready: /empty moves the chat to it\n    models: the agent listed no models before a chat (session/options)\n"), "{hints}");
+}
+
+#[test]
+fn the_model_list_dims_reasons_for_missing_choices_in_and_out_of_the_chat() {
+    let others = || {
+        let mut quiet = other("quiet", "Quiet", SignIn::Unknown, None);
+        quiet.said.as_mut().unwrap().capabilities.auth_status = false;
+        vec![quiet]
+    };
+    let mut first = opening();
+    first.push(Step::UntilInputCloses);
+    let mut second = opening_as("Other", json!([]));
+    second.push(Step::UntilInputCloses);
+    let among = Among {
+        seconds: vec![("other", "Other", second)],
+        others: &others,
+        recorded: false,
+    };
+    let (held, _, hints, _) = chat_among(
+        first,
+        among,
+        vec![line("/other"), line("/model"), Event::InputClosed],
+        vec![],
+        Some(vec![]),
+        (Duration::ZERO, true),
+    );
+    held.unwrap();
+    assert!(hints.contains("Quiet sign-in unknown, the agent does not support sign-in checks (auth/status): /quiet tries it"), "{hints}");
+    for why in [
+        "no choice in this session",
+        "the agent listed no models before a chat (session/options)",
+    ] {
+        assert!(
+            hints.contains(&format!("\u{1b}[2m    models: {why}\u{1b}[22m\n")),
+            "{hints}"
+        );
+    }
 }
 
 // At a terminal, a turn whose agent says what it used is followed by its
@@ -5254,6 +5488,143 @@ fn a_probe_retries_only_invalid_params_and_only_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn an_unanswered_optional_check_keeps_the_agent_and_skips_only_unsent_checks() {
+    let patience = Patience {
+        answers: Duration::from_secs(2),
+        sign_in: Duration::ZERO,
+    };
+    let dir = scratch();
+    for (count, method) in [(2, "auth/status"), (3, "session/options")] {
+        let sent = dir.join(count.to_string());
+        let mut steps = asked("authenticated", json!([]));
+        steps.truncate(count * 2 - 1);
+        steps.insert(0, Step::Keep(sent.clone()));
+        steps.push(Step::UntilInputCloses);
+        let said = ask_stand_in(&steps, patience).unwrap();
+        let messages = support::kept(&sent);
+        assert_eq!(messages.len(), count, "{messages:?}");
+        assert_eq!(messages[count - 1]["method"], method);
+        assert_eq!(said.protocol, Protocol::V1);
+        assert_eq!(said.version.as_deref(), Some("1.0"));
+        assert!(
+            said.capabilities.sessions
+                && said.capabilities.auth_status
+                && said.capabilities.session_options
+        );
+        let timeout = Some(CheckError::TimedOut(patience.answers));
+        if method == "auth/status" {
+            assert_eq!(said.sign_in, SignIn::Unknown);
+            assert_eq!(said.sign_in_error, timeout);
+            assert_eq!(said.options_error, Some(CheckError::NotSent));
+            assert_eq!(
+                said.sign_in_problem().unwrap(),
+                "the agent did not answer auth/status in 2 seconds"
+            );
+            assert_eq!(
+                said.options_problem("working folder").unwrap(),
+                "time ran out before Telmoni could send session/options"
+            );
+        } else {
+            assert_eq!(said.sign_in, SignIn::SignedIn);
+            assert_eq!(said.sign_in_error, None);
+            assert_eq!(said.options_error, timeout);
+            assert_eq!(
+                said.options_problem("working folder").unwrap(),
+                "the agent did not answer session/options in 2 seconds"
+            );
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stopping_during_an_optional_check_fails_the_probe() {
+    for count in [3, 5] {
+        let mut steps = asked("unknown", json!([]));
+        steps.truncate(count);
+        steps.push(Step::Exit(1));
+        let why = ask_stand_in(&steps, PATIENT).unwrap_err();
+        assert_eq!(why.to_string(), "the agent stopped before it answered");
+    }
+}
+
+#[test]
+fn stopping_during_the_wait_for_a_sign_in_notice_keeps_the_answers() {
+    let mut steps = asked("unknown", json!([]));
+    steps.pop();
+    steps.push(Step::Exit(1));
+    let said = ask_stand_in(&steps, PATIENT).unwrap();
+    assert_eq!(said.sign_in, SignIn::Unknown);
+    assert_eq!(said.sign_in_error, None);
+    assert_eq!(said.version.as_deref(), Some("1.0"));
+    assert!(said.capabilities.auth_status);
+    assert_eq!(said.modes.unwrap().current, "ask");
+}
+
+#[test]
+fn a_sign_in_notice_needs_the_marker_even_before_initialize_answers() {
+    let notice = || {
+        Step::Send(json!({"jsonrpc":"2.0","method":"auth/status_update",
+        "params":{"state":"authenticated"}}))
+    };
+    for (advertised, early, expected) in [
+        (false, true, SignIn::Unknown),
+        (false, false, SignIn::Unknown),
+        (true, true, SignIn::SignedIn),
+        (true, false, SignIn::SignedIn),
+    ] {
+        let mut steps = vec![offer_v2()];
+        if early {
+            steps.push(notice());
+        }
+        let status = advertised.then(|| json!({}));
+        steps.push(Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{
+            "protocolVersion":2,"info":{"name":"Fake","version":"1"},
+            "capabilities":{"session":{"options":{}},"auth":{"status":status}}
+        }})));
+        if advertised {
+            steps.extend([
+                expect(r#""method":"auth/status""#),
+                refused(2, -32603, "failed"),
+            ]);
+        }
+        steps.push(expect(r#""method":"session/options""#));
+        if !early {
+            steps.push(notice());
+        }
+        let id = if advertised { 3 } else { 2 };
+        steps.extend([
+            Step::Send(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+            Step::UntilInputCloses,
+        ]);
+        let said = ask_stand_in(
+            &steps,
+            Patience {
+                sign_in: Duration::ZERO,
+                ..PATIENT
+            },
+        )
+        .unwrap();
+        assert_eq!(said.sign_in, expected, "{advertised} {early}");
+        assert_eq!(said.capabilities.auth_status, advertised);
+        assert_eq!(
+            said.modes_problem("working folder").unwrap(),
+            "the agent listed no modes before a chat (session/options)"
+        );
+    }
+}
+
+#[test]
+fn an_auth_status_check_requiring_sign_in_leaves_other_choices_available() {
+    let mut steps = asked("unknown", offering("a", &[("a", "Alpha")]));
+    steps[3] = refused(2, -32000, "Authentication required");
+    let said = ask_stand_in(&steps, PATIENT).unwrap();
+    assert_eq!(said.sign_in, SignIn::SignedOut);
+    assert_eq!(said.sign_in_error, Some(CheckError::SignInRequired));
+    assert_eq!(said.models.unwrap().current, "a");
+}
+
 // An agent asked what it can do says its version, whether it is signed in,
 // and the models and modes a session would start with, its models in groups
 // or not; no session is opened, and the account it names is not kept.
@@ -5275,9 +5646,17 @@ fn an_agent_is_asked_what_it_can_do() {
         said,
         Said {
             protocol: Protocol::V1,
-            sessions: true,
+            capabilities: Capabilities {
+                sessions: true,
+                auth_status: true,
+                session_options: true,
+                mcp_stdio: true,
+                ..Capabilities::default()
+            },
             version: Some("1.0".to_owned()),
             sign_in: SignIn::SignedIn,
+            sign_in_error: None,
+            options_error: None,
             sign_in_with: None,
             models: Some(Offer {
                 current: "b".to_owned(),
@@ -5413,6 +5792,13 @@ fn an_agents_sign_in_is_what_it_last_said() {
     assert_eq!(said.sign_in, SignIn::SignedOut);
     assert_eq!(said.models.unwrap().current, "alpha");
 
+    // An update can also arrive after a rejected status request.
+    later[3] = Step::Send(json!({"jsonrpc":"2.0","id":2,
+        "error":{"code":-32601,"message":"unknown method"}}));
+    let said = ask_stand_in(&later, PATIENT).unwrap();
+    assert_eq!(said.sign_in, SignIn::SignedOut);
+    assert_eq!(said.sign_in_problem(), None);
+
     let never = Patience {
         sign_in: Duration::ZERO,
         ..PATIENT
@@ -5488,9 +5874,16 @@ fn an_agent_is_asked_only_what_it_says_it_answers() {
         said,
         Said {
             protocol: Protocol::V1,
-            sessions: true,
+            capabilities: Capabilities {
+                sessions: true,
+                list_sessions: true,
+                mcp_stdio: true,
+                ..Capabilities::default()
+            },
             version: None,
             sign_in: SignIn::Unknown,
+            sign_in_error: None,
+            options_error: None,
             sign_in_with: None,
             models: None,
             modes: None,
@@ -8022,6 +8415,45 @@ fn the_mode_list_is_shown_and_a_mode_picked() {
          * 3) Plan Only  (plan): Writes[2J nothing\n\
          /mode <number> changes the mode.\n"
     );
+}
+
+#[test]
+fn a_v1_update_removes_only_modes_held_by_an_option_and_says_so_once() {
+    for legacy in [false, true] {
+        let models = offering("alpha", &[("alpha", "Alpha")]);
+        let mut steps = opening_offering(with_modes("ask"));
+        if legacy {
+            steps[3] = Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{
+                "sessionId":"s1","configOptions":models,
+                "modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Ask"}]}
+            }}));
+        }
+        let without = || update("config_option_update", json!({"configOptions":models}));
+        steps.extend([
+            prompt("go"),
+            without(),
+            without(),
+            done(3, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        let (held, drawn) = chat(
+            steps,
+            vec![line("go"), line("/mode"), Event::InputClosed],
+            vec![],
+        );
+        held.unwrap();
+        if legacy {
+            assert_eq!(
+                drawn,
+                "Fake 1.0\nFake\n* 1) Ask  (ask)\n/mode <number> changes the mode.\n"
+            );
+        } else {
+            assert_eq!(
+                drawn,
+                "Fake 1.0\n(Fake no longer offers a choice of mode)\nFake offers no choice of mode.\n"
+            );
+        }
+    }
 }
 
 // Modes an agent gives as the session's own, in no option, are changed as

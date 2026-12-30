@@ -1,5 +1,6 @@
 //! What an agent sends, and why a request came to nothing.
 
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -86,6 +87,9 @@ fn reason(error: &Value) -> Option<String> {
     }
 }
 
+/// JSON-RPC's code for a method the receiver does not implement.
+pub(crate) const METHOD_NOT_FOUND: Option<i64> = Some(-32601);
+
 /// The protocol's code for a request that needs a sign-in first.
 pub const AUTH_REQUIRED: Option<i64> = Some(-32000);
 
@@ -97,19 +101,58 @@ pub const NOT_FOUND: Option<i64> = Some(-32002);
 pub(crate) const TO_SIGN_IN: &str =
     "sign in with the agent's own program, which telmoni agent list shows, then try again";
 
+/// Keep the method and code separate from the agent's words. Only the
+/// terminal should show those words, which can identify an account.
+#[derive(Debug)]
+struct Refused {
+    method: &'static str,
+    code: Option<i64>,
+    why: String,
+}
+
+impl std::error::Error for Refused {}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.code != AUTH_REQUIRED {
+            return write!(f, "the agent refused {}: {}", self.method, self.why);
+        }
+        write!(f, "the agent is not signed in: {TO_SIGN_IN}")?;
+        let says = self.why.trim_end_matches('.');
+        if !says.eq_ignore_ascii_case("authentication required") {
+            write!(f, "; it says: {says}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Why an agent refused `method` while starting up, in its own words where
 /// they say more than its code does. ⚠ The ways to sign in that it lists are
 /// not told here: one that is to open no browser leaves some of them out.
-pub(crate) fn refused(method: &str, refusal: &RpcError) -> anyhow::Error {
-    let why = printable(&refusal.message);
-    if refusal.code != AUTH_REQUIRED {
-        return anyhow!("the agent refused {method}: {why}");
+pub(crate) fn refused(method: &'static str, refusal: &RpcError) -> anyhow::Error {
+    Refused {
+        method,
+        code: refusal.code,
+        why: printable(&refusal.message),
     }
-    let says = why.trim_end_matches('.');
-    if says.eq_ignore_ascii_case("authentication required") {
-        anyhow!("the agent is not signed in: {TO_SIGN_IN}")
-    } else {
-        anyhow!("the agent is not signed in: {TO_SIGN_IN}; it says: {says}")
+    .into()
+}
+
+/// A failed probe as it may be reported to a script.
+pub fn probe_problem(error: &anyhow::Error) -> String {
+    let Some(refusal) = error.downcast_ref::<Refused>() else {
+        return printable(&format!("{error:#}"));
+    };
+    if refusal.code == AUTH_REQUIRED {
+        return "the agent is not signed in".to_owned();
+    }
+    refusal_summary(refusal.method, refusal.code)
+}
+
+pub(super) fn refusal_summary(method: &str, code: Option<i64>) -> String {
+    match code {
+        Some(code) => format!("the agent refused {method} (JSON-RPC {code})"),
+        None => format!("the agent gave no valid answer to {method}"),
     }
 }
 

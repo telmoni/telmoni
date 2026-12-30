@@ -15,6 +15,20 @@ pub struct Choice {
     pub about: Option<String>,
 }
 
+impl Choice {
+    pub(crate) fn read(entry: &Value, key: &str) -> Option<Self> {
+        let id = text(entry, key).filter(|id| !id.trim().is_empty())?;
+        Some(Self {
+            id: id.to_owned(),
+            name: text(entry, "name")
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(id)
+                .to_owned(),
+            about: text(entry, "description").map(str::to_owned),
+        })
+    }
+}
+
 /// What an agent offers one choice among, and which is chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Offer {
@@ -23,6 +37,27 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// An empty list gives the person nothing to pick and no change to send.
+    pub(crate) fn new(current: &str, choices: Vec<Choice>) -> Option<Self> {
+        (!choices.is_empty()).then(|| Self {
+            current: current.to_owned(),
+            choices,
+        })
+    }
+
+    fn selected(option: &Value) -> Option<Self> {
+        let choice = |entry: &Value| Choice::read(entry, "value");
+        let mut choices = Vec::new();
+        for entry in option.get("options")?.as_array()? {
+            // A group holds a list of its own.
+            match entry.get("options").and_then(Value::as_array) {
+                Some(grouped) => choices.extend(grouped.iter().filter_map(choice)),
+                None => choices.extend(choice(entry)),
+            }
+        }
+        Self::new(text(option, "currentValue")?, choices)
+    }
+
     /// The name of the choice `id`, else the id itself.
     pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
         self.choices
@@ -64,33 +99,18 @@ impl Protocol {
 
     /// The selector in `category` among `options`, with its id.
     fn selector(self, options: &Value, category: &str) -> Option<(String, Offer)> {
-        let option = options.as_array()?.iter().find(|option| {
-            text(option, "category") == Some(category) && text(option, "type") == Some("select")
-        })?;
-        let choice = |entry: &Value| {
-            let id = text(entry, "value")?;
-            Some(Choice {
-                id: id.to_owned(),
-                name: text(entry, "name").unwrap_or(id).to_owned(),
-                about: text(entry, "description").map(str::to_owned),
-            })
-        };
-        let mut choices = Vec::new();
-        for entry in option.get("options")?.as_array()? {
-            // A group holds a list of its own.
-            match entry.get("options").and_then(Value::as_array) {
-                Some(grouped) => choices.extend(grouped.iter().filter_map(choice)),
-                None => choices.extend(choice(entry)),
-            }
-        }
-        let offer = Offer {
-            current: text(option, "currentValue")?.to_owned(),
-            choices,
-        };
         let key = match self {
             Self::V1 => v1::OPTION_ID,
             Self::V2 => v2::OPTION_ID,
         };
-        Some((text(option, key)?.to_owned(), offer))
+        options.as_array()?.iter().find_map(|option| {
+            if text(option, "category") != Some(category) || text(option, "type") != Some("select")
+            {
+                return None;
+            }
+            let id = text(option, key).filter(|id| !id.trim().is_empty())?;
+            let offer = Offer::selected(option)?;
+            Some((id.to_owned(), offer))
+        })
     }
 }

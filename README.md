@@ -46,7 +46,15 @@ For PATH discovery, Telmoni matches an executable by its filename or the short p
 
 Telmoni uses ACP v1. ACP v2 is in preview, so it's off unless you set `TELMONI_ACP_V2=1`. Telmoni then [offers v2](https://agentclientprotocol.com/protocol/v2/initialization#version-negotiation) to each agent separately, when listing it or opening a chat, and accepts v1 on the same connection. If an older agent rejects the v2 parameters with `Invalid params` (`-32602`), or only repeats the version back, Telmoni retries initialization once with v1.
 
-In `telmoni agent list --json`, `protocolVersion` is the agreed ACP version and `version` is the agent's release. If a v2 agent lacks session support, the list shows both versions and explains in `problem` why the agent can't join a chat.
+`telmoni agent list` shows the prompt inputs and session operations each agent supports over ACP. The check opens no sessions and sends no prompts. These are the agent's capabilities. Telmoni currently sends text and restores a chat by catching the agent up in a new session.
+
+Some agents only offer models and modes once a chat starts. If the list can't show a choice, it explains why. Use `/model` and `/mode` in the chat to see the current choices.
+
+In `telmoni agent list --json`, `protocolVersion` is the agreed ACP version and `version` is the agent's release. The `capabilities` object includes session operations, prompt inputs, MCP transports, sign-in checks (`authStatus`) and the ability to list choices before a chat (`sessionOptions`). It is `null` if the agent couldn't be checked. A missing session capability on v2 prevents chat and is explained in `problem`. The separate `signInProblem`, `modelsProblem` and `modesProblem` fields explain gaps in the listing.
+
+When `capabilities` is `null`, all three check problems are `null` too. Check `found` to see whether the agent is still on this computer and `problem` to see why Telmoni couldn't ask it. A timeout on an optional check leaves the agent's version and capabilities available.
+
+JSON omits the agent's error messages and data because they can identify your account. For a refused `initialize`, `problem` gives the method and JSON-RPC code when available, or says the agent is signed out. The terminal listing and chat show the agent's own explanation.
 
 Agents using v1 and v2 can share a chat. If a v2 agent starts another agent, you see that agent's commands and file changes too, and a permission question says which agent is asking. Telmoni can't yet change a message it has already shown. Work an agent does after its turn has ended isn't saved with that turn, and any permission it asks for then is refused.
 

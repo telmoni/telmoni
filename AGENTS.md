@@ -26,6 +26,7 @@
 - Reach the server only through its public API, `/v1` (`../telmoni-server/crates/api/src/v1.rs`), signed in through the browser with PKCE, or by its device flow with `--device`: no API keys, no passwords. What needs the database, such as `migrate`, belongs to `telmoni-server`.
 - Every command acts as the signed-in person. The server decides what they may do; the CLI never checks a role itself.
 - Results go to stdout; prompts and errors go to stderr.
+- `agent list --json` holds no agent's error message or data: they can name the account. An agent's words enter a probe's error only through `refused` (`acp/shared/message.rs`), and `probe_problem` there is what a script is told; the terminal and the chat show the words.
 - Send `User-Agent: telmoni-cli/<version> (<os>; <arch>)`, with Rust's names for both: the console names the machine from it, and knows this program only as `telmoni-cli`.
 - `check-cli` fixes the commands: `login [HOST]`, `whoami`, `workspace`, `api-key` and `logout`, with their exact lines, `TELMONI_CONFIG_DIR` and exit code 4 when signed out. Read `every_command` in `../telmoni-server/crates/router-tests/src/cli.rs`.
 

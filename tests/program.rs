@@ -735,7 +735,12 @@ fn a_v2_agent_without_sessions_is_listed_with_the_negotiated_version_and_problem
     let agent = &data["agents"][0];
     assert_eq!(agent["protocolVersion"], 2);
     assert_eq!(agent["signIn"], "notNeeded");
+    assert_eq!(agent["capabilities"]["sessions"], false);
+    assert_eq!(agent["capabilities"]["resumeSession"], false);
+    assert_eq!(agent["capabilities"]["authStatus"], true);
     assert_eq!(agent["problem"], "the agent does not support ACP sessions");
+    assert_eq!(agent["modelsProblem"], agent["problem"]);
+    assert_eq!(agent["modesProblem"], agent["problem"]);
     let listed = stdout(&sandbox.run(&["agent", "list"], &env));
     assert!(
         listed.contains("not usable") && listed.contains("does not support ACP sessions"),
@@ -757,7 +762,13 @@ fn agent_list_negotiates_each_agents_protocol_and_reports_its_release_separately
             Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{
                 "protocolVersion":2, "info":{"name":"Example","version":"1.7"},
                 "agentInfo":{"version":"wrong"},
-                "capabilities":{"auth":{"status":{}},"session":{"options":{}}},
+                "capabilities":{"auth":{"status":{}},"session":{
+                    "options":{}, "delete":{}, "title":null, "additionalDirectories":{},
+                    "systemPrompt":{"mode":{"override":{}}},
+                    "prompt":{"audio":{},"image":true,"embeddedContext":{"_meta":{"account":"private"}}},
+                    "mcp":{"stdio":true,"http":{},"sse":{}}
+                }},
+                "agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true}},
                 "authMethods":[{"methodId":"login","type":"agent","name":"Use the app"}]
             }})),
             expect(r#""method":"auth/status""#),
@@ -773,12 +784,21 @@ fn agent_list_negotiates_each_agents_protocol_and_reports_its_release_separately
         ],
     );
     let legacy = sandbox.root.join("legacy");
+    let old_sent = sandbox.root.join("old-sent");
     plant_agent(
         &legacy,
         &[
+            Step::Keep(old_sent.clone()),
             expect(r#""protocolVersion":2"#),
             Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{
-                "protocolVersion":1, "agentInfo":{"name":"Legacy","version":"2.5"}
+                "protocolVersion":1, "agentInfo":{"name":"Legacy","version":"2.5"},
+                "capabilities":{"auth":{"status":{}},"session":{"options":{}}},
+                "agentCapabilities":{
+                    "auth":{"status":true}, "loadSession":true,
+                    "sessionCapabilities":{"options":true,"list":{},"resume":false,"title":{}},
+                    "promptCapabilities":{"image":true,"audio":{},"embeddedContext":"true"},
+                    "mcpCapabilities":{"http":false,"sse":true}
+                }
             }})),
             Step::UntilInputCloses,
         ],
@@ -806,14 +826,210 @@ fn agent_list_negotiates_each_agents_protocol_and_reports_its_release_separately
     let old = agents.iter().find(|agent| agent["id"] == "legacy").unwrap();
     assert_eq!(old["protocolVersion"], 1);
     assert_eq!(old["version"], "2.5");
+    assert_eq!(
+        old["capabilities"],
+        json!({
+            "sessions":true, "authStatus":false, "sessionOptions":false,
+            "loadSession":true, "listSessions":true, "resumeSession":false, "closeSession":false,
+            "deleteSession":false, "sessionTitle":true, "additionalDirectories":false,
+            "systemPrompt":false, "overrideSystemPrompt":false,
+            "image":true, "audio":false, "embeddedContext":false,
+            "mcpStdio":true, "mcpHttp":false, "mcpSse":true
+        })
+    );
+    assert_eq!(kept(&old_sent).len(), 1);
+    assert_eq!(
+        old["signInProblem"],
+        "the agent does not support sign-in checks (auth/status)"
+    );
+    assert_eq!(
+        old["modelsProblem"],
+        "the agent does not support listing choices before a chat (session/options)"
+    );
+    assert_eq!(old["modelsProblem"], old["modesProblem"]);
+    assert!(old["problem"].is_null());
     assert_eq!(current["protocolVersion"], 2);
     assert_eq!(current["version"], "1.7");
+    assert_eq!(
+        current["capabilities"],
+        json!({
+            "sessions":true, "authStatus":true, "sessionOptions":true,
+            "loadSession":false, "listSessions":true, "resumeSession":true, "closeSession":true,
+            "deleteSession":true, "sessionTitle":false, "additionalDirectories":true,
+            "systemPrompt":true, "overrideSystemPrompt":true,
+            "image":false, "audio":true, "embeddedContext":true,
+            "mcpStdio":false, "mcpHttp":true, "mcpSse":false
+        })
+    );
+    assert!(!stdout(&out).contains("private"));
+    for key in ["signInProblem", "modelsProblem", "modesProblem"] {
+        assert!(current.get(key).unwrap().is_null(), "{current}");
+    }
     assert_eq!(current["signInWith"], "Use the app");
     assert_eq!(current["model"], "abc");
     assert_eq!(current["mode"], "ask");
     let requests = kept(&sent);
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0]["params"]["protocolVersion"], 2);
+    let listed = stdout(&sandbox.run(&["agent", "list"], &env));
+    assert!(
+        listed.contains("ACP v1 · agent inputs: text, images · sessions: new, list, load, title"),
+        "{listed}"
+    );
+    assert!(listed.contains("ACP v2 · agent inputs: text, audio, embedded context · sessions: new, list, resume, close, delete"), "{listed}");
+    assert!(
+        listed
+            .contains("models and modes: the agent does not support listing choices before a chat (session/options)"),
+        "{listed}"
+    );
+    assert!(
+        listed.contains("Try /model and /mode in a chat."),
+        "{listed}"
+    );
+    assert!(!listed.contains("private"));
+}
+
+#[test]
+fn agent_list_keeps_initialize_error_details_on_the_terminal() {
+    use serde_json::json;
+    use support::{Step, expect};
+    for (code, problem) in [
+        (
+            Some(-32603),
+            "the agent refused initialize (JSON-RPC -32603)",
+        ),
+        (Some(-32000), "the agent is not signed in"),
+        (None, "the agent gave no valid answer to initialize"),
+    ] {
+        let sandbox = Sandbox::new();
+        let path = added_agent(
+            &sandbox,
+            &[
+                expect(r#""method":"initialize""#),
+                Step::Send(json!({"jsonrpc":"2.0","id":1,"error":{
+                    "code":code,"message":"Private account owner@example.com",
+                    "data":{"details":"token for person@example.org expired"}
+                }})),
+                Step::UntilInputCloses,
+            ],
+        );
+        let env = [("PATH", path.as_str())];
+        let listed = stdout(&sandbox.run(&["agent", "list"], &env));
+        assert!(
+            listed.contains(
+                "Private account owner@example.com: token for person@example.org expired"
+            ),
+            "{listed}"
+        );
+        for found in [true, false] {
+            if !found {
+                std::fs::remove_file(Path::new(&path).join("opencode")).unwrap();
+            }
+            let out = sandbox.run(&["agent", "list", "--json"], &env);
+            assert!(out.status.success(), "{}", stderr(&out));
+            let data = stdout(&out);
+            for private in [
+                "Private account",
+                "owner@example.com",
+                "token for",
+                "person@example.org",
+            ] {
+                assert!(!data.contains(private), "{data}");
+            }
+            let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+            let agent = &data["agents"][0];
+            assert_eq!(agent["found"], found);
+            assert_eq!(agent["problem"], json!(found.then_some(problem)));
+            for key in [
+                "capabilities",
+                "signInProblem",
+                "modelsProblem",
+                "modesProblem",
+            ] {
+                assert!(agent.get(key).unwrap().is_null(), "{agent}");
+            }
+        }
+    }
+}
+
+#[test]
+fn agent_list_explains_failed_checks_without_showing_private_errors() {
+    use serde_json::json;
+    use support::{Step, expect};
+    for (code, state, why) in [
+        (
+            -32603,
+            "unknown",
+            "the agent refused session/options (JSON-RPC -32603)",
+        ),
+        (
+            -32000,
+            "signedOut",
+            "the agent requires sign-in for session/options (JSON-RPC -32000)",
+        ),
+    ] {
+        let sandbox = Sandbox::new();
+        let refusal = |id, code| {
+            Step::Send(json!({"jsonrpc":"2.0","id":id,
+            "error":{"code":code,"message":"private account","data":{"details":"person@example.com"}}}))
+        };
+        let path = added_agent(
+            &sandbox,
+            &[
+                expect(r#""method":"initialize""#),
+                Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,
+                    "agentCapabilities":{"auth":{"status":{}},"sessionCapabilities":{"options":{}}}
+                }})),
+                expect(r#""method":"auth/status""#),
+                refusal(2, -32601),
+                expect(r#""method":"session/options""#),
+                refusal(3, code),
+                Step::UntilInputCloses,
+            ],
+        );
+        let env = [("PATH", path.as_str())];
+        let listed = stdout(&sandbox.run(&["agent", "list"], &env));
+        let data = stdout(&sandbox.run(&["agent", "list", "--json"], &env));
+        for output in [&listed, &data] {
+            assert!(
+                !output.contains("private account") && !output.contains("example.com"),
+                "{output}"
+            );
+        }
+        let data: serde_json::Value = serde_json::from_str(&data).unwrap();
+        let agent = &data["agents"][0];
+        assert_eq!(agent["capabilities"]["sessionOptions"], true);
+        assert_eq!(agent["signIn"], state);
+        assert!(agent["problem"].is_null());
+        assert_eq!(agent["modelsProblem"], why);
+        assert_eq!(agent["modesProblem"], why);
+        assert!(
+            listed.contains(&format!("models and modes: {why}")),
+            "{listed}"
+        );
+        if state == "unknown" {
+            assert_eq!(
+                agent["signInProblem"],
+                "the agent does not implement auth/status (JSON-RPC -32601)"
+            );
+            assert!(
+                listed.contains(
+                    "sign-in: the agent does not implement auth/status (JSON-RPC -32601)"
+                ),
+                "{listed}"
+            );
+        } else {
+            assert!(agent["signInProblem"].is_null());
+            assert!(
+                !listed.contains("Try /model and /mode in a chat."),
+                "{listed}"
+            );
+            assert!(
+                listed.contains("sign in with the agent's own program"),
+                "{listed}"
+            );
+        }
+    }
 }
 
 // ACP v2 is in preview: it is offered only where the person turned it on, to
@@ -925,6 +1141,12 @@ fn agent_list_says_what_each_agent_can_do() {
     let generic: serde_json::Value = serde_json::from_slice(&generic.stdout).unwrap();
     assert_eq!(generic["agents"][0]["signIn"], "signedOut");
     assert_eq!(generic["agents"][0]["signInWith"], serde_json::Value::Null);
+    assert_eq!(
+        generic["agents"][0]["modelsProblem"],
+        "the agent listed no models before a chat (session/options)"
+    );
+    assert!(generic["agents"][0]["modesProblem"].is_null());
+    assert_eq!(generic["agents"][0]["mode"], "ask");
 
     // One that does not say whether it is signed in says how to be.
     support::plant_agent(

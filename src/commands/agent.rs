@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 
-use telmoni::acp::{Offer, PATIENCE, Said, SignIn, ask_each};
+use telmoni::acp::{Offer, PATIENCE, Said, SignIn, ask_each, probe_problem};
 use telmoni::agents::install::{self, Confirmation};
 use telmoni::agents::registry::{self, Entry, Plan, SourcePackage, catalog, download};
 use telmoni::agents::{
@@ -391,10 +391,9 @@ pub(crate) fn asked<'a>(
     ids.iter()
         .map(|id| {
             let agent = here(id).map(|agent| {
-                let said = said.next().map_or_else(
-                    || Err("the agent could not be asked".to_owned()),
-                    |said| said.map_err(|why| format!("{why:#}")),
-                );
+                let said = said
+                    .next()
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("the agent could not be asked")));
                 (agent, said)
             });
             Listed { id, agent }
@@ -407,7 +406,7 @@ pub(crate) struct Listed<'a> {
     pub(crate) id: &'a str,
     /// Where it is, and what it said when asked or why it could not be;
     /// none when it is no longer found on this machine.
-    pub(crate) agent: Option<(&'a Agent, Result<Said, String>)>,
+    pub(crate) agent: Option<(&'a Agent, Result<Said>)>,
 }
 
 impl Listed<'_> {
@@ -428,7 +427,7 @@ impl Listed<'_> {
             return gone;
         };
         let state = match said {
-            Ok(said) if said.sessions => match said.sign_in {
+            Ok(said) if said.capabilities.sessions => match said.sign_in {
                 SignIn::SignedIn => "signed in",
                 SignIn::SignedOut => "not signed in",
                 SignIn::NotNeeded => "no sign-in needed",
@@ -446,11 +445,16 @@ impl Listed<'_> {
             return Vec::new();
         };
         let said = match said {
-            Ok(said) if !said.sessions => return vec![telmoni::acp::NO_SESSIONS.to_owned()],
+            Ok(said) if !said.capabilities.sessions => {
+                return vec![telmoni::acp::NO_SESSIONS.to_owned()];
+            }
             Ok(said) => said,
-            Err(why) => return vec![printable(why)],
+            Err(why) => return vec![printable(&format!("{why:#}"))],
         };
-        let mut lines = Vec::new();
+        let mut lines = vec![support(said)];
+        if let Some(why) = said.sign_in_problem() {
+            lines.push(format!("sign-in: {why}"));
+        }
         let how = "sign in with the agent's own program";
         match (said.sign_in, &said.sign_in_with) {
             (SignIn::SignedOut, Some(hint)) => lines.push(format!("{how}; it says: {hint}")),
@@ -461,12 +465,26 @@ impl Listed<'_> {
             }
             _ => {}
         }
-        lines.push(match &said.models {
-            Some(models) => format!("models: {}", names(models)),
-            None => "models: not said outside a chat".to_owned(),
-        });
-        if let Some(modes) = &said.modes {
-            lines.push(format!("modes: {}", names(modes)));
+        if let Some(why) = said.options_problem("settings folder") {
+            lines.push(format!("models and modes: {why}"));
+            if said.sign_in != SignIn::SignedOut {
+                lines.push("Try /model and /mode in a chat.".to_owned());
+            }
+        } else {
+            for (title, offer, problem) in [
+                (
+                    "models",
+                    &said.models,
+                    said.models_problem("settings folder"),
+                ),
+                ("modes", &said.modes, said.modes_problem("settings folder")),
+            ] {
+                if let Some(choices) = offer {
+                    lines.push(format!("{title}: {}", names(choices)));
+                } else if let Some(why) = problem {
+                    lines.push(format!("{title}: {why}"));
+                }
+            }
         }
         lines
     }
@@ -479,8 +497,10 @@ impl Listed<'_> {
             None => (None, None),
         };
         let problem = match &self.agent {
-            Some((_, Ok(said))) if !said.sessions => Some(telmoni::acp::NO_SESSIONS.to_owned()),
-            Some((_, Err(why))) => Some(printable(why)),
+            Some((_, Ok(said))) if !said.capabilities.sessions => {
+                Some(telmoni::acp::NO_SESSIONS.to_owned())
+            }
+            Some((_, Err(why))) => Some(probe_problem(why)),
             _ => None,
         };
         let offered = |offer: Option<&Offer>| {
@@ -499,6 +519,7 @@ impl Listed<'_> {
             "found": agent.is_some(),
             "name": agent.map(|agent| printable(&agent.name)),
             "protocolVersion": said.map(|said| said.protocol as u64),
+            "capabilities": said.map(|said| said.capabilities),
             "version": self.version().map(printable),
             "source": agent.map(|agent| source_label(agent.source)),
             "command": agent.map(|agent| printable(&agent.command.to_string_lossy())),
@@ -515,13 +536,47 @@ impl Listed<'_> {
                 SignIn::Unknown => "unknown",
             }),
             "signInWith": said.and_then(|said| said.sign_in_with.as_deref()),
+            "signInProblem": said.and_then(Said::sign_in_problem),
             "problem": problem,
             "model": models.map(|models| printable(&models.current)),
             "models": offered(models),
+            "modelsProblem": said.and_then(|said| said.models_problem("settings folder")),
             "mode": modes.map(|modes| printable(&modes.current)),
             "modes": offered(modes),
+            "modesProblem": said.and_then(|said| said.modes_problem("settings folder")),
         })
     }
+}
+
+/// The agent's ACP features, independent of what this terminal can send.
+fn support(said: &Said) -> String {
+    let can = said.capabilities;
+    let supported = |features: &[(bool, &str)]| {
+        features
+            .iter()
+            .filter_map(|&(yes, name)| yes.then_some(name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let inputs = supported(&[
+        (true, "text"),
+        (can.image, "images"),
+        (can.audio, "audio"),
+        (can.embedded_context, "embedded context"),
+    ]);
+    let sessions = supported(&[
+        (can.sessions, "new"),
+        (can.list_sessions, "list"),
+        (can.load_session, "load"),
+        (can.resume_session, "resume"),
+        (can.close_session, "close"),
+        (can.delete_session, "delete"),
+        (can.session_title, "title"),
+    ]);
+    format!(
+        "ACP v{} · agent inputs: {inputs} · sessions: {sessions}",
+        said.protocol as u64
+    )
 }
 
 /// An offer's names on one line, the chosen one marked.
@@ -607,6 +662,79 @@ mod tests {
 
     use super::fixtures::{World, agent, release, sha256};
     use super::*;
+
+    #[test]
+    fn optional_check_problems_leave_a_usable_row_and_explain_each_gap() {
+        use telmoni::acp::{Capabilities, CheckError, Protocol};
+        let agent = Agent {
+            id: "fake".to_owned(),
+            name: "Fake".to_owned(),
+            version: None,
+            command: "/fake".into(),
+            args: vec![],
+            env: BTreeMap::new(),
+            source: Source::ByHand,
+        };
+        let timeout = CheckError::TimedOut(PATIENCE.answers);
+        let unknown = "the agent could not determine its sign-in status with auth/status";
+        for (sign_in_error, options_error, status, choices) in [
+            (
+                Some(timeout),
+                CheckError::NotSent,
+                "the agent did not answer auth/status in 30 seconds",
+                "time ran out before Telmoni could send session/options",
+            ),
+            (
+                None,
+                timeout,
+                unknown,
+                "the agent did not answer session/options in 30 seconds",
+            ),
+            (
+                None,
+                CheckError::InvalidDirectory,
+                unknown,
+                "the settings folder name cannot be sent to session/options as UTF-8",
+            ),
+        ] {
+            let said = Said {
+                protocol: Protocol::V1,
+                capabilities: Capabilities {
+                    sessions: true,
+                    auth_status: true,
+                    session_options: true,
+                    mcp_stdio: true,
+                    ..Capabilities::default()
+                },
+                version: Some("1.2".to_owned()),
+                sign_in: SignIn::Unknown,
+                sign_in_error,
+                options_error: Some(options_error),
+                sign_in_with: None,
+                models: None,
+                modes: None,
+            };
+            let listed = Listed {
+                id: &agent.id,
+                agent: Some((&agent, Ok(said))),
+            };
+            let row = listed.row();
+            assert_eq!(&row[2..4], ["1.2", "sign-in unknown"]);
+            let lines = listed.details();
+            assert!(lines.contains(&format!("sign-in: {status}")), "{lines:?}");
+            assert!(
+                lines.contains(&format!("models and modes: {choices}")),
+                "{lines:?}"
+            );
+            let json = listed.json();
+            assert_eq!(json["version"], "1.2");
+            assert_eq!(json["capabilities"]["sessions"], true);
+            assert!(json["problem"].is_null());
+            assert_eq!(json["signInProblem"], status);
+            assert_eq!(json["modelsProblem"], choices);
+            assert_eq!(json["modesProblem"], choices);
+        }
+    }
 
     fn install_entry<R: Read>(
         entry: &Entry,

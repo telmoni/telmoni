@@ -229,7 +229,11 @@ pub struct Other {
 impl Other {
     /// How it stands, in a word or two, and whether a chat with it can start.
     pub(super) fn standing(&self) -> (&'static str, bool) {
-        if self.said.as_ref().is_ok_and(|said| !said.sessions) {
+        if self
+            .said
+            .as_ref()
+            .is_ok_and(|said| !said.capabilities.sessions)
+        {
             return ("no session support", false);
         }
         match self.said.as_ref().map(|said| said.sign_in) {
@@ -246,7 +250,9 @@ impl Other {
         let by = printable(by);
         let name = printable(&self.name);
         let said = match &self.said {
-            Ok(said) if !said.sessions => return format!("{name} does not support ACP sessions"),
+            Ok(said) if !said.capabilities.sessions => {
+                return format!("{name} does not support ACP sessions");
+            }
             Ok(said) => said,
             Err(why) => return format!("{name} could not be asked: {}", printable(why)),
         };
@@ -262,6 +268,11 @@ impl Other {
                 }
             }
             SignIn::Unknown => {
+                if (!said.capabilities.auth_status || said.sign_in_error.is_some())
+                    && let Some(why) = said.sign_in_problem()
+                {
+                    return format!("{name} sign-in unknown, {why}: /{by} tries it");
+                }
                 format!("{name} does not say whether it is signed in: /{by} tries it")
             }
         }
@@ -559,7 +570,7 @@ impl Chat<'_> {
         let started = initialize(offered, |params| {
             self.answer(&mut agent, slot, "initialize", params)
         })?;
-        if !started.sessions {
+        if !started.capabilities.sessions {
             bail!(NO_SESSIONS);
         }
         let protocol = started.protocol;

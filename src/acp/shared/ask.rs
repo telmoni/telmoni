@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use super::message::{AUTH_REQUIRED, Incoming, text, unanswered};
+use super::message::{
+    AUTH_REQUIRED, Incoming, METHOD_NOT_FOUND, RpcError, refusal_summary, text, unanswered,
+};
 use super::offer::Offer;
 use super::process::Process;
-use super::version::{Protocol, initialize};
+use super::version::{Capabilities, NO_SESSIONS, Protocol, initialize};
 use crate::text::printable;
 
 /// Whether an agent is signed in, as the agent says. ⚠ Only its state is
@@ -49,17 +51,106 @@ impl SignIn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Said {
     pub protocol: Protocol,
-    /// A v2 connection can be initialized without supporting chat sessions.
-    pub sessions: bool,
+    pub capabilities: Capabilities,
     /// The agent's release, independent of the negotiated ACP version.
     pub version: Option<String>,
     pub sign_in: SignIn,
+    /// Why a check failed, without the agent's potentially private error text.
+    pub sign_in_error: Option<CheckError>,
+    pub options_error: Option<CheckError>,
     /// What it says of how to sign in, unless it says it is. Display text,
     /// never a command to run.
     pub sign_in_with: Option<String>,
     /// None when it does not say outside a session.
     pub models: Option<Offer>,
     pub modes: Option<Offer>,
+}
+
+/// What went wrong checking a feature that the agent advertised.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckError {
+    Unsupported,
+    Failed(Option<i64>),
+    SignInRequired,
+    TimedOut(Duration),
+    NotSent,
+    InvalidDirectory,
+}
+
+impl CheckError {
+    /// A check and a live change can be refused for the same reasons.
+    pub(crate) fn refused(refusal: &RpcError) -> Self {
+        match refusal.code {
+            METHOD_NOT_FOUND => Self::Unsupported,
+            AUTH_REQUIRED => Self::SignInRequired,
+            code => Self::Failed(code),
+        }
+    }
+
+    fn reason(self, method: &str, folder: Option<&str>) -> String {
+        match self {
+            Self::Unsupported => format!("the agent does not implement {method} (JSON-RPC -32601)"),
+            Self::Failed(code) => refusal_summary(method, code),
+            Self::SignInRequired => {
+                format!("the agent requires sign-in for {method} (JSON-RPC -32000)")
+            }
+            Self::TimedOut(limit) => unanswered(method, limit).to_string(),
+            Self::NotSent => format!("time ran out before Telmoni could send {method}"),
+            Self::InvalidDirectory => format!(
+                "the {} name cannot be sent to {method} as UTF-8",
+                folder.unwrap_or("working folder")
+            ),
+        }
+    }
+}
+
+const AUTH_STATUS: &str = "auth/status";
+const SESSION_OPTIONS: &str = "session/options";
+
+impl Said {
+    pub fn sign_in_problem(&self) -> Option<String> {
+        if self.sign_in != SignIn::Unknown {
+            return None;
+        }
+        Some(match self.sign_in_error {
+            Some(error) => error.reason(AUTH_STATUS, None),
+            None if !self.capabilities.auth_status => {
+                "the agent does not support sign-in checks (auth/status)".to_owned()
+            }
+            None => "the agent could not determine its sign-in status with auth/status".to_owned(),
+        })
+    }
+
+    /// A choice missing here can still be offered by a live session.
+    pub fn options_problem(&self, folder: &str) -> Option<String> {
+        if !self.capabilities.sessions {
+            Some(NO_SESSIONS.to_owned())
+        } else if !self.capabilities.session_options {
+            Some(
+                "the agent does not support listing choices before a chat (session/options)"
+                    .to_owned(),
+            )
+        } else {
+            self.options_error
+                .map(|error| error.reason(SESSION_OPTIONS, Some(folder)))
+        }
+    }
+
+    pub fn models_problem(&self, folder: &str) -> Option<String> {
+        self.models.is_none().then(|| {
+            self.options_problem(folder).unwrap_or_else(|| {
+                "the agent listed no models before a chat (session/options)".to_owned()
+            })
+        })
+    }
+
+    pub fn modes_problem(&self, folder: &str) -> Option<String> {
+        self.modes.is_none().then(|| {
+            self.options_problem(folder).unwrap_or_else(|| {
+                "the agent listed no modes before a chat (session/options)".to_owned()
+            })
+        })
+    }
 }
 
 /// How long an agent that is asked what it can do is given.
@@ -171,39 +262,71 @@ fn asked(
 ) -> Result<Said> {
     let deadline = Instant::now() + patience.answers;
     let mut sign_in = SignIn::Unknown;
-    let answer = |agent: &mut Process, method: &str, params: Value, sign_in: &mut SignIn| {
+    let mut answer = |method: &str, params: Value, mut notice: Option<&mut SignIn>| {
         let request = agent.request(method, params);
         loop {
-            match next(heard, deadline, enough) {
-                Ok(Incoming::Response { id, result }) if id == request => return Ok(result),
-                Ok(Incoming::Response { .. }) => {}
-                Ok(Incoming::Request { id, .. }) => agent.refuse(&id),
-                Ok(Incoming::Notification { method, params }) => hear(&method, &params, sign_in),
-                Ok(Incoming::Closed) | Err(RecvTimeoutError::Disconnected) => bail!(STOPPED),
-                Err(RecvTimeoutError::Timeout) => return Err(unanswered(method, patience.answers)),
+            match next(heard, deadline, enough)? {
+                Incoming::Response { id, result } if id == request => return Ok(result),
+                Incoming::Response { .. } => {}
+                Incoming::Request { id, .. } => agent.refuse(&id),
+                Incoming::Notification { method, params } => {
+                    if let Some(state) = notice.as_deref_mut() {
+                        hear(&method, &params, state);
+                    }
+                }
+                Incoming::Closed => return Err(RecvTimeoutError::Disconnected),
             }
         }
     };
     let started = initialize(offered, |params| {
         sign_in = SignIn::Unknown;
-        answer(agent, "initialize", params, &mut sign_in)
+        answer("initialize", params, Some(&mut sign_in)).map_err(|why| match why {
+            RecvTimeoutError::Disconnected => anyhow!(STOPPED),
+            RecvTimeoutError::Timeout => unanswered("initialize", patience.answers),
+        })
     })?;
     let protocol = started.protocol;
-    let says_sign_in = started.auth_status;
-    if says_sign_in && let Ok(status) = answer(agent, "auth/status", json!({}), &mut sign_in)? {
-        sign_in = SignIn::said(&status);
+    let capabilities = started.capabilities;
+    // A notice can arrive before the reply that authorizes it.
+    if !capabilities.auth_status {
+        sign_in = SignIn::Unknown;
+    }
+    let mut check = |method: &str, params: Value, state: &mut SignIn| -> Result<_> {
+        if Instant::now() >= deadline {
+            return Ok(Err(CheckError::NotSent));
+        }
+        let notice = capabilities.auth_status.then_some(&mut *state);
+        match answer(method, params, notice) {
+            Ok(Ok(value)) => Ok(Ok(value)),
+            Ok(Err(why)) => {
+                let error = CheckError::refused(&why);
+                if error == CheckError::SignInRequired {
+                    *state = SignIn::SignedOut;
+                }
+                Ok(Err(error))
+            }
+            Err(RecvTimeoutError::Disconnected) => bail!(STOPPED),
+            Err(RecvTimeoutError::Timeout) if enough.load(Ordering::Relaxed) => {
+                bail!("the check was interrupted")
+            }
+            Err(RecvTimeoutError::Timeout) => Ok(Err(CheckError::TimedOut(patience.answers))),
+        }
+    };
+    let mut sign_in_error = None;
+    if capabilities.auth_status {
+        match check(AUTH_STATUS, json!({}), &mut sign_in)? {
+            Ok(status) => sign_in = SignIn::said(&status),
+            Err(why) => sign_in_error = Some(why),
+        }
     }
     let (mut models_said, mut modes_said) = (None, None);
-    // A folder whose name is no text cannot be named to an agent.
-    if let Some(cwd) = cwd.to_str()
-        && started.session_options
-    {
-        match answer(
-            agent,
-            "session/options",
-            json!({ "cwd": cwd }),
-            &mut sign_in,
-        )? {
+    let mut options_error = None;
+    if capabilities.session_options {
+        let checked = match cwd.to_str() {
+            Some(cwd) => check(SESSION_OPTIONS, json!({ "cwd": cwd }), &mut sign_in)?,
+            None => Err(CheckError::InvalidDirectory),
+        };
+        match checked {
             Ok(options) => {
                 models_said = options
                     .get("configOptions")
@@ -211,11 +334,10 @@ fn asked(
                     .map(|(_, offer)| offer);
                 modes_said = protocol.modes(&options).map(|(_, offer)| offer);
             }
-            Err(refusal) if refusal.code == AUTH_REQUIRED => sign_in = SignIn::SignedOut,
-            Err(_) => {}
+            Err(why) => options_error = Some(why),
         }
     }
-    if says_sign_in && sign_in == SignIn::Unknown {
+    if capabilities.auth_status && sign_in == SignIn::Unknown {
         let until = (Instant::now() + patience.sign_in).min(deadline);
         while sign_in == SignIn::Unknown {
             match next(heard, until, enough) {
@@ -230,9 +352,11 @@ fn asked(
     }
     Ok(Said {
         protocol,
-        sessions: started.sessions,
+        capabilities,
         version: text(&started.info, "version").map(str::to_owned),
         sign_in,
+        sign_in_error,
+        options_error,
         sign_in_with: if sign_in.ready() {
             None
         } else {

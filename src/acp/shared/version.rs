@@ -1,6 +1,7 @@
 //! One negotiation per connection, shared by probes and chat sessions.
 
 use anyhow::{Result, anyhow, bail, ensure};
+use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::message::{RpcError, refused};
@@ -59,14 +60,56 @@ fn check_version(result: &Value) -> Result<Protocol> {
     }
 }
 
+/// What the agent supports on this connection, including the guarantees of
+/// the agreed protocol. A live session reports its own models and modes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Capabilities {
+    pub sessions: bool,
+    pub auth_status: bool,
+    /// Whether choices can be asked for before opening a session.
+    pub session_options: bool,
+    pub load_session: bool,
+    pub list_sessions: bool,
+    pub resume_session: bool,
+    pub close_session: bool,
+    pub delete_session: bool,
+    pub session_title: bool,
+    pub additional_directories: bool,
+    pub system_prompt: bool,
+    pub override_system_prompt: bool,
+    pub image: bool,
+    pub audio: bool,
+    pub embedded_context: bool,
+    pub mcp_stdio: bool,
+    pub mcp_http: bool,
+    pub mcp_sse: bool,
+}
+
+impl Capabilities {
+    /// The markers that have the same shape in both versions. An extension
+    /// can add fields to a marker, but only an object indicates support.
+    pub(crate) fn common(agent: &Value, session: &Value) -> Self {
+        let prompt = &session["systemPrompt"];
+        Self {
+            auth_status: agent["auth"]["status"].is_object(),
+            session_options: session["options"].is_object(),
+            delete_session: session["delete"].is_object(),
+            session_title: session["title"].is_object(),
+            additional_directories: session["additionalDirectories"].is_object(),
+            system_prompt: prompt.is_object(),
+            override_system_prompt: prompt["mode"]["override"].is_object(),
+            ..Self::default()
+        }
+    }
+}
+
 /// What an agent said of itself as the version was agreed.
 pub(crate) struct Initialized {
     pub protocol: Protocol,
     pub info: Value,
     pub auth_methods: Value,
-    pub auth_status: bool,
-    pub sessions: bool,
-    pub session_options: bool,
+    pub capabilities: Capabilities,
 }
 
 /// Agrees the version with an agent, `offered` the highest it may select. A v1

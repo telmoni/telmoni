@@ -12,11 +12,11 @@ mod shared;
 mod v1;
 mod v2;
 
-pub use shared::ask::{PATIENCE, Patience, Said, SignIn, ask, ask_each};
-pub use shared::message::{AUTH_REQUIRED, Incoming, NOT_FOUND, RpcError};
+pub use shared::ask::{CheckError, PATIENCE, Patience, Said, SignIn, ask, ask_each};
+pub use shared::message::{AUTH_REQUIRED, Incoming, NOT_FOUND, RpcError, probe_problem};
 pub use shared::offer::{Choice, Offer};
 pub use shared::process::Process;
-pub use shared::version::{NO_SESSIONS, Protocol};
+pub use shared::version::{Capabilities, NO_SESSIONS, Protocol};
 
 pub(crate) use shared::ask::GLANCE;
 pub(crate) use shared::message::{TO_SIGN_IN, refused, text, unanswered};

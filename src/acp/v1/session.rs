@@ -27,19 +27,9 @@ pub(crate) fn modes(said: &Value) -> Option<Offer> {
         .get("availableModes")?
         .as_array()?
         .iter()
-        .filter_map(|mode| {
-            let id = text(mode, "id")?;
-            Some(Choice {
-                id: id.to_owned(),
-                name: text(mode, "name").unwrap_or(id).to_owned(),
-                about: text(mode, "description").map(str::to_owned),
-            })
-        })
+        .filter_map(|mode| Choice::read(mode, "id"))
         .collect();
-    Some(Offer {
-        current: text(state, "currentModeId")?.to_owned(),
-        choices,
-    })
+    Offer::new(text(state, "currentModeId")?, choices)
 }
 
 pub(crate) struct Session {

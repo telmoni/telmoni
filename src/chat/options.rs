@@ -8,7 +8,7 @@ use super::Chat;
 use super::names::{Target, in_a_line, is_called, named};
 use super::screen::Screen;
 use super::turn::Turn;
-use crate::acp::{Offer, Protocol, RpcError};
+use crate::acp::{CheckError, Offer, Protocol, RpcError, SignIn, TO_SIGN_IN};
 use crate::text::printable;
 
 /// How a session's option, its model among them, is changed.
@@ -158,8 +158,11 @@ impl Chat<'_> {
         }
         let mut lines = Vec::new();
         // An agent's line, then its models indented, dimmed when not ready.
-        let mut group = |head: String, offer: Option<&Offer>, ready: bool| {
+        let mut group = |head: String, offer: Option<&Offer>, ready: bool, why: Option<&str>| {
             lines.push((head, false));
+            if let Some(why) = why {
+                lines.push((format!("    models: {why}"), true));
+            }
             for choice in offer.map_or_default(|offer| offer.choices.as_slice()) {
                 lines.push((format!("    {}", named(choice)), !ready));
             }
@@ -167,7 +170,13 @@ impl Chat<'_> {
         for seat in self.seats.iter().filter(|seat| seat.slot != self.current) {
             let by = self.reaching(&seat.id, None);
             let head = format!("{} is in this chat: /{by} moves to it", seat.title);
-            group(head, seat.models.as_ref().map(|(_, offer)| offer), true);
+            let models = seat.models.as_ref().map(|(_, offer)| offer);
+            group(
+                head,
+                models,
+                true,
+                models.is_none().then_some("no choice in this session"),
+            );
         }
         let others = self.looked.iter().flatten();
         for other in others.filter(|other| self.slot_of(&other.id).is_none()) {
@@ -176,6 +185,9 @@ impl Chat<'_> {
                 other.state(&self.reaching(&other.id, None)),
                 said.and_then(|said| said.models.as_ref()),
                 other.standing().1,
+                said.filter(|said| said.capabilities.sessions && said.sign_in != SignIn::SignedOut)
+                    .and_then(|said| said.models_problem("working folder"))
+                    .as_deref(),
             );
         }
         screen.listed(&lines)
@@ -283,10 +295,7 @@ impl Chat<'_> {
                     }
                 }
             }
-            Err(refusal) => screen.note(&format!(
-                "(the agent did not change the model: {})",
-                printable(&refusal.message)
-            ))?,
+            Err(refusal) => screen.note(&change_refused("model", refusal))?,
         }
         Ok(())
     }
@@ -300,13 +309,20 @@ impl Chat<'_> {
         options: Option<&Value>,
     ) -> Result<()> {
         self.models_said(screen, slot, options)?;
+        let current = self.current;
         let (Some(options), Ok(seat)) = (options.filter(|all| all.is_array()), self.seat_mut(slot))
         else {
             return Ok(());
         };
         let Some((option, offer)) = seat.protocol.mode_option(options) else {
             // An option that is no longer among them can no longer be set.
-            seat.modes.take_if(|modes| modes.option.is_some());
+            let removed = seat.modes.take_if(|modes| modes.option.is_some());
+            if slot == current && removed.is_some() {
+                screen.note(&format!(
+                    "({} no longer offers a choice of mode)",
+                    seat.title
+                ))?;
+            }
             return Ok(());
         };
         let now = offer.current.clone();
@@ -456,12 +472,7 @@ impl Chat<'_> {
     ) -> Result<()> {
         let answer = match result {
             Ok(answer) => answer,
-            Err(refusal) => {
-                return screen.note(&format!(
-                    "(the agent did not change the mode: {})",
-                    printable(&refusal.message)
-                ));
-            }
+            Err(refusal) => return screen.note(&change_refused("mode", refusal)),
         };
         let said = answer.get("configOptions");
         self.options_said(screen, slot, said)?;
@@ -477,6 +488,17 @@ impl Chat<'_> {
         // It agreed and said no more: the mode is the one asked for.
         picked.clone_into(&mut offer.current);
         self.mode_noted(screen, slot)
+    }
+}
+
+fn change_refused(kind: &str, refusal: &RpcError) -> String {
+    match CheckError::refused(refusal) {
+        CheckError::Unsupported => format!("(the agent does not support changing the {kind})"),
+        CheckError::SignInRequired => format!("(to change the {kind}, {TO_SIGN_IN})"),
+        _ => format!(
+            "(the agent did not change the {kind}: {})",
+            printable(&refusal.message)
+        ),
     }
 }
 
