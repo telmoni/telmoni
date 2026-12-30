@@ -94,6 +94,8 @@ impl Calls {
             ("title", json!("")),
             ("kind", json!("")),
             ("name", json!("")),
+            // The state a call begins in.
+            ("status", json!("pending")),
             ("rawInput", json!("")),
             ("locations", json!([])),
             ("content", json!([])),
@@ -175,5 +177,21 @@ mod tests {
         ] {
             assert_eq!(decoded(written).as_deref(), bytes, "{written:?}");
         }
+    }
+
+    #[test]
+    fn a_state_taken_back_is_the_one_a_call_begins_in() {
+        let mut calls = Calls::default();
+        let told = |status: Value| json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":status});
+        let begun = told(json!("in_progress"));
+        assert_eq!(calls.read(&begun).unwrap()["status"], "in_progress");
+        assert_eq!(calls.read(&told(Value::Null)).unwrap()["status"], "pending");
+        // What a request to allow the call says of it is read the same.
+        let asked = json!({"subject":{"type":"tool_call",
+            "toolCall":{"toolCallId":"t1","status":null}}});
+        assert_eq!(calls.asked(&asked)["status"], "pending");
+        // What is left out was not said.
+        let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"t1"});
+        assert_eq!(calls.read(&update).unwrap().get("status"), None);
     }
 }
