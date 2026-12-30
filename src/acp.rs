@@ -13,6 +13,7 @@ mod v1;
 mod v2;
 
 pub use shared::ask::{CheckError, PATIENCE, Patience, Said, SignIn, ask, ask_each};
+pub use shared::event::{self, AgentEvent};
 pub use shared::message::{AUTH_REQUIRED, Incoming, NOT_FOUND, RpcError, probe_problem};
 pub use shared::offer::{Choice, Offer};
 pub use shared::process::Process;

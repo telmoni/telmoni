@@ -47,7 +47,8 @@ use serde_json::Value;
 use turn::Turn;
 use usage::Use;
 
-use crate::acp::{Incoming, Process, Protocol, RpcError, text};
+use crate::acp::event::{Tokens, ToolCall, Usage};
+use crate::acp::{AgentEvent, Incoming, Process, Protocol, RpcError, text};
 use crate::text::printable;
 
 /// What a chat waits on: its agents, each by the slot it was started in,
@@ -152,6 +153,21 @@ pub fn run(
     terminal: Option<Terminal<'_>>,
     place: Place<'_>,
 ) -> Result<()> {
+    run_with_events(first, events, out, beside, terminal, place, &mut |_, _| {})
+}
+
+/// Like [`run`], reporting each agent's events in order, by its slot.
+/// ⚠ These can contain private material, including thoughts that never go
+/// to the terminal, the chat record or the next agent.
+pub fn run_with_events(
+    first: Process,
+    events: &Receiver<Event>,
+    out: &mut dyn Write,
+    beside: &mut dyn Write,
+    terminal: Option<Terminal<'_>>,
+    place: Place<'_>,
+    report: &mut dyn FnMut(usize, AgentEvent<'_>),
+) -> Result<()> {
     let (mut record, unrecorded) = Record::open(place.record.as_deref(), place.cwd);
     let files = std::mem::take(&mut record.files).kept_in(place.files.clone(), place.cwd);
     let mut chat = Chat {
@@ -160,6 +176,7 @@ pub fn run(
         next_slot: 1,
         deferred: VecDeque::new(),
         events,
+        report,
         held: VecDeque::new(),
         input_closed: false,
         leaving: None,
@@ -321,6 +338,7 @@ struct Chat<'a> {
     /// What came while something else was waited for, in order.
     deferred: VecDeque<Event>,
     events: &'a Receiver<Event>,
+    report: &'a mut dyn FnMut(usize, AgentEvent<'_>),
     /// Lines typed while an agent was busy, taken in order when none is.
     held: VecDeque<Line>,
     input_closed: bool,
@@ -417,7 +435,8 @@ impl Chat<'_> {
             return Ok(true);
         };
         let update = &*update;
-        match text(update, "sessionUpdate").unwrap_or_default() {
+        let kind = text(update, "sessionUpdate").unwrap_or_default();
+        match kind {
             "config_option_update" => {
                 self.options_said(screen, slot, update.get("configOptions"))?;
             }
@@ -432,6 +451,15 @@ impl Chat<'_> {
                 if let Some(used) = self.used_by(slot) {
                     used.heard(update, now());
                 }
+                (self.report)(slot, AgentEvent::Usage(Usage::Context(update)));
+            }
+            "token_usage" => {
+                if let Some(turn) = turn.filter(|turn| turn.slot == slot)
+                    && let Some(tokens) = Tokens::of_call(&update["usage"])
+                {
+                    turn.used(tokens);
+                    (self.report)(slot, AgentEvent::Usage(Usage::Tokens(tokens)));
+                }
             }
             "state_update" => {
                 if let Some(begins) = seat.session.state(update)
@@ -440,30 +468,42 @@ impl Chat<'_> {
                     turn.state(begins, update);
                 }
             }
-            "token_usage" => {
-                if let Some(turn) = turn.filter(|turn| turn.slot == slot) {
-                    turn.used(&update["usage"]);
-                }
-            }
             // What an agent not working now says has nobody to read it.
             _ if slot != current => return Ok(true),
             _ => {
                 let late = seat.over.goes_on(update);
                 // A tool of a turn that has ended was drawn with it, and so
                 // was a message that is now told whole.
-                let kind = text(update, "sessionUpdate").unwrap_or_default();
                 if late && matches!(kind, "tool_call_update" | "agent_message") {
                     return Ok(true);
                 }
                 // ⚠ What is left of an earlier message is drawn, since it was
                 // said, and is no part of the answer being recorded.
                 let turn = turn.filter(|turn| turn.slot == slot);
+                let event = AgentEvent::update(update);
                 let draws = turn.as_ref().is_none_or(|turn| !turn.undrawn);
-                if !late && let Some(turn) = turn {
-                    turn.heard(update, self.place.cwd);
-                }
-                if draws {
-                    screen.update(slot, update)?;
+                let proposed = match turn {
+                    Some(turn) if !late => turn.heard(event, update, self.place.cwd),
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    (self.report)(slot, event);
+                    if let AgentEvent::ToolCall(call) = event
+                        && !call.failed()
+                    {
+                        // What a call said it changes only as it asked is
+                        // what it changed, once it says that it is done.
+                        let made = proposed.as_ref().map_or(call, |fields| ToolCall {
+                            announced: false,
+                            fields,
+                        });
+                        for change in made.changes() {
+                            (self.report)(slot, AgentEvent::FileChange(change));
+                        }
+                    }
+                    if draws {
+                        screen.update(slot, event)?;
+                    }
                 }
                 return Ok(true);
             }

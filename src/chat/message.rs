@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
+use crate::acp::event::{self, Content};
 use crate::acp::text;
 
 /// The messages an agent says, by the ids it gives them.
@@ -22,12 +23,12 @@ impl Message {
     /// of which only what its chunks have not said is new. By the protocol
     /// another id is another message, which begins on a line of its own; so
     /// does what is no text, which is said to be there.
-    pub(super) fn hear(&mut self, update: &Value, open: bool) -> String {
-        let id = text(update, "messageId");
+    pub(super) fn hear(&mut self, update: event::Message<'_>, open: bool) -> String {
+        let id = update.id;
         let before = id.and_then(|id| self.said.get(id));
         let mut whole = String::new();
-        let (from, mut apart) = match &update["content"] {
-            Value::Array(blocks) => {
+        let (from, mut apart) = match update.content {
+            Content::Whole(blocks) => {
                 blocks.iter().for_each(|block| add(&mut whole, block));
                 match before.filter(|before| whole.starts_with(before.as_str())) {
                     Some(before) => (before.len(), false),
@@ -36,7 +37,7 @@ impl Message {
                     None => (0, before.is_some()),
                 }
             }
-            block => {
+            Content::Chunk(block) => {
                 whole.push_str(before.map_or("", String::as_str));
                 let from = whole.len();
                 add(&mut whole, block);

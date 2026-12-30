@@ -1,5 +1,6 @@
 //! One conversation shared by the coding agents on this computer, with no
-//! screen: a front end sends it [`chat::Event`]s and shows what it writes.
+//! screen. A front end sends [`chat::Event`]s and can receive [`acp::AgentEvent`]s
+//! as the chat runs with [`chat::run_with_events`].
 
 use std::path::Path;
 

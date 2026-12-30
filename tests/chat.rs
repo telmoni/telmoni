@@ -21,6 +21,7 @@ use support::{
     Step, asked, at_work, chunk, done, edit, expect, expect_all, offering, opening, opening_as,
     opening_offering, plant_agent, reports, reports_rename, shell, update,
 };
+use telmoni::acp::event::{AgentEvent, Content, Message, Plan, Usage};
 use telmoni::acp::{
     Capabilities, CheckError, Choice, Incoming, Offer, Patience, Process, Protocol, Said, SignIn,
     ask,
@@ -193,7 +194,27 @@ fn chat_telling(
     cues: Vec<(&'static str, Vec<Event>)>,
     beside: Option<Vec<(&'static str, Vec<Event>)>>,
     (settle, colour): (Duration, bool),
-    mut names: Option<&mut dyn FnMut(Vec<Name>)>,
+    names: Option<&mut dyn FnMut(Vec<Name>)>,
+) -> (anyhow::Result<()>, String, String, String) {
+    let terminal = beside.is_some().then_some(Terminal {
+        names,
+        settle,
+        columns: &|| WIDE,
+        colour,
+        whole: false,
+    });
+    chat_reporting(steps, among, typed, cues, beside, terminal, &mut |_, _| {})
+}
+
+/// The events of the same chat that draws the lines and writes the record.
+fn chat_reporting(
+    steps: Vec<Step>,
+    among: Among<'_>,
+    typed: Vec<Event>,
+    cues: Vec<(&'static str, Vec<Event>)>,
+    beside: Option<Vec<(&'static str, Vec<Event>)>>,
+    terminal: Option<Terminal<'_>>,
+    report: &mut dyn FnMut(usize, AgentEvent<'_>),
 ) -> (anyhow::Result<()>, String, String, String) {
     let dir = scratch();
     let script = dir.join("agent");
@@ -246,21 +267,12 @@ fn chat_telling(
     });
     let record = dir.join("chats").join("one.jsonl");
     let (held, stuck) = watched(&watch, || {
-        run(
+        telmoni::chat::run_with_events(
             agent,
             &events,
             &mut Shared(&drawn),
             &mut Shared(if at_terminal { &hints } else { &drawn }),
-            at_terminal.then_some(Terminal {
-                names: match names.as_mut() {
-                    Some(names) => Some(&mut **names),
-                    None => None,
-                },
-                settle,
-                columns: &|| WIDE,
-                colour,
-                whole: false,
-            }),
+            terminal,
             Place {
                 cwd: &dir,
                 first: "fake",
@@ -271,6 +283,7 @@ fn chat_telling(
                 record: among.recorded.then(|| record.clone()),
                 files: None,
             },
+            report,
         )
     });
     let recorded = std::fs::read_to_string(&record).unwrap_or_default();
@@ -2209,6 +2222,635 @@ fn asks_v2(fields: serde_json::Value) -> Step {
         json!({"jsonrpc":"2.0","id":"p1","method":"session/request_permission",
         "params":params}),
     )
+}
+
+/// One recorded chat, the observer seeing the same events as the chat.
+fn chat_events(
+    steps: Vec<Step>,
+    typed: Vec<Event>,
+    cues: Vec<(&'static str, Vec<Event>)>,
+    report: &mut dyn FnMut(AgentEvent<'_>),
+) -> (String, String) {
+    let among = Among {
+        seconds: Vec::new(),
+        others: &Vec::new,
+        recorded: true,
+    };
+    let (held, drawn, _, record) =
+        chat_reporting(steps, among, typed, cues, None, None, &mut |slot, event| {
+            assert_eq!(slot, 0);
+            report(event);
+        });
+    held.unwrap();
+    (drawn, record)
+}
+
+// A checklist and a thought belong to the event stream alone. The request
+// is a proposal. Only the tool's report supplies the file change.
+#[test]
+fn both_versions_report_the_same_chat_events_in_order() {
+    for v2 in [false, true] {
+        let mut steps = if v2 { opening_v2("Fake") } else { opening() };
+        steps.push(prompt("go"));
+        if v2 {
+            steps.extend([taken(3, "u1"), state("running", None)]);
+        }
+        let entries = json!([{"content":"private checklist","priority":"high","status":"pending"}]);
+        let diff = if v2 {
+            json!({"type":"diff","changes":[{"path":"/work/a","operation":"modify"}],
+                "patch":{"format":"git_patch","text":
+                "diff --git /work/a /work/a\n--- /work/a\n+++ /work/a\n@@ -1 +1 @@\n-old\n+new\n"}})
+        } else {
+            json!({"type":"diff","path":"/work/a","oldText":"old\n","newText":"new\n"})
+        };
+        let edit = json!({"toolCallId":"t1","kind":"edit","title":"Edit","content":[diff]});
+        let mut made = edit.clone();
+        made["status"] = json!("completed");
+        steps.extend([
+            within("elsewhere", says("m", "not ours")),
+            update("_future", json!({"state":"idle"})),
+            update(
+                "agent_thought_chunk",
+                json!({"messageId":"m",
+                "content":{"type":"text","text":"private thought"}}),
+            ),
+            if v2 {
+                update(
+                    "plan_update",
+                    json!({"plan":{"type":"items","planId":"p","entries":entries}}),
+                )
+            } else {
+                update("plan", json!({"entries":entries}))
+            },
+            if v2 {
+                asks_v2(json!({"subject":{"type":"tool_call","toolCall":edit}}))
+            } else {
+                asks("p1", edit)
+            },
+            answered("p1", "selected", Some(if v2 { "allow" } else { "once" })),
+            update(if v2 { "tool_call_update" } else { "tool_call" }, made),
+            says("m", "done"),
+            update("usage_update", json!({"used":9,"size":100})),
+        ]);
+        if v2 {
+            steps.extend([
+                update(
+                    "token_usage",
+                    json!({"usage":{"totalTokens":9,"inputTokens":8,
+                    "cachedReadTokens":3,"outputTokens":1}}),
+                ),
+                state("idle", Some("end_turn")),
+            ]);
+        } else {
+            steps.push(Step::Send(json!({"jsonrpc":"2.0","id":3,
+                "result":{"stopReason":"end_turn","usage":{"totalTokens":9,"inputTokens":5,
+                    "cachedReadTokens":3,"outputTokens":1}}})));
+        }
+        steps.push(Step::UntilInputCloses);
+        let mut seen = Vec::new();
+        let (drawn, record) = chat_events(
+            steps,
+            vec![line("go")],
+            vec![("2) Reject\n", vec![line("y"), Event::InputClosed])],
+            &mut |event| {
+                seen.push(match event {
+                    AgentEvent::Thinking(Message {
+                        id,
+                        content: Content::Chunk(block),
+                    }) => json!(["thinking", id, block["text"]]),
+                    AgentEvent::Plan(Plan::Items { id, entries }) => {
+                        assert_eq!(id, v2.then_some("p"));
+                        json!(["plan", entries])
+                    }
+                    AgentEvent::PermissionRequest(request) => {
+                        assert_eq!(request.options().next().unwrap().kind, "allow_once");
+                        let proposed = request.call.changes().next().unwrap();
+                        json!([
+                            "permission",
+                            request.id,
+                            request.call.id(),
+                            proposed.path,
+                            proposed.new_text
+                        ])
+                    }
+                    AgentEvent::ToolCall(call) => json!(["tool", call.id(), call.status()]),
+                    AgentEvent::FileChange(change) => json!([
+                        "change",
+                        change.call_id,
+                        change.path,
+                        change.old_text,
+                        change.new_text
+                    ]),
+                    AgentEvent::Text(Message {
+                        id,
+                        content: Content::Chunk(block),
+                    }) => json!(["text", id, block["text"]]),
+                    AgentEvent::Usage(Usage::Context(fields)) => {
+                        json!(["context", fields["used"], fields["size"]])
+                    }
+                    AgentEvent::Usage(Usage::Tokens(n)) => {
+                        json!(["tokens", n.total, n.input, n.output, n.cached])
+                    }
+                    AgentEvent::TurnEnded(Ok(reason)) => json!(["end", reason]),
+                    other => panic!("unexpected event {other:?}"),
+                });
+            },
+        );
+        assert_eq!(
+            json!(seen),
+            json!([
+                ["thinking", "m", "private thought"],
+                ["plan", entries],
+                ["permission", "p1", "t1", "/work/a", "new\n"],
+                ["tool", "t1", "completed"],
+                ["change", "t1", "/work/a", "old\n", "new\n"],
+                ["text", "m", "done"],
+                ["context", 9, 100],
+                ["tokens", 9, 5, 1, 3],
+                ["end", "end_turn"]
+            ])
+        );
+        for output in [drawn, record] {
+            assert!(
+                output.contains("done") && !output.contains("private"),
+                "{output}"
+            );
+        }
+    }
+}
+
+// A bad option has no number in the event either. The answer goes to the
+// original request. A refusal does not report a change.
+#[test]
+fn permission_events_offer_only_the_numbered_answers() {
+    let mut steps = opening_v2("Fake");
+    let Step::Send(mut ask) = asks_v2(json!({"title":"May I?","description":"A test",
+        "subject":{"type":"command","command":"make","cwd":"/work"}}))
+    else {
+        unreachable!()
+    };
+    ask["params"]["options"][0]["optionId"] = json!(null);
+    steps.extend([
+        prompt("go"),
+        taken(3, "u1"),
+        state("running", None),
+        Step::Send(ask),
+        answered("p1", "selected", Some("reject")),
+        state("idle", Some("end_turn")),
+        Step::UntilInputCloses,
+    ]);
+    let mut seen = Vec::new();
+    let (drawn, _) = chat_events(
+        steps,
+        vec![line("go")],
+        vec![("1) Reject\n", vec![line("1"), Event::InputClosed])],
+        &mut |event| match event {
+            AgentEvent::PermissionRequest(request) => {
+                assert_eq!(request.title, Some("May I?"));
+                assert_eq!(request.description, Some("A test"));
+                assert_eq!(request.call.fields["rawInput"]["command"], "make");
+                seen.extend(request.options().map(|option| option.id.to_owned()));
+            }
+            AgentEvent::TurnEnded(Ok("end_turn")) => seen.push("end".into()),
+            other => panic!("unexpected event {other:?}"),
+        },
+    );
+    assert_eq!(seen, ["reject", "end"]);
+    assert!(!drawn.contains("Allow"), "{drawn}");
+}
+
+// An empty count is no evidence that the agent began on a prompt.
+#[test]
+fn an_empty_usage_report_does_not_hide_a_lost_session() {
+    for v2 in [false, true] {
+        let mut steps = if v2 { opening_v2("Fake") } else { opening() };
+        steps.extend([
+            prompt("go"),
+            update("token_usage", json!({"usage":{}})),
+            no_session(3, "s1"),
+        ]);
+        steps.extend(another(4, "s2", json!([])));
+        steps.push(Step::UntilInputCloses);
+        let mut errors = Vec::new();
+        let (drawn, _) = chat_events(
+            steps,
+            vec![line("go"), line("/usage"), Event::InputClosed],
+            vec![],
+            &mut |event| match event {
+                AgentEvent::TurnEnded(Err(error)) => errors.push(error.code),
+                other => panic!("unexpected event {other:?}"),
+            },
+        );
+        assert_eq!(errors, [Some(-32002)]);
+        assert!(drawn.contains("opening another"), "{drawn}");
+    }
+}
+
+// When the session goes idle first, an update can still arrive before the
+// prompt reply. A failed call can describe a diff it never made.
+#[test]
+fn a_v2_turn_ends_once_after_both_idle_and_the_prompt_reply() {
+    let mut steps = opening_v2("Fake");
+    steps.extend([
+        prompt("go"),
+        state("running", None),
+        update(
+            "user_message",
+            json!({"messageId":"u1","content":[{"type":"text","text":"go"}]}),
+        ),
+        call(
+            "t",
+            json!({"status":"failed","title":"Write","content":[{"type":"diff",
+            "changes":[{"path":"/work/b","operation":"add"}]}]}),
+        ),
+        state("idle", Some("end_turn")),
+        update(
+            "agent_thought",
+            json!({"messageId":"m","content":[{"type":"text","text":"private"}]}),
+        ),
+        taken(3, "u1"),
+        Step::UntilInputCloses,
+    ]);
+    let mut events = Vec::new();
+    let (drawn, record) = chat_events(
+        steps,
+        vec![line("go"), Event::InputClosed],
+        vec![],
+        &mut |event| {
+            events.push(match event {
+                AgentEvent::ToolCall(call) if call.status() == Some("failed") => "failed",
+                AgentEvent::Thinking(Message {
+                    content: Content::Whole(_),
+                    ..
+                }) => "thinking",
+                AgentEvent::TurnEnded(Ok("end_turn")) => "end",
+                other => panic!("unexpected event {other:?}"),
+            })
+        },
+    );
+    assert_eq!(events, ["failed", "thinking", "end"]);
+    assert!(!drawn.contains("private") && !record.contains("private"));
+}
+
+// A v1 answer can be followed immediately by the last model call's count.
+// The two reports describe the same tokens.
+#[test]
+fn a_late_usage_event_precedes_the_end_and_replaces_the_legacy_total() {
+    let mut steps = opening();
+    steps.extend([
+        prompt("go"),
+        Step::Send(json!({"jsonrpc":"2.0","id":3,
+            "result":{"stopReason":"end_turn","usage":{"totalTokens":77}}})),
+        update(
+            "token_usage",
+            json!({"usage":{"totalTokens":5,"inputTokens":4,
+            "cachedReadTokens":1,"cachedWriteTokens":2,"outputTokens":1}}),
+        ),
+        Step::UntilInputCloses,
+    ]);
+    let mut seen = Vec::new();
+    let (drawn, _) = chat_events(
+        steps,
+        vec![line("go"), line("/usage"), Event::InputClosed],
+        vec![],
+        &mut |event| match event {
+            AgentEvent::Usage(Usage::Tokens(n)) => {
+                assert_eq!((n.total, n.input, n.output, n.cached), (Some(5), 1, 1, 3));
+                seen.push("usage");
+            }
+            AgentEvent::TurnEnded(Ok("end_turn")) => seen.push("end"),
+            other => panic!("unexpected event {other:?}"),
+        },
+    );
+    assert_eq!(seen, ["usage", "end"]);
+    assert!(
+        drawn.contains("5 tokens in 1 turn: 1 in, 1 out, 3 cached"),
+        "{drawn}"
+    );
+}
+
+// A call may say what it would change only as it asks. Its word that it is
+// done makes that its change. What the person refused is none, and what the
+// call reports itself, before the question or after, is not told twice.
+#[test]
+fn a_change_said_only_with_the_question_is_reported_when_the_call_is_done() {
+    for v2 in [false, true] {
+        let mut steps = if v2 { opening_v2("Fake") } else { opening() };
+        steps.push(prompt("go"));
+        if v2 {
+            steps.extend([taken(3, "u1"), state("running", None)]);
+        }
+        let diff = |path: &str| {
+            if v2 {
+                json!({"type":"diff","changes":[{"path":path,"operation":"add"}],
+                "patch":{"format":"git_patch","text":format!(
+                    "diff --git {path} {path}\n--- /dev/null\n+++ {path}\n@@ -0,0 +1 @@\n+new\n"
+                )}})
+            } else {
+                json!({"type":"diff","path":path,"oldText":null,"newText":"new\n"})
+            }
+        };
+        // The request `id` to allow the call `of` to write `path`.
+        let asking = |id: &str, of: &str, path: &str| {
+            let call =
+                json!({"toolCallId":of,"kind":"edit","title":"Write","content":[diff(path)]});
+            let mut params = json!({"sessionId":"s1","options":[
+                {"optionId":"allow","name":format!("Allow {of}"),"kind":"allow_once"},
+                {"optionId":"reject","name":format!("Reject {of}"),"kind":"reject_once"}]});
+            if v2 {
+                params["title"] = json!("Write");
+                params["subject"] = json!({"type":"tool_call","toolCall":call});
+            } else {
+                params["toolCall"] = call;
+            }
+            Step::Send(json!({"jsonrpc":"2.0","id":id,
+                "method":"session/request_permission","params":params}))
+        };
+        let told = |of: &str, fields: serde_json::Value| {
+            let mut fields = fields;
+            fields["toolCallId"] = json!(of);
+            update("tool_call_update", fields)
+        };
+        // To v1 what is null was not said. To v2 it is taken back.
+        let begun = if v2 {
+            json!({"status":"in_progress"})
+        } else {
+            json!({"status":"in_progress","content":null})
+        };
+        steps.extend([
+            asking("p1", "t1", "/work/a"),
+            answered("p1", "selected", Some("allow")),
+            told("t1", begun),
+            told("t1", json!({"status":"completed"})),
+            asking("p2", "t2", "/work/b"),
+            answered("p2", "selected", Some("reject")),
+            told("t2", json!({"status":"completed"})),
+            asking("p3", "t3", "/work/c"),
+            answered("p3", "selected", Some("allow")),
+            told(
+                "t3",
+                json!({"status":"completed","content":[diff("/work/c")]}),
+            ),
+            told("t3", json!({"status":"completed"})),
+            told("t4", json!({"kind":"edit","content":[diff("/work/d")]})),
+            asking("p4", "t4", "/work/d"),
+            answered("p4", "selected", Some("allow")),
+            told("t4", json!({"status":"completed"})),
+            if v2 {
+                state("idle", Some("end_turn"))
+            } else {
+                done(3, "end_turn")
+            },
+            Step::UntilInputCloses,
+        ]);
+        let mut seen = Vec::new();
+        let (_, record) = chat_events(
+            steps,
+            vec![line("go")],
+            vec![
+                ("2) Reject t1\n", vec![line("1")]),
+                ("2) Reject t2\n", vec![line("2")]),
+                ("2) Reject t3\n", vec![line("1")]),
+                ("2) Reject t4\n", vec![line("1"), Event::InputClosed]),
+            ],
+            &mut |event| match event {
+                AgentEvent::PermissionRequest(request) => {
+                    let proposed = request.call.changes().count();
+                    seen.push(json!(["asks", request.call.id(), proposed]));
+                }
+                AgentEvent::ToolCall(call) => seen.push(json!(["tool", call.id(), call.status()])),
+                AgentEvent::FileChange(change) => {
+                    assert_eq!(change.operation, v2.then_some("add"));
+                    assert_eq!((change.old_text, change.new_text), (None, Some("new\n")));
+                    seen.push(json!(["change", change.call_id, change.path]));
+                }
+                AgentEvent::TurnEnded(Ok("end_turn")) => seen.push(json!(["end"])),
+                other => panic!("unexpected event {other:?}"),
+            },
+        );
+        assert_eq!(
+            json!(seen),
+            json!([
+                ["asks", "t1", 1],
+                ["tool", "t1", "in_progress"],
+                ["tool", "t1", "completed"],
+                ["change", "t1", "/work/a"],
+                ["asks", "t2", 1],
+                ["tool", "t2", "completed"],
+                ["asks", "t3", 1],
+                ["tool", "t3", "completed"],
+                ["change", "t3", "/work/c"],
+                ["tool", "t3", "completed"],
+                ["tool", "t4", null],
+                ["change", "t4", "/work/d"],
+                ["asks", "t4", 1],
+                ["tool", "t4", "completed"],
+                ["end"]
+            ])
+        );
+        // The record of the turn has the same files.
+        assert!(
+            record.contains(r#""files":["/work/a","/work/c","/work/d"]"#),
+            "{record}"
+        );
+    }
+}
+
+// The agent that takes over is told what was answered, never the thought or
+// the plan behind it. Each agent's events come under its own slot.
+#[test]
+fn a_hand_over_tells_no_thought_and_no_plan() {
+    let thought = |text: &str| {
+        update(
+            "agent_thought_chunk",
+            json!({"content":{"type":"text","text":text}}),
+        )
+    };
+    let mut first = opening();
+    first.extend([
+        prompt("go"),
+        thought("private thought"),
+        update(
+            "plan",
+            json!({"entries":[{"content":"private plan","priority":"high","status":"pending"}]}),
+        ),
+        chunk("I answer."),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let mut second = opening_as("Other", serde_json::Value::Null);
+    second.extend([
+        expect_all(&[
+            r"Fake answered, in full:\n> I answer.",
+            r#""text":"and you""#,
+        ]),
+        thought("private again"),
+        chunk("fine"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let among = Among {
+        seconds: vec![("other", "Other", second)],
+        others: &Vec::new,
+        recorded: true,
+    };
+    let mut seen = Vec::new();
+    let (held, drawn, _, record) = chat_reporting(
+        first,
+        among,
+        vec![
+            line("go"),
+            line("/other and you"),
+            line("yes"),
+            Event::InputClosed,
+        ],
+        vec![],
+        None,
+        None,
+        &mut |slot, event| {
+            let kind = match event {
+                AgentEvent::Thinking(_) => "thinking",
+                AgentEvent::Plan(_) => "plan",
+                AgentEvent::Text(_) => "text",
+                AgentEvent::TurnEnded(Ok("end_turn")) => "end",
+                other => panic!("unexpected event {other:?}"),
+            };
+            seen.push((slot, kind));
+        },
+    );
+    held.unwrap();
+    assert_eq!(
+        seen,
+        [
+            (0, "thinking"),
+            (0, "plan"),
+            (0, "text"),
+            (0, "end"),
+            (1, "thinking"),
+            (1, "text"),
+            (1, "end")
+        ]
+    );
+    assert!(record.contains(r#""handOver":"other""#), "{record}");
+    for output in [drawn, record] {
+        assert!(
+            output.contains("I answer.") && !output.contains("private"),
+            "{output}"
+        );
+    }
+}
+
+// However a turn ends, that is told once, and alike by both versions:
+// stopped by the person, failed by the agent, or left as the agent stops.
+#[test]
+fn each_way_a_turn_ends_is_reported_once_by_both_versions() {
+    for v2 in [false, true] {
+        let turn = |last: Vec<Step>| {
+            let mut steps = if v2 { opening_v2("Fake") } else { opening() };
+            steps.push(prompt("go"));
+            if v2 {
+                steps.extend([taken(3, "u1"), state("running", None)]);
+            }
+            steps.push(says("a", "working"));
+            steps.extend(last);
+            steps
+        };
+        let ends = |steps: Vec<Step>, cues: Vec<(&'static str, Vec<Event>)>| {
+            let among = Among {
+                seconds: Vec::new(),
+                others: &Vec::new,
+                recorded: false,
+            };
+            let mut ends = Vec::new();
+            let report = &mut |_: usize, event: AgentEvent<'_>| {
+                if let AgentEvent::TurnEnded(how) = event {
+                    ends.push(match how {
+                        Ok(reason) => reason.to_owned(),
+                        Err(error) => format!("{:?}: {}", error.code, error.message),
+                    });
+                }
+            };
+            let typed = vec![line("go")];
+            let (held, ..) = chat_reporting(steps, among, typed, cues, None, None, report);
+            (ends, held.is_ok())
+        };
+        let ended = |how: &str, held: bool| (vec![how.to_owned()], held);
+        let stopped = turn(vec![
+            expect(r#""method":"session/cancel""#),
+            if v2 {
+                state("idle", Some("cancelled"))
+            } else {
+                done(3, "cancelled")
+            },
+            Step::UntilInputCloses,
+        ]);
+        let cues = vec![
+            ("working", vec![Event::Interrupt]),
+            ("(stopped)\n", vec![Event::InputClosed]),
+        ];
+        assert_eq!(ends(stopped, cues), ended("cancelled", true));
+        let failed = turn(vec![
+            if v2 {
+                update(
+                    "state_update",
+                    json!({"state":"idle","stopReason":"error",
+                        "error":{"code":-32603,"message":"no"}}),
+                )
+            } else {
+                refused(3, -32603, "no")
+            },
+            Step::UntilInputCloses,
+        ]);
+        let cues = vec![("working", vec![Event::InputClosed])];
+        assert_eq!(ends(failed, cues), ended("Some(-32603): no", true));
+        // The chat ends with the agent that was working.
+        let gone = turn(vec![Step::Exit(3)]);
+        assert_eq!(ends(gone, vec![]), ended("None: the agent stopped", false));
+    }
+}
+
+// To a v2 agent null takes back what it said: a call whose state is taken
+// back is pending again. What an update leaves out stays as it was.
+#[test]
+fn a_v2_state_taken_back_is_reported_as_pending() {
+    let told = |fields: serde_json::Value| {
+        let mut fields = fields;
+        fields["toolCallId"] = json!("t1");
+        update("tool_call_update", fields)
+    };
+    let mut steps = opening_v2("Fake");
+    steps.extend([
+        prompt("go"),
+        taken(3, "u1"),
+        state("running", None),
+        told(json!({"title":"Wait","status":"in_progress"})),
+        told(json!({"status":null})),
+        told(json!({"title":"Wait longer"})),
+        told(json!({"status":"completed"})),
+        state("idle", Some("end_turn")),
+        Step::UntilInputCloses,
+    ]);
+    let mut seen = Vec::new();
+    chat_events(
+        steps,
+        vec![line("go"), Event::InputClosed],
+        vec![],
+        &mut |event| match event {
+            AgentEvent::ToolCall(call) => seen.push(call.status().map(str::to_owned)),
+            AgentEvent::TurnEnded(Ok("end_turn")) => {}
+            other => panic!("unexpected event {other:?}"),
+        },
+    );
+    let seen: Vec<Option<&str>> = seen.iter().map(Option::as_deref).collect();
+    assert_eq!(
+        seen,
+        [
+            Some("in_progress"),
+            Some("pending"),
+            None,
+            Some("completed")
+        ]
+    );
 }
 
 // What a v2 agent asks to be allowed is shown as a v1 agent's is: all it

@@ -17,7 +17,8 @@ use super::screen::Screen;
 use super::seats::{Parts, Standing};
 use super::usage::count;
 use super::{Chat, ENDED, Event, UPDATE};
-use crate::acp::{Incoming, Process, RpcError, Work, text, went_to_work};
+use crate::acp::event::{Tokens, ToolCall, Usage};
+use crate::acp::{AgentEvent, Incoming, Process, RpcError, Work, text, went_to_work};
 
 /// How long an agent is listened to after the answer that ends its turn, for
 /// an update sent just behind it, and how long at most.
@@ -61,7 +62,7 @@ pub(super) struct Turn {
     calls: Vec<Reported>,
     parts: Parts,
     /// What its agent has said its model calls used, added up.
-    used: Value,
+    used: Option<Tokens>,
 }
 
 /// The changes to files a tool call has said it makes.
@@ -74,6 +75,9 @@ struct Reported {
     about: Vec<String>,
     /// Whether it said that it is done.
     done: bool,
+    /// What it holds as a permission request said, until a report of its
+    /// own says what it holds.
+    proposed: Option<Value>,
 }
 
 impl Reported {
@@ -113,28 +117,9 @@ impl Turn {
         }
     }
 
-    /// Adds `usage`, of a model call its agent tells of, to the turn's. ⚠ It
-    /// has what was cached among its input: here that is beside it.
-    pub(super) fn used(&mut self, usage: &Value) {
-        let cached = ["cachedReadTokens", "cachedWriteTokens"]
-            .iter()
-            .filter_map(|part| usage[part].as_u64())
-            .fold(0, u64::saturating_add);
-        for part in [
-            "totalTokens",
-            "inputTokens",
-            "outputTokens",
-            "cachedReadTokens",
-            "cachedWriteTokens",
-        ] {
-            if let Some(mut more) = usage[part].as_u64() {
-                if part == "inputTokens" {
-                    more = more.saturating_sub(cached);
-                }
-                let before = self.used[part].as_u64().unwrap_or_default();
-                self.used[part] = json!(before.saturating_add(more));
-            }
-        }
+    /// Adds one model call to the turn's count.
+    pub(super) fn used(&mut self, tokens: Tokens) {
+        self.used.get_or_insert_default().add(tokens);
     }
 
     /// The files its agent said it changed, but for those of which `made`,
@@ -160,58 +145,87 @@ impl Turn {
         files
     }
 
-    /// Takes what `update`, of one of its tool calls or of a request to
-    /// permit one, says of that.
-    pub(super) fn called(&mut self, update: &Value) {
+    /// Keeps a tool call's report. Returns the call as a permission request
+    /// proposed it, where the report says only that it is done: what was
+    /// proposed is then what it changed.
+    pub(super) fn called(&mut self, call: ToolCall<'_>) -> Option<Value> {
+        self.told(call, false)
+    }
+
+    /// Keeps the proposal in a permission request.
+    pub(super) fn proposed(&mut self, call: ToolCall<'_>) {
+        self.told(call, true);
+    }
+
+    /// Keeps `call` as its agent tells of it: a report, or a `proposal`.
+    fn told(&mut self, call: ToolCall<'_>, proposal: bool) -> Option<Value> {
         // Text either side of a tool is two things said.
         if !self.said.is_empty() && !self.said.ends_with('\n') {
             self.said.push('\n');
         }
-        self.parts.keep(update);
-        self.reported(update);
+        self.parts.keep(call.fields);
+        self.reported(call, proposal)
     }
 
     /// The call `id` is not to be made, or was not: what it said it changes
-    /// is no change.
+    /// is no change, and what was proposed for it is not what it does.
     pub(super) fn unmade(&mut self, id: &str) {
-        self.calls.retain(|call| call.done || call.call != id);
+        self.calls.retain_mut(|call| {
+            if call.call == id {
+                call.proposed = None;
+            }
+            call.done || call.call != id
+        });
     }
 
-    /// Keeps the changes to files `update`, of a tool call, says it makes.
-    fn reported(&mut self, update: &Value) {
-        let id = text(update, "toolCallId").unwrap_or_default();
-        let parts = update.get("content").and_then(Value::as_array);
-        let edits: Vec<Edit> = parts
-            .into_iter()
-            .flatten()
-            .filter(|part| text(part, "type") == Some("diff"))
-            .filter_map(|part| {
-                Some(Edit {
-                    path: text(part, "path")?.to_owned(),
-                    old: text(part, "oldText").map(str::to_owned),
-                    new: text(part, "newText").unwrap_or_default().to_owned(),
-                })
+    /// Keeps the changes to files a tool call reports, or a permission
+    /// request proposes for it. Returns the proposal that a report confirms
+    /// by saying only that the call is done.
+    fn reported(&mut self, call: ToolCall<'_>, proposal: bool) -> Option<Value> {
+        let update = call.fields;
+        let id = call.id().unwrap_or_default();
+        if call.failed() {
+            self.unmade(id);
+            return None;
+        }
+        let edits: Vec<Edit> = call
+            .changes()
+            .map(|change| Edit {
+                path: change.path.to_owned(),
+                old: change.old_text.map(str::to_owned),
+                new: change.new_text.unwrap_or_default().to_owned(),
             })
             .collect();
         let about = update.get("locations").and_then(Value::as_array);
         let about = about.map(|all| all.iter().filter_map(|at| text(at, "path")));
         let about: Option<Vec<String>> = about.map(|all| all.map(str::to_owned).collect());
-        let status = text(update, "status").unwrap_or_default();
-        if matches!(status, "failed" | "cancelled") {
-            self.unmade(id);
-            return;
-        }
         // The word that a call has begun is of another than one that is done.
-        let begins = text(update, "sessionUpdate") == Some("tool_call");
+        let begins = call.announced;
         let its = |call: &&mut Reported| call.call == id && !(begins && call.done);
-        let done = status == "completed";
+        let done = call.status() == Some("completed");
+        // What is null was not said.
+        let content = update.get("content").filter(|said| !said.is_null());
+        // ⚠ Only by its id is a later report known to be of the call proposed.
+        let held = content.filter(|_| proposal && call.id().is_some());
         match self.calls.iter_mut().rev().find(its) {
             Some(call) => {
                 call.done |= done;
+                if proposal {
+                    // What a report has said already is not said only here.
+                    if !edits.is_empty() && call.said.last() != Some(&edits) {
+                        call.proposed = held.cloned();
+                    }
+                } else if content.is_some() {
+                    call.proposed = None;
+                }
                 if !edits.is_empty() {
                     call.say(edits, call.done);
                 }
                 call.about = about.unwrap_or_else(|| std::mem::take(&mut call.about));
+                if done && !proposal {
+                    let content = call.proposed.take()?;
+                    return Some(json!({ "toolCallId": id, "content": content }));
+                }
             }
             None if edits.is_empty() => {}
             None => self.calls.push(Reported {
@@ -219,25 +233,33 @@ impl Turn {
                 said: vec![edits],
                 about: about.unwrap_or_default(),
                 done,
+                proposed: held.cloned(),
             }),
         }
+        None
     }
 
     /// Keeps what `update` adds to the turn's record: its text, and the
-    /// files a change names.
-    pub(super) fn heard(&mut self, update: &Value, cwd: &Path) {
+    /// files a change names. Returns what [`Turn::called`] does, of a call.
+    pub(super) fn heard(
+        &mut self,
+        event: Option<AgentEvent<'_>>,
+        update: &Value,
+        cwd: &Path,
+    ) -> Option<Value> {
         self.begun = true;
-        match text(update, "sessionUpdate") {
-            Some("agent_message_chunk" | "agent_message") => {
+        match event {
+            Some(AgentEvent::Text(message)) => {
                 let open = !self.said.is_empty() && !self.said.ends_with('\n');
                 self.parts.keep(update);
-                self.said.push_str(&self.message.hear(update, open));
+                self.said.push_str(&self.message.hear(message, open));
             }
-            Some("tool_call" | "tool_call_update") => {
-                self.called(update);
+            Some(AgentEvent::ToolCall(call)) => {
+                let proposed = self.called(call);
                 for ask in &mut self.asks {
                     ask.hear(update, cwd);
                 }
+                return proposed;
             }
             _ => {
                 self.parts.keep(update);
@@ -246,6 +268,7 @@ impl Turn {
                 }
             }
         }
+        None
     }
 
     /// When an answer could first have been typed, even before a change.
@@ -384,7 +407,7 @@ impl Chat<'_> {
             message: Message::default(),
             calls: Vec::new(),
             parts: Parts::default(),
-            used: Value::Null,
+            used: None,
         }))
     }
 
@@ -548,7 +571,7 @@ impl Chat<'_> {
         // ending as its terminal has gone.
         let files = after.as_ref().ok().and_then(Option::as_deref);
         let changed = self.ended(&turn, &result, files);
-        let used = std::mem::take(&mut turn.used);
+        let used = turn.used;
         self.stood(turn, failed, &result);
         closed.and(after.map(|_| ()))?;
         self.missed(screen)?;
@@ -563,10 +586,6 @@ impl Chat<'_> {
         if let Some(line) = changed {
             screen.hint(&format!("{line}\n"))?;
         }
-        let used = match &result {
-            Ok(answer) if used.is_null() => answer.get("usage"),
-            _ => Some(&used),
-        };
         if let Some(line) = self.turn_used(slot, used, now()) {
             screen.hint(&format!("{line}\n"))?;
         }
@@ -601,7 +620,19 @@ impl Chat<'_> {
         } else {
             Ok(())
         };
-        let ended = screen.end_turn(result, keeps_refused);
+        // A late model call still takes precedence over a legacy total.
+        if turn.used.is_none()
+            && let Ok(answer) = result
+            && let Some(tokens) = Tokens::read(&answer["usage"])
+        {
+            turn.used = Some(tokens);
+            (self.report)(turn.slot, AgentEvent::Usage(Usage::Tokens(tokens)));
+        }
+        let outcome = result
+            .as_ref()
+            .map(|answer| text(answer, "stopReason").unwrap_or_default());
+        (self.report)(turn.slot, AgentEvent::TurnEnded(outcome));
+        let ended = screen.end_turn(outcome, keeps_refused);
         said.and(refused).and(heard).and(ended)
     }
 

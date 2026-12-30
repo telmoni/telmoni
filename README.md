@@ -80,6 +80,8 @@ Type a message and press Enter. The agents work in the folder you started in. A 
 
 You see what the agent says, each command with the first 40 lines it printed, and each change to a file. What an agent only reads isn't shown.
 
+In the Rust library, `chat::run_with_events` reports the same eight kinds of `acp::AgentEvent` for ACP v1 and v2. These cover answer text, thinking, tool calls, reported file changes, plans, permission requests, usage and the end of a turn. Thinking and plans stay out of the line-by-line chat, its saved answers and handoffs.
+
 When an agent asks for permission, you see everything it told Telmoni it would do: the whole command, or each file and the change to it, whether that replaces a file you have, and the tool it would use. Type the number of your answer. If the agent changes what it is asking for before you answer, you're asked again. If it stops waiting for an answer, yours isn't sent to anyone. While a question waits, whatever else arrives is held back and shown after your answer.
 
 Telmoni's questions and notes are bold, and so is the line that names a command or tool. What an agent writes never is, so it can't pass for those. With `NO_COLOR` set, nothing is bold. A row that ends in `\` goes on in the next one.

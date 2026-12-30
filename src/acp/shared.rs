@@ -3,6 +3,7 @@
 //! offers, and its session.
 
 pub(super) mod ask;
+pub mod event;
 pub(super) mod message;
 pub(super) mod offer;
 pub(super) mod process;

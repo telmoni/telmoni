@@ -6,6 +6,7 @@ use serde_json::Value;
 use super::Chat;
 use super::changes::some;
 use super::screen::Screen;
+use crate::acp::event::Tokens;
 use crate::acp::text;
 use crate::text::printable;
 
@@ -106,17 +107,14 @@ impl Use {
     /// Its tokens when it said: all of them, then those in, out and cached.
     /// ⚠ The published protocol has no such field. A draft had it, and agents
     /// still send it to a client that did not ask for what took its place.
-    fn count(&mut self, usage: Option<&Value>) -> Option<[u64; 4]> {
-        let said = usage.and_then(|usage| {
-            let part = |key| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-            Some([
-                usage.get("totalTokens")?.as_u64()?,
-                part("inputTokens"),
-                part("outputTokens"),
-                part("cachedReadTokens").saturating_add(part("cachedWriteTokens")),
-            ])
-        });
-        let Some([total, input, output, cached]) = said else {
+    fn count(&mut self, usage: Option<Tokens>) -> Option<[u64; 4]> {
+        let Some(Tokens {
+            total: Some(total),
+            input,
+            output,
+            cached,
+        }) = usage
+        else {
             self.unsaid += 1;
             return None;
         };
@@ -125,7 +123,7 @@ impl Use {
         self.input = self.input.saturating_add(input);
         self.output = self.output.saturating_add(output);
         self.cached = self.cached.saturating_add(cached);
-        said
+        Some([total, input, output, cached])
     }
 }
 
@@ -145,7 +143,7 @@ impl Chat<'_> {
     pub(super) fn turn_used(
         &mut self,
         slot: usize,
-        usage: Option<&Value>,
+        usage: Option<Tokens>,
         now: u64,
     ) -> Option<String> {
         let [total, input, output, cached] = self.used_by(slot)?.count(usage)?;

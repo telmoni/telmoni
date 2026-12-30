@@ -16,7 +16,8 @@ use super::names::Name;
 use super::output::Output;
 use super::permission::Ask;
 use super::questions::{Line, Meant, TOO_SOON, answers, yes_or_no};
-use crate::acp::{AUTH_REQUIRED, RpcError, TO_SIGN_IN, text};
+use crate::acp::event::ToolCall;
+use crate::acp::{AUTH_REQUIRED, AgentEvent, RpcError, TO_SIGN_IN, text};
 use crate::text::{QUOTED, exact, folded, printable};
 
 /// How a line is drawn where the terminal takes colour.
@@ -317,19 +318,19 @@ impl<'a, 'b> Screen<'a, 'b> {
         }
     }
 
-    /// One `session/update`. A kind this chat does not draw is skipped.
-    pub(super) fn update(&mut self, slot: usize, update: &Value) -> Result<()> {
+    /// The line-by-line chat shows answers and tools, including their diffs.
+    pub(super) fn update(&mut self, slot: usize, event: AgentEvent<'_>) -> Result<()> {
         self.speaking(Some(slot));
-        match text(update, "sessionUpdate").unwrap_or_default() {
-            "agent_message_chunk" | "agent_message" => {
-                let shown = lines(&self.message.hear(update, self.mid_line));
+        match event {
+            AgentEvent::Text(message) => {
+                let shown = lines(&self.message.hear(message, self.mid_line));
                 if !shown.is_empty() {
                     self.above.clear();
                     self.mid_line = !shown.ends_with('\n');
                     self.draw(&shown)?;
                 }
             }
-            "tool_call" | "tool_call_update" => self.tool(update)?,
+            AgentEvent::ToolCall(call) => self.tool(call)?,
             _ => {}
         }
         Ok(())
@@ -338,19 +339,20 @@ impl<'a, 'b> Screen<'a, 'b> {
     /// A tool call, drawn once what it is doing is known: a command as
     /// `$ command`, anything else by its title; then what it changed and
     /// what it printed, and whether it failed.
-    fn tool(&mut self, update: &Value) -> Result<()> {
-        let Some(id) = text(update, "toolCallId") else {
+    fn tool(&mut self, call: ToolCall<'_>) -> Result<()> {
+        let Some(id) = call.id() else {
             return Ok(());
         };
+        let update = call.fields;
         // ⚠ The word that a call has begun is of a new one, under whatever id.
-        let announced = text(update, "sessionUpdate") == Some("tool_call");
+        let announced = call.announced;
         if announced && self.tools.get(id).is_some_and(|tool| tool.over) {
             self.tools.remove(id);
         }
         let tool = self.tools.entry(id.to_owned()).or_default();
         tool.call.hear(update);
-        let status = text(update, "status").unwrap_or_default();
-        let done = matches!(status, "completed" | "failed" | "cancelled");
+        let status = call.status().unwrap_or_default();
+        let done = status == "completed" || call.failed();
         tool.begun |= done || status == "in_progress";
         tool.output.hear(update, tool.begun && !announced, done);
         let Tool { call, begun, .. } = &*tool;
@@ -474,12 +476,12 @@ impl<'a, 'b> Screen<'a, 'b> {
     /// messages, or not.
     pub(super) fn end_turn(
         &mut self,
-        result: &Result<Value, RpcError>,
+        result: Result<&str, &RpcError>,
         keeps_refused: bool,
     ) -> Result<()> {
         self.speaking(None);
         match result {
-            Ok(answer) => match text(answer, "stopReason").unwrap_or_default() {
+            Ok(reason) => match reason {
                 "end_turn" => self.end_line(),
                 "cancelled" => self.note("(stopped)"),
                 "max_tokens" => self.note("(stopped: the model reached its output limit)"),
@@ -565,9 +567,17 @@ pub(crate) fn lines(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::acp::event::Permission;
     use serde_json::json;
 
     use super::*;
+
+    fn request(params: &Value, call: Call) -> Ask {
+        Ask::new(
+            Permission::new(&json!(1), params, &params["toolCall"], None),
+            call,
+        )
+    }
 
     /// What is about to be sent is shown as it is sent, a character that
     /// would not be seen among it too.
@@ -596,16 +606,18 @@ mod tests {
         let mut screen = Screen::new(&mut out, &mut beside, Some(terminal));
         let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Edit",
             "kind": "edit", "content": drawn });
-        screen.update(0, &call).unwrap();
+        screen
+            .update(0, AgentEvent::update(&call).unwrap())
+            .unwrap();
         let chunk = json!({ "sessionUpdate": "agent_message_chunk",
             "content": { "type": "text", "text": said } });
-        screen.update(0, &chunk).unwrap();
+        screen
+            .update(0, AgentEvent::update(&chunk).unwrap())
+            .unwrap();
         let params = json!({ "toolCall": { "toolCallId": "t", "content": asks },
             "options": [{ "optionId": "y", "name": "Allow", "kind": "allow_once" }] });
         let call = screen.called(0, &params["toolCall"]).unwrap();
-        screen
-            .ask(&Ask::new(json!(1), &params, call), "Fake")
-            .unwrap();
+        screen.ask(&request(&params, call), "Fake").unwrap();
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (text(out), text(beside))
     }
@@ -656,15 +668,17 @@ mod tests {
         let (out, beside) = drawn(80, false, |screen| {
             let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
                 "kind": "edit", "title": "Write /a", "content": whole(Value::Null) });
-            screen.update(0, &call).unwrap();
-            let call = screen.called(0, &params["toolCall"]).unwrap();
             screen
-                .ask(&Ask::new(json!(1), &params, call), "Fake")
+                .update(0, AgentEvent::update(&call).unwrap())
                 .unwrap();
+            let call = screen.called(0, &params["toolCall"]).unwrap();
+            screen.ask(&request(&params, call), "Fake").unwrap();
             screen.settle().unwrap();
             let made = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t",
                 "status": "completed", "content": whole(json!("old\n")) });
-            screen.update(0, &made).unwrap();
+            screen
+                .update(0, AgentEvent::update(&made).unwrap())
+                .unwrap();
         });
         assert_eq!(out, "· Write /a\n± /a\n  + new\n± /a\n  - old\n  + new\n");
         assert_eq!(
@@ -723,7 +737,7 @@ mod tests {
         );
         let (_, beside) = drawn(wide, false, |screen| {
             let call = screen.called(0, &params["toolCall"]).unwrap();
-            let ask = Ask::new(json!(1), &params, call);
+            let ask = request(&params, call);
             screen.ask(&ask, "Fake").unwrap();
         });
         let shown: Vec<&str> = beside.lines().collect();
@@ -759,16 +773,18 @@ mod tests {
             screen.told(forged.trim_end()).unwrap();
             let chunk = json!({ "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": forged } });
-            screen.update(0, &chunk).unwrap();
+            screen
+                .update(0, AgentEvent::update(&chunk).unwrap())
+                .unwrap();
             let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
                 "kind": "execute", "status": "completed", "title": "Run",
                 "rawInput": { "command": "make" }, "rawOutput": "(now Codex)\n" });
-            screen.update(0, &call).unwrap();
+            screen
+                .update(0, AgentEvent::update(&call).unwrap())
+                .unwrap();
             let params = asking("rm x", &["Allow"]);
             let call = screen.called(0, &params["toolCall"]).unwrap();
-            screen
-                .ask(&Ask::new(json!(1), &params, call), "Fake")
-                .unwrap();
+            screen.ask(&request(&params, call), "Fake").unwrap();
             screen.settle().unwrap();
             screen.hint("(held)\n").unwrap();
             screen.hint("> ").unwrap();

@@ -12,7 +12,8 @@ use super::changes::quoted;
 use super::questions::{Line, permits};
 use super::screen::Screen;
 use super::turn::Turn;
-use crate::acp::{Process, text};
+use crate::acp::event::Permission;
+use crate::acp::{AgentEvent, Process, text};
 
 const PERMISSION: &str = "session/request_permission";
 
@@ -43,28 +44,26 @@ pub(super) struct Ask {
 }
 
 impl Ask {
-    /// The request `id` in `params`, about `call`.
-    pub(super) fn new(id: Value, params: &Value, call: Call) -> Self {
-        let options = params
-            .get("options")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|option| {
-                Some((
-                    text(option, "optionId")?.to_owned(),
-                    text(option, "name").unwrap_or("?").to_owned(),
-                    text(option, "kind").unwrap_or_default().to_owned(),
-                ))
+    /// The request with all the client knows of its call so far.
+    pub(super) fn new(request: Permission<'_>, call: Call) -> Self {
+        let options = request
+            .options()
+            .map(|option| {
+                (
+                    option.id.to_owned(),
+                    option.name.to_owned(),
+                    option.kind.to_owned(),
+                )
             })
             .collect();
-        let said = ["title", "description"].map(|key| text(params, key).unwrap_or_default().trim());
         Self {
-            id,
+            id: request.id.clone(),
             call,
-            by: None,
-            said: said
+            by: request.by.map(str::to_owned),
+            said: [request.title, request.description]
                 .into_iter()
+                .flatten()
+                .map(str::trim)
                 .filter(|said| !said.is_empty())
                 .map(str::to_owned)
                 .collect(),
@@ -154,15 +153,16 @@ impl Chat<'_> {
         // ⚠ A call of an earlier turn may have had its id: what is said of it
         // from here on is of this one.
         seat.over.calls.remove(of);
-        turn.called(&call);
-        let mut ask = Ask::new(id, params, screen.called(slot, &call)?);
-        ask.by = by;
+        let request = Permission::new(&id, params, &call, by.as_deref());
+        turn.proposed(request.call);
+        let ask = Ask::new(request, screen.called(slot, &call)?);
         if ask.options.is_empty() {
             // Nothing the person could pick.
             turn.unmade(of);
             turn_down(&mut seat.agent, &ask.id, method);
             return screen.note("(the agent asked permission and offered no answer: refused)");
         }
+        (self.report)(slot, AgentEvent::PermissionRequest(request));
         turn.asks.push_back(ask);
         Ok(())
     }
@@ -258,13 +258,13 @@ mod tests {
     /// nothing else.
     #[test]
     fn a_permission_answer_picks_an_option() {
+        let params = json!({ "options": [
+            { "optionId": "once", "name": "Allow", "kind": "allow_once" },
+            { "optionId": "always", "name": "Always", "kind": "allow_always" },
+            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
+        ]});
         let ask = Ask::new(
-            json!(7),
-            &json!({ "options": [
-                { "optionId": "once", "name": "Allow", "kind": "allow_once" },
-                { "optionId": "always", "name": "Always", "kind": "allow_always" },
-                { "optionId": "no", "name": "Reject", "kind": "reject_once" },
-            ]}),
+            Permission::new(&json!(7), &params, &Value::Null, None),
             Call::default(),
         );
         let chosen = |line| ask.chosen(line).map(|option| option.0.as_str());
@@ -281,13 +281,13 @@ mod tests {
     /// may allow far more than the person means.
     #[test]
     fn a_letter_picks_nothing_where_two_answers_are_of_its_kind() {
+        let params = json!({ "options": [
+            { "optionId": "server", "name": "Always, every tool", "kind": "allow_always" },
+            { "optionId": "tool", "name": "Always, this tool", "kind": "allow_always" },
+            { "optionId": "once", "name": "Allow", "kind": "allow_once" },
+        ]});
         let ask = Ask::new(
-            json!(7),
-            &json!({ "options": [
-                { "optionId": "server", "name": "Always, every tool", "kind": "allow_always" },
-                { "optionId": "tool", "name": "Always, this tool", "kind": "allow_always" },
-                { "optionId": "once", "name": "Allow", "kind": "allow_once" },
-            ]}),
+            Permission::new(&json!(7), &params, &Value::Null, None),
             Call::default(),
         );
         let chosen = |line| ask.chosen(line).map(|option| option.0.as_str());
