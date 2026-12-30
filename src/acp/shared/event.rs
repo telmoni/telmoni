@@ -1,179 +1,435 @@
-//! What happens in a chat, whichever version its agent speaks. Events borrow
-//! the agent's words for the duration of the call that reports them.
+//! What happens in a chat, whichever version of the protocol its agents
+//! speak: all that a screen, an editor or a test has to know of it, and
+//! nothing of how it was sent. ⚠ The contents may be private, and are not to
+//! be trusted: paths, commands and an agent's reasons among them.
+
+use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::message::{RpcError, text};
+use super::message::{RpcError, each, text};
 
-/// What the agent reported, before terminal formatting. The contents may be
-/// private and are untrusted, including paths, commands and error messages.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum AgentEvent<'a> {
-    Text(Message<'a>),
-    Thinking(Message<'a>),
-    ToolCall(ToolCall<'a>),
-    FileChange(FileChange<'a>),
-    Plan(Plan<'a>),
-    PermissionRequest(Permission<'a>),
-    Usage(Usage<'a>),
-    /// The stop reason, or why the turn failed. Acknowledging a prompt alone
-    /// does not end a turn.
-    TurnEnded(Result<&'a str, &'a RpcError>),
+pub use super::call::{Block, Call, FileChange, Kind, Location, Operation, Output, Part, Status};
+
+/// Whose an event is. ⚠ The ids in it are known by this alone: another
+/// agent's message, call or request can have the same one, and so can that of
+/// another of its sessions.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Source {
+    /// The chat, by the id it is reopened by.
+    pub thread: Arc<str>,
+    /// The agent, by the id it was added by.
+    pub agent: Arc<str>,
+    /// Its session, or that of an agent it started.
+    pub session: Arc<str>,
+    /// The turn it is part of, by the number of the person's message in the
+    /// chat: the one it began in, however late it comes. None for what an
+    /// agent does between turns.
+    pub turn: Option<usize>,
 }
 
-/// A message and a thought can have the same id.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Message<'a> {
-    pub id: Option<&'a str>,
-    pub content: Content<'a>,
+/// What an agent does, or what becomes of what it asked. Each tells how what
+/// it is about now stands: a reader puts that in the place of what it held.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AgentEvent {
+    Text(Message),
+    Thinking(Message),
+    ToolCall(ToolCall),
+    FileChanges(FileChanges),
+    Plan(Plan),
+    PermissionRequest(Permission),
+    PermissionEnded(PermissionEnded),
+    Usage(Usage),
+    /// An agent that this one started: what that does is told as of its own
+    /// session.
+    Agent(Started),
+    /// All that this session has going on beside its turns, where its agent
+    /// says: nothing, where that is empty.
+    Background(Vec<Ongoing>),
+    /// Why the turn ended, or why it failed. ⚠ That an agent has a message is
+    /// not the end of its turn.
+    TurnEnded(Result<Stop, RpcError>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Content<'a> {
-    /// Append one ACP content block.
-    Chunk(&'a Value),
-    /// Replace all blocks, including any already sent in chunks.
-    Whole(&'a [Value]),
+/// ⚠ A message and a thought can have the same id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Message {
+    pub id: Option<String>,
+    pub content: Content,
 }
 
-/// An announcement or an update. The fields have the same shape for both
-/// versions, including the per-file diffs in `content`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ToolCall<'a> {
-    /// ⚠ v1's word that a call begins, which makes it new under whatever
-    /// id. v2 has none: a call of a v2 agent's is new by its id alone.
-    pub announced: bool,
-    pub fields: &'a Value,
+/// The only news that is not whole: the text of a message as it streams.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Content {
+    /// Comes after what the message has so far.
+    Chunk(Vec<Block>),
+    /// All of the message, in the place of what it had: empty, it is taken
+    /// back.
+    Whole(Vec<Block>),
 }
 
-/// One part of a tool's reported diff. A report can be revised or withdrawn
-/// and does not establish that the file changed on disk. A report that says
-/// only that the call is done confirms what a permission request proposed.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FileChange<'a> {
-    pub call_id: Option<&'a str>,
-    pub path: &'a str,
-    pub old_path: Option<&'a str>,
-    pub operation: Option<&'a str>,
-    pub old_text: Option<&'a str>,
-    pub new_text: Option<&'a str>,
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    /// Whether this is the first that is told of it. ⚠ An agent can give a
+    /// new call the id of one that is over.
+    pub begins: bool,
+    pub call: Arc<Call>,
 }
 
-impl<'a> ToolCall<'a> {
-    pub fn id(self) -> Option<&'a str> {
-        text(self.fields, "toolCallId")
-    }
-
-    pub fn status(self) -> Option<&'a str> {
-        text(self.fields, "status")
-    }
-
-    pub(crate) fn failed(self) -> bool {
-        matches!(self.status(), Some("failed" | "cancelled"))
-    }
-
-    /// Each report with content gives the whole current set of changes.
-    pub fn changes(self) -> impl Iterator<Item = FileChange<'a>> {
-        let call_id = self.id();
-        self.fields["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| text(part, "type") == Some("diff"))
-            .filter_map(move |part| {
-                Some(FileChange {
-                    call_id,
-                    path: text(part, "path")?,
-                    old_path: text(part, "oldPath"),
-                    operation: text(part, "operation"),
-                    old_text: text(part, "oldText"),
-                    new_text: text(part, "newText"),
-                })
-            })
-    }
+/// All that a call says it changes in files, by now: nothing, where it did
+/// not do what it said. ⚠ What it only asks to do is in the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileChanges {
+    /// The call's id.
+    pub call: String,
+    pub changes: Vec<FileChange>,
 }
 
-/// Each update replaces one plan. A session can also have a single unnamed
-/// checklist. A Markdown plan carries its text even when it names a file.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Plan<'a> {
+/// One of a session's plans, in the place of what it had by the same id. Said
+/// again as it was, it is told once in each turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
     Items {
-        id: Option<&'a str>,
-        entries: &'a [Value],
+        /// None for the one checklist of an agent that gives its plans none.
+        id: Option<String>,
+        entries: Vec<Step>,
     },
     Markdown {
-        id: &'a str,
-        content: &'a str,
-        path: Option<&'a str>,
+        id: String,
+        content: String,
+        path: Option<String>,
     },
     Removed {
-        id: &'a str,
+        id: String,
     },
-    /// Even a format the client cannot show supersedes the previous plan.
+    /// Of a kind this program does not know. ⚠ It takes the place of the one
+    /// before all the same.
     Other {
-        id: &'a str,
-        plan: &'a Value,
+        id: String,
+        kind: String,
     },
 }
 
-/// Only a request the chat can put to the person. The call describes what
-/// is proposed. A proposal alone produces no file change events.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Permission<'a> {
-    pub id: &'a Value,
-    pub call: ToolCall<'a>,
-    pub by: Option<&'a str>,
-    pub title: Option<&'a str>,
-    pub description: Option<&'a str>,
-    options: &'a [Value],
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub content: String,
+    /// None where its agent says one that this program does not know.
+    pub priority: Option<Priority>,
+    /// ⚠ None the same way: that is no word that it is done.
+    pub status: Option<StepStatus>,
 }
 
-/// One answer the person can choose, in the order offered.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PermissionOption<'a> {
-    pub id: &'a str,
-    pub name: &'a str,
-    pub kind: &'a str,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    High,
+    Medium,
+    Low,
 }
 
-impl<'a> Permission<'a> {
-    /// An option without an id cannot be returned to the agent and has no number.
-    pub fn options(self) -> impl Iterator<Item = PermissionOption<'a>> {
-        self.options.iter().filter_map(|option| {
-            Some(PermissionOption {
-                id: text(option, "optionId")?,
-                name: text(option, "name").unwrap_or("?"),
-                kind: text(option, "kind").unwrap_or_default(),
-            })
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepStatus {
+    Pending,
+    InProgress,
+    Completed,
+    Cancelled,
+}
+
+impl Step {
+    fn read(entry: &Value) -> Option<Self> {
+        Some(Self {
+            content: text(entry, "content")?.to_owned(),
+            priority: match text(entry, "priority") {
+                Some("high") => Some(Priority::High),
+                Some("medium") => Some(Priority::Medium),
+                Some("low") => Some(Priority::Low),
+                _ => None,
+            },
+            status: match text(entry, "status") {
+                Some("pending") => Some(StepStatus::Pending),
+                Some("in_progress") => Some(StepStatus::InProgress),
+                Some("completed") => Some(StepStatus::Completed),
+                Some("cancelled") => Some(StepStatus::Cancelled),
+                _ => None,
+            },
         })
     }
+}
 
-    pub(crate) fn new(
-        id: &'a Value,
-        params: &'a Value,
-        call: &'a Value,
-        by: Option<&'a str>,
-    ) -> Self {
+impl Plan {
+    /// Whether a step of the plan that `update` tells of cannot be read.
+    pub(crate) fn partly(update: &Value) -> bool {
+        let entries = update.get("plan").unwrap_or(update).get("entries");
+        let entries = entries.and_then(Value::as_array);
+        entries.is_some_and(|all| all.iter().any(|entry| Step::read(entry).is_none()))
+    }
+
+    /// The one `update` tells of; none where it is not whole.
+    pub(crate) fn read(update: &Value) -> Option<Self> {
+        let steps = |of: &Value| each(&of["entries"], Step::read);
+        let kind = text(update, "sessionUpdate")?;
+        if kind == "plan" {
+            return Some(Self::Items {
+                id: None,
+                entries: steps(update)?,
+            });
+        }
+        if kind == "plan_removed" {
+            return Some(Self::Removed {
+                id: text(update, "planId")?.to_owned(),
+            });
+        }
+        let plan = update.get("plan").filter(|_| kind == "plan_update")?;
+        let id = text(plan, "planId")?.to_owned();
+        Some(match text(plan, "type")? {
+            "items" => Self::Items {
+                id: Some(id),
+                entries: steps(plan)?,
+            },
+            "markdown" => Self::Markdown {
+                id,
+                content: text(plan, "content")?.to_owned(),
+                path: text(plan, "path").map(str::to_owned),
+            },
+            kind => Self::Other {
+                id,
+                kind: kind.to_owned(),
+            },
+        })
+    }
+}
+
+/// A request that is put to the person: only what the chat asks them is told,
+/// and all of what they are asked. ⚠ Told again by the same id, it asks for
+/// something else by now, or has other answers: an answer to what it was is
+/// none. Its `options` are the answers there are, in the order a person
+/// counts them from one: a terminal draws these and no others. ⚠ Each is told
+/// as it comes, and they are asked one at a time, the oldest first: an answer
+/// is for the oldest that has not ended. Whoever answers from these events
+/// sends a line with the moment it was read, which answers only what stood by
+/// then; a line with no such moment answers whatever is asked when its turn
+/// comes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Permission {
+    /// By which its end is told.
+    pub id: Value,
+    /// What it asks to do, with all that is known of that. ⚠ Where it asks to
+    /// run a command, that is what this one runs, whatever the call of this id
+    /// says of itself.
+    pub call: Arc<Call>,
+    /// The name of the agent that asks, or nothing, where that is one its
+    /// agent has started.
+    pub by: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    /// The answers there are to pick from, each by its number, from one. ⚠
+    /// Whoever shows them shows these, in this order, and no other: its agent
+    /// may have offered more.
+    pub options: Vec<PermissionOption>,
+    /// What it can destroy, where it is known to. ⚠ No number alone allows it
+    /// then: a yes in full does.
+    pub danger: Option<Danger>,
+    /// The files it says are new that are there already, each on one line: it
+    /// replaces all they hold, and its agent has not said so.
+    pub replaces: Vec<String>,
+}
+
+impl Permission {
+    /// What `params`, of the request `id`, say of it, but for what they are
+    /// about: its answers are all that its agent offers, and nothing is known
+    /// yet of what it can destroy. `by` is as it is here.
+    pub(crate) fn read(id: Value, params: &Value, by: Option<String>) -> Self {
+        let said = |key| text(params, key).map(str::to_owned);
         Self {
             id,
-            call: ToolCall {
-                announced: false,
-                fields: call,
-            },
+            call: Arc::default(),
             by,
-            title: text(params, "title"),
-            description: text(params, "description"),
-            options: params["options"].as_array().map_or(&[], Vec::as_slice),
+            title: said("title"),
+            description: said("description"),
+            options: PermissionOption::offered(params),
+            danger: None,
+            replaces: Vec::new(),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Usage<'a> {
-    /// Context size, occupancy and cost. Omitted fields keep their values.
-    Context(&'a Value),
-    /// One model call, or the turn total if the agent only reports that.
+/// What a call can destroy, and the folder it would do that in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Danger {
+    /// What it can do, behind "can".
+    pub can: &'static str,
+    /// On one line.
+    pub folder: String,
+}
+
+/// One answer a person can choose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionOption {
+    pub id: String,
+    pub name: String,
+    pub kind: OptionKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+    /// One this program does not know, in its agent's word.
+    Other(String),
+}
+
+impl OptionKind {
+    fn read(said: &str) -> Self {
+        match said {
+            "allow_once" => Self::AllowOnce,
+            "allow_always" => Self::AllowAlways,
+            "reject_once" => Self::RejectOnce,
+            "reject_always" => Self::RejectAlways,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// Whether it is a yes. ⚠ One this program does not know never is.
+    #[must_use]
+    pub fn allows(&self) -> bool {
+        matches!(self, Self::AllowOnce | Self::AllowAlways)
+    }
+
+    /// Whether it is a no. ⚠ One this program does not know is none either:
+    /// what becomes of the call is for its agent to say.
+    #[must_use]
+    pub fn refuses(&self) -> bool {
+        matches!(self, Self::RejectOnce | Self::RejectAlways)
+    }
+}
+
+impl PermissionOption {
+    /// Those that `params`, of a request, offer. ⚠ One without an id could
+    /// not be told to the agent: it is no answer, and has no number.
+    pub(crate) fn offered(params: &Value) -> Vec<Self> {
+        let offered = params["options"].as_array().into_iter().flatten();
+        offered
+            .filter_map(|option| {
+                Some(Self {
+                    id: text(option, "optionId")?.to_owned(),
+                    name: text(option, "name").unwrap_or("?").to_owned(),
+                    kind: OptionKind::read(text(option, "kind").unwrap_or_default()),
+                })
+            })
+            .collect()
+    }
+}
+
+/// The end of a request that was put to the person: what asks it goes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PermissionEnded {
+    pub id: Value,
+    pub how: Ending,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ending {
+    /// The person chose this.
+    Answered(PermissionOption),
+    /// Its agent took it back.
+    Withdrawn,
+    /// Its turn was stopped or ended first, or nobody is left to answer.
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Usage {
+    /// The session's context, and what it has cost, as last told.
+    Context(Context),
+    /// One more model call, or all of the turn's where the agent tells only
+    /// that.
     Tokens(Tokens),
+    /// The limit of the plan the agent works on. ⚠ Told each time the agent
+    /// says so, also as it was: one said long ago is worth less.
+    Limit(Limit),
+}
+
+/// What an agent has yet to tell, or has taken back, is none.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Context {
+    /// The tokens in it, and how many it can hold.
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+    /// What the session has cost so far.
+    pub cost: Option<Cost>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cost {
+    pub amount: f64,
+    /// `USD`, or a unit of the agent's own.
+    pub currency: String,
+}
+
+impl Context {
+    /// Takes what `update` says of it: whether anything changed. What that
+    /// leaves out stays, what is null is taken back, and what is anything
+    /// else than the protocol has there was not said.
+    pub(crate) fn hear(&mut self, update: &Value) -> bool {
+        fn put<T: PartialEq>(
+            field: &mut Option<T>,
+            said: Option<&Value>,
+            read: impl Fn(&Value) -> Option<T>,
+        ) -> bool {
+            let now = match said {
+                None => return false,
+                Some(Value::Null) => None,
+                Some(value) => match read(value) {
+                    None => return false,
+                    now => now,
+                },
+            };
+            let news = *field != now;
+            *field = now;
+            news
+        }
+        let mut news = put(&mut self.used, update.get("used"), Value::as_u64);
+        news |= put(&mut self.size, update.get("size"), Value::as_u64);
+        news |= put(&mut self.cost, update.get("cost"), |cost| {
+            Some(Cost {
+                amount: cost.get("amount")?.as_f64()?,
+                currency: text(cost, "currency")?.to_owned(),
+            })
+        });
+        news
+    }
+}
+
+/// How much of a plan's limit is used.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    /// Which limit, in the agent's words.
+    pub name: String,
+    /// From 0 to 1.
+    pub used: Option<f64>,
+    /// When it resets, in seconds since 1970.
+    pub resets: Option<u64>,
+    /// Whether it had the agent refused what it asked for.
+    pub refused: bool,
+}
+
+impl Limit {
+    /// The one a `usage_update` tells of. ⚠ The protocol has no place for a
+    /// plan's limit: Claude Code's adapter says, under a key of its own.
+    pub(crate) fn read(update: &Value) -> Option<Self> {
+        let limit = update.get("_meta")?.get("_claude/rateLimit")?;
+        let name = text(limit, "rateLimitType")?;
+        let window = limit.get("unifiedWindows").and_then(|all| all.get(name));
+        // Beside the limit's name where it tells of no others.
+        let said = |key| window.and_then(|window| window.get(key)).or(limit.get(key));
+        Some(Self {
+            name: name.replace('_', " "),
+            used: said("utilization").and_then(Value::as_f64),
+            resets: said("resetsAt").and_then(Value::as_u64),
+            refused: text(limit, "status") == Some("rejected"),
+        })
+    }
 }
 
 /// Input excludes cached tokens. Some agents omit the total.
@@ -229,147 +485,128 @@ impl Tokens {
     }
 }
 
-impl<'a> AgentEvent<'a> {
-    /// Read a session update after the session has selected its own messages
-    /// and translated its calls. Session controls are handled separately.
-    pub(crate) fn update(update: &'a Value) -> Option<Self> {
-        let kind = text(update, "sessionUpdate")?;
-        Some(match kind {
-            "agent_message_chunk" | "agent_message" | "agent_thought_chunk" | "agent_thought" => {
-                let content = match update.get("content")? {
-                    Value::Array(blocks) => Content::Whole(blocks),
-                    Value::Null if !kind.ends_with("_chunk") => Content::Whole(&[]),
-                    block @ Value::Object(_) => Content::Chunk(block),
-                    _ => return None,
-                };
-                let message = Message {
-                    id: text(update, "messageId"),
-                    content,
-                };
-                match kind {
-                    "agent_message_chunk" | "agent_message" => Self::Text(message),
-                    _ => Self::Thinking(message),
-                }
-            }
-            "tool_call" | "tool_call_update" => Self::ToolCall(ToolCall {
-                announced: kind == "tool_call",
-                fields: update,
-            }),
-            "plan" => Self::Plan(Plan::Items {
-                id: None,
-                entries: update["entries"].as_array()?,
-            }),
-            "plan_update" => {
-                let plan = &update["plan"];
-                let id = text(plan, "planId")?;
-                Self::Plan(match text(plan, "type")? {
-                    "items" => Plan::Items {
-                        id: Some(id),
-                        entries: plan["entries"].as_array()?,
-                    },
-                    "markdown" => Plan::Markdown {
-                        id,
-                        content: text(plan, "content")?,
-                        path: text(plan, "path"),
-                    },
-                    _ => Plan::Other { id, plan },
-                })
-            }
-            "plan_removed" => Self::Plan(Plan::Removed {
-                id: text(update, "planId")?,
-            }),
-            _ => return None,
+/// An agent that one of the chat's has started.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Started {
+    /// The session it works in.
+    pub session: Arc<str>,
+    /// The name it was given, or nothing.
+    pub title: String,
+    pub status: Status,
+}
+
+/// What goes on beside a session's turns, by its id there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ongoing {
+    Call(String),
+    Terminal(String),
+    /// An agent it started, by that one's session.
+    Agent(String),
+    /// Of a kind this program does not know. ⚠ It goes on all the same.
+    Other(String),
+}
+
+/// Why a turn ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The agent has finished.
+    EndTurn,
+    MaxTokens,
+    MaxTurnRequests,
+    Refusal,
+    Cancelled,
+    /// One this program does not know, in its agent's word.
+    Other(String),
+    /// Its agent rests, and did not say why.
+    Unsaid,
+}
+
+impl Stop {
+    pub(crate) fn read(said: &str) -> Self {
+        match said {
+            "end_turn" => Self::EndTurn,
+            "max_tokens" => Self::MaxTokens,
+            "max_turn_requests" => Self::MaxTurnRequests,
+            "refusal" => Self::Refusal,
+            "cancelled" => Self::Cancelled,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// The agent's word for it, where it gave one.
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        Some(match self {
+            Self::EndTurn => "end_turn",
+            Self::MaxTokens => "max_tokens",
+            Self::MaxTurnRequests => "max_turn_requests",
+            Self::Refusal => "refusal",
+            Self::Cancelled => "cancelled",
+            Self::Other(said) => said,
+            Self::Unsaid => return None,
         })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
 
-    #[test]
-    fn the_same_id_can_carry_an_answer_and_a_thought() {
-        let words = json!({"type":"text","text":"one"});
-        for kind in ["agent_message", "agent_thought"] {
-            let event = |message| match kind {
-                "agent_message" => AgentEvent::Text(message),
-                _ => AgentEvent::Thinking(message),
-            };
-            let chunk =
-                json!({"sessionUpdate":format!("{kind}_chunk"),"messageId":"1","content":words});
-            assert_eq!(
-                AgentEvent::update(&chunk),
-                Some(event(Message {
-                    id: Some("1"),
-                    content: Content::Chunk(&words),
-                }))
-            );
-            let mut whole = json!({"sessionUpdate":kind,"messageId":"1"});
-            assert_eq!(AgentEvent::update(&whole), None);
-            whole["content"] = json!([words]);
-            assert_eq!(
-                AgentEvent::update(&whole),
-                Some(event(Message {
-                    id: Some("1"),
-                    content: Content::Whole(std::slice::from_ref(&words)),
-                }))
-            );
-            whole["content"] = Value::Null;
-            assert_eq!(
-                AgentEvent::update(&whole),
-                Some(event(Message {
-                    id: Some("1"),
-                    content: Content::Whole(&[]),
-                }))
-            );
-        }
-    }
+    use super::*;
 
     #[test]
     fn plans_keep_their_identity_when_replaced_emptied_or_removed() {
-        let entries = json!([{"content":"test","priority":"high","status":"in_progress"}]);
-        let items = |id| {
-            AgentEvent::Plan(Plan::Items {
-                id,
-                entries: entries.as_array().unwrap(),
+        let entries = json!([
+            {"content":"test","priority":"high","status":"in_progress"},
+            // ⚠ A word for its state that is not known is no word that it is
+            // done, and a step that says nothing is none.
+            {"content":"later","priority":"_soon","status":"_done"},
+            {"priority":"low","status":"pending"},
+        ]);
+        let step = |content: &str, priority, status| Step {
+            content: content.to_owned(),
+            priority,
+            status,
+        };
+        let steps = vec![
+            step("test", Some(Priority::High), Some(StepStatus::InProgress)),
+            step("later", None, None),
+        ];
+        let items = |id: Option<&str>, entries: &[Step]| {
+            Some(Plan::Items {
+                id: id.map(str::to_owned),
+                entries: entries.to_vec(),
             })
         };
         let single = json!({"sessionUpdate":"plan","entries":entries});
-        assert_eq!(AgentEvent::update(&single), Some(items(None)));
+        assert_eq!(Plan::read(&single), items(None, &steps));
         let named = |plan: Value| json!({"sessionUpdate":"plan_update","plan":plan});
         let list = named(json!({"type":"items","planId":"a","entries":entries}));
-        assert_eq!(AgentEvent::update(&list), Some(items(Some("a"))));
+        assert_eq!(Plan::read(&list), items(Some("a"), &steps));
         let empty = named(json!({"type":"items","planId":"a","entries":[]}));
-        assert_eq!(
-            AgentEvent::update(&empty),
-            Some(AgentEvent::Plan(Plan::Items {
-                id: Some("a"),
-                entries: &[]
-            }))
-        );
+        assert_eq!(Plan::read(&empty), items(Some("a"), &[]));
         let markdown =
             named(json!({"type":"markdown","planId":"b","content":"# Test","path":"/plan.md"}));
         assert_eq!(
-            AgentEvent::update(&markdown),
-            Some(AgentEvent::Plan(Plan::Markdown {
-                id: "b",
-                content: "# Test",
-                path: Some("/plan.md"),
-            }))
+            Plan::read(&markdown),
+            Some(Plan::Markdown {
+                id: "b".to_owned(),
+                content: "# Test".to_owned(),
+                path: Some("/plan.md".to_owned()),
+            })
         );
         let other = named(json!({"type":"_future","planId":"b"}));
         assert_eq!(
-            AgentEvent::update(&other),
-            Some(AgentEvent::Plan(Plan::Other {
-                id: "b",
-                plan: &other["plan"],
-            }))
+            Plan::read(&other),
+            Some(Plan::Other {
+                id: "b".to_owned(),
+                kind: "_future".to_owned(),
+            })
         );
         let removed = json!({"sessionUpdate":"plan_removed","planId":"b"});
         assert_eq!(
-            AgentEvent::update(&removed),
-            Some(AgentEvent::Plan(Plan::Removed { id: "b" }))
+            Plan::read(&removed),
+            Some(Plan::Removed { id: "b".to_owned() })
         );
         for invalid in [
             json!({"sessionUpdate":"plan_removed"}),
@@ -378,59 +615,54 @@ mod tests {
             named(json!({"type":"markdown","planId":"a"})),
             json!({"sessionUpdate":"_future"}),
         ] {
-            assert_eq!(AgentEvent::update(&invalid), None);
+            assert_eq!(Plan::read(&invalid), None);
+        }
+    }
+
+    /// What is left out stays, what is null is taken back, and what is not as
+    /// the protocol has it was not said.
+    #[test]
+    fn what_a_session_uses_is_news_only_where_it_changes() {
+        let mut held = Context::default();
+        let cost = |amount| json!({"amount":amount,"currency":"USD"});
+        for (update, news, used, size, spent) in [
+            (json!({}), false, None, None, None),
+            (json!({"used":5,"size":10}), true, Some(5), Some(10), None),
+            (json!({"used":5,"size":10}), false, Some(5), Some(10), None),
+            (
+                json!({"cost":cost(0.5)}),
+                true,
+                Some(5),
+                Some(10),
+                Some(0.5),
+            ),
+            (
+                json!({"used":"6","size":-1,"cost":{"amount":1}}),
+                false,
+                Some(5),
+                Some(10),
+                Some(0.5),
+            ),
+            (json!({"used":7,"cost":null}), true, Some(7), Some(10), None),
+        ] {
+            assert_eq!(held.hear(&update), news, "{update}");
+            let now = (held.used, held.size, held.cost.as_ref().map(|c| c.amount));
+            assert_eq!(now, (used, size, spent), "{update}");
         }
     }
 
     #[test]
-    fn a_call_reports_each_diff_that_names_a_file() {
-        let fields = json!({"toolCallId":"t","content":[
-            {"type":"diff","path":"/a","oldText":"1","newText":"2"},
-            {"type":"diff","path":"/new","oldText":null,"newText":"x"},
-            {"type":"diff","path":"/to","oldPath":"/from","operation":"move"},
-            {"type":"diff","operation":"_custom"},
-            {"type":"content","content":{"type":"text","text":"/not/a/diff"}},
-        ]});
-        let call = ToolCall {
-            announced: false,
-            fields: &fields,
-        };
-        let change = FileChange {
-            call_id: Some("t"),
-            path: "",
-            old_path: None,
-            operation: None,
-            old_text: None,
-            new_text: None,
-        };
-        assert_eq!(
-            call.changes().collect::<Vec<_>>(),
-            [
-                FileChange {
-                    path: "/a",
-                    old_text: Some("1"),
-                    new_text: Some("2"),
-                    ..change
-                },
-                FileChange {
-                    path: "/new",
-                    new_text: Some("x"),
-                    ..change
-                },
-                FileChange {
-                    path: "/to",
-                    old_path: Some("/from"),
-                    operation: Some("move"),
-                    ..change
-                },
-            ]
-        );
-        // Content that is no list holds none.
-        let odd = json!({"toolCallId":"t","content":"/a"});
-        let call = ToolCall {
-            announced: false,
-            fields: &odd,
-        };
-        assert_eq!(call.changes().count(), 0);
+    fn only_a_known_yes_is_one() {
+        for (said, allows) in [
+            ("allow_once", true),
+            ("allow_always", true),
+            ("reject_once", false),
+            ("reject_always", false),
+            ("allow", false),
+            ("_allow_for_this_folder", false),
+            ("", false),
+        ] {
+            assert_eq!(OptionKind::read(said).allows(), allows, "{said}");
+        }
     }
 }

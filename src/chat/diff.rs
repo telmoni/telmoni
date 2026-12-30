@@ -2,10 +2,8 @@
 
 use std::collections::HashMap;
 
-use serde_json::Value;
-
 use super::call::on_one_line;
-use crate::acp::text;
+use crate::acp::event::{FileChange, Operation};
 use crate::text::exact;
 
 /// The most lines that may differ on a side of a change and still be
@@ -15,9 +13,9 @@ const DIFF_LIMIT: usize = 400;
 /// A file change as lines: its path, then what left and what came. One too
 /// long to compare is drawn as its two sizes, or `whole` as all that left
 /// and then all that came.
-pub(super) fn diff(part: &Value, whole: bool) -> Vec<String> {
-    let path = on_one_line(text(part, "path").unwrap_or("a file"));
-    let sides = sides(part);
+pub(super) fn diff(change: &FileChange, whole: bool) -> Vec<String> {
+    let path = on_one_line(change.path.as_deref().unwrap_or("a file"));
+    let sides = sides(change);
     // A piece of a file often ends in the middle of a line: only where one
     // side does and the other does not is that a change.
     let [was, is] = sides.map(|side| side.ends_with('\n'));
@@ -34,7 +32,7 @@ pub(super) fn diff(part: &Value, whole: bool) -> Vec<String> {
     let ended = |line: &str| ended(line, open);
     let (old, new) = (lines(&was), lines(&is));
     let mut drawn = vec![format!("± {path}")];
-    drawn.extend(done(part));
+    drawn.extend(done(change));
     let (old, new) = between(&old, &new);
     if old.len() > DIFF_LIMIT || new.len() > DIFF_LIMIT {
         if whole {
@@ -80,7 +78,7 @@ pub(super) fn diff(part: &Value, whole: bool) -> Vec<String> {
 
 /// Whether `said` is a piece of one side of `change`, to a file, that holds
 /// all of what the change took from there or put there: that is drawn.
-pub(super) fn repeats(change: &Value, said: &str) -> bool {
+pub(super) fn repeats(change: &FileChange, said: &str) -> bool {
     let said = format!("{}\n", said.strip_suffix('\n').unwrap_or(said));
     let (said, [was, is]) = (lines(&said), sides(change).map(lines));
     let (left, came) = between(&was, &is);
@@ -93,8 +91,8 @@ pub(super) fn repeats(change: &Value, said: &str) -> bool {
 }
 
 /// The text of a file, or of a piece of it, before `change` and after.
-fn sides(change: &Value) -> [&str; 2] {
-    ["oldText", "newText"].map(|key| text(change, key).unwrap_or_default())
+fn sides(change: &FileChange) -> [&str; 2] {
+    [&change.old_text, &change.new_text].map(|side| side.as_deref().unwrap_or_default())
 }
 
 fn lines(text: &str) -> Vec<&str> {
@@ -116,18 +114,19 @@ fn between<'l, 't>(old: &'l [&'t str], new: &'l [&'t str]) -> (&'l [&'t str], &'
 
 /// What a change does to its file beside its text, where a v2 agent says, and
 /// that it gave none of that, where nothing else says what is done.
-fn done(part: &Value) -> Vec<String> {
-    let how = match text(part, "operation") {
-        None | Some("add" | "modify") => None,
-        Some("delete") => Some("deleted".to_owned()),
-        Some("move") => Some("moved".to_owned()),
-        Some("copy") => Some("copied".to_owned()),
-        Some(other) => Some(format!("\"{}\"", on_one_line(other))),
+fn done(change: &FileChange) -> Vec<String> {
+    let how = match &change.operation {
+        None | Some(Operation::Add | Operation::Modify) => None,
+        Some(Operation::Delete) => Some("deleted".to_owned()),
+        Some(Operation::Move) => Some("moved".to_owned()),
+        Some(Operation::Copy) => Some("copied".to_owned()),
+        Some(Operation::Other(other)) => Some(format!("\"{}\"", on_one_line(other))),
     };
     let told = how.as_ref().is_some_and(|how| !how.starts_with('"'));
-    let from = text(part, "oldPath").map(|path| format!(" from {}", on_one_line(path)));
+    let from = change.old_path.as_deref();
+    let from = from.map(|path| format!(" from {}", on_one_line(path)));
     let how = how.map(|how| format!("  ({how}{})", from.unwrap_or_default()));
-    let given = ["oldText", "newText"].map(|side| text(part, side)) != [None, None];
+    let given = change.old_text.is_some() || change.new_text.is_some();
     let not_given = (!given && !told).then(|| "  (its text was not given)".to_owned());
     how.into_iter().chain(not_given).collect()
 }
@@ -137,12 +136,12 @@ fn done(part: &Value) -> Vec<String> {
 /// for it, and then in other pieces as it was made, or with other blanks. ⚠
 /// Where not all that was drawn of a file was made, all that was is drawn.
 pub(super) fn undrawn<'a>(
-    drawn: &[Value],
-    now: impl Iterator<Item = &'a Value> + Clone,
-) -> Vec<&'a Value> {
+    drawn: &[FileChange],
+    now: impl Iterator<Item = &'a FileChange> + Clone,
+) -> Vec<&'a FileChange> {
     // How often each file's lines, blanks aside, left it or came to it.
-    let count = |change: &Value, all: &mut HashMap<(String, String), usize>| {
-        let path = text(change, "path").unwrap_or_default();
+    let count = |change: &FileChange, all: &mut HashMap<(String, String), usize>| {
+        let path = change.path.as_deref().unwrap_or_default();
         for line in diff(change, false).iter().skip(1) {
             let line = line.split_whitespace().collect();
             *all.entry((path.to_owned(), line)).or_default() += 1;
@@ -151,7 +150,7 @@ pub(super) fn undrawn<'a>(
     let (mut left, mut made) = (HashMap::new(), HashMap::new());
     drawn.iter().for_each(|change| count(change, &mut left));
     now.clone().for_each(|change| count(change, &mut made));
-    let of = |change: &Value| text(change, "path").unwrap_or_default().to_owned();
+    let of = |change: &FileChange| change.path.clone().unwrap_or_default();
     let known = |path: &String| drawn.iter().any(|change| of(change) == *path);
     let as_drawn = |path: &String| {
         let mut lines = left.iter().filter(|((of, _), _)| of == path);
@@ -203,25 +202,31 @@ fn cell(table: &[Vec<usize>], i: usize, j: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+
+    fn change(said: &Value) -> FileChange {
+        FileChange::read(said)
+    }
 
     /// A change is drawn as the lines that left and came, in order, and one
     /// too long to compare as its two sizes.
     #[test]
     fn a_change_is_drawn_line_by_line() {
-        let part = json!({ "type": "diff", "path": "src/a.rs",
-            "oldText": "one\ntwo\nthree\n", "newText": "one\n2\nthree\nfour\n" });
+        let part = change(&json!({ "type": "diff", "path": "src/a.rs",
+            "oldText": "one\ntwo\nthree\n", "newText": "one\n2\nthree\nfour\n" }));
         assert_eq!(
             diff(&part, false),
             ["± src/a.rs", "  - two", "  + 2", "  + four"]
         );
-        let created =
-            json!({ "type": "diff", "path": "new.txt", "oldText": null, "newText": "hi\n" });
+        let created = change(
+            &json!({ "type": "diff", "path": "new.txt", "oldText": null, "newText": "hi\n" }),
+        );
         assert_eq!(diff(&created, false), ["± new.txt", "  + hi"]);
         let long = "x\n".repeat(DIFF_LIMIT + 1);
         let big = json!({ "type": "diff", "path": "big", "oldText": long, "newText": "" });
+        let big = change(&big);
         assert_eq!(diff(&big, false), ["± big", "  (401 lines became 0)"]);
         // What is asked about is never cut short.
         let all = diff(&big, true);
@@ -233,10 +238,10 @@ mod tests {
     /// changed on a side of it is among them.
     #[test]
     fn what_repeats_a_change_holds_all_that_changed() {
-        let change = json!({ "path": "/a", "oldText": "a\nb\nc\nd\n",
-            "newText": "a\nB\n\nc\nd\n" });
+        let edited = change(&json!({ "path": "/a", "oldText": "a\nb\nc\nd\n",
+            "newText": "a\nB\n\nc\nd\n" }));
         for said in ["b", "b\n", "a\nb\nc", "B\n\n", "a\nB\n\nc\n"] {
-            assert!(repeats(&change, said), "{said:?}");
+            assert!(repeats(&edited, said), "{said:?}");
         }
         for said in [
             "",
@@ -248,10 +253,11 @@ mod tests {
             "b\nc\nd\ne",
             "a\nb\nc\nd2",
         ] {
-            assert!(!repeats(&change, said), "{said:?}");
+            assert!(!repeats(&edited, said), "{said:?}");
         }
         // Nothing left: what stood around what came is not a text of the change.
         let added = json!({ "path": "/a", "oldText": "a\nb\n", "newText": "a\n\nb\n" });
+        let added = change(&added);
         for said in ["a", "b", "a\nb"] {
             assert!(!repeats(&added, said), "{said:?}");
         }
@@ -270,6 +276,7 @@ mod tests {
             (1..=1000).map(line).collect::<String>()
         };
         let part = json!({ "path": "big", "oldText": lines("old\n"), "newText": lines("a\nb\n") });
+        let part = change(&part);
         for whole in [false, true] {
             assert_eq!(diff(&part, whole), ["± big", "  - old", "  + a", "  + b"]);
         }

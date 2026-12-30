@@ -2,7 +2,7 @@
 //! kept of it.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -10,15 +10,17 @@ use serde_json::{Value, json};
 
 use super::files::{Edit, all_saved, saved};
 use super::handoff::{Delivery, Stage};
-use super::message::Message;
-use super::permission::{Ask, CANCELLED};
+use super::message::Messages;
+use super::names::stops;
+use super::notes::Found;
+use super::permission::Ask;
 use super::record::{Entry, millis, now, told, with};
 use super::screen::Screen;
-use super::seats::{Parts, Standing};
+use super::seats::{Seat, Standing};
 use super::usage::count;
 use super::{Chat, ENDED, Event, UPDATE};
-use crate::acp::event::{Tokens, ToolCall, Usage};
-use crate::acp::{AgentEvent, Incoming, Process, RpcError, Work, text, went_to_work};
+use crate::acp::event::{Call, Source, Status, Stop, Tokens, ToolCall, Usage};
+use crate::acp::{AgentEvent, Incoming, Left, Process, RpcError, Work, text, went_to_work};
 
 /// How long an agent is listened to after the answer that ends its turn, for
 /// an update sent just behind it, and how long at most.
@@ -29,13 +31,28 @@ const LINGER: Duration = Duration::from_secs(1);
 /// has just ended may have been on something else, or was never begun.
 const BEGINS: Duration = Duration::from_secs(1);
 
+/// The same where it has said nothing at all since: it is hardly done.
+const SILENT: Duration = Duration::from_secs(5);
+
 /// The most times a tool call's changes are kept as it said them.
 const TIMES: usize = 4;
+
+/// What became of a wait for an agent to begin on its message.
+enum Waited {
+    /// It goes to work, or is yet to: the turn goes on.
+    Begins,
+    /// The person stopped the turn meanwhile.
+    Stopped,
+    /// It did nothing more.
+    Rests,
+}
 
 /// One prompt and what the agent does with it.
 pub(super) struct Turn {
     /// The slot of the agent it is with.
     pub(super) slot: usize,
+    /// Which of the person's messages in this chat it is on, from one.
+    pub(super) number: usize,
     /// The request its message was sent under.
     request: u64,
     /// Its agent's work, where the answer to the message does not end the
@@ -44,8 +61,10 @@ pub(super) struct Turn {
     work: Option<Work>,
     /// Which entry of the record its message is.
     entry: usize,
-    /// How the agent stood before it was caught up, where it was.
-    stood: Option<Standing>,
+    /// How the agent stood before it was sent that, and whether it was caught
+    /// up with it.
+    stood: Standing,
+    caught_up: bool,
     pending_handoff: bool,
     /// Whether the agent has begun on it: it then has what it was sent.
     pub(super) begun: bool,
@@ -55,29 +74,29 @@ pub(super) struct Turn {
     /// Permission requests waiting for the person: the first is the one
     /// shown, when one of this turn's is.
     pub(super) asks: VecDeque<Ask>,
-    /// What the agent has said in it, and the message it is in.
-    said: String,
-    message: Message,
+    /// What the agent has said in it.
+    said: Messages,
     /// Its tool calls that said they change files, in the order they began.
     calls: Vec<Reported>,
-    parts: Parts,
-    /// What its agent has said its model calls used, added up.
+    /// What its agent has said its model calls used, added up; and what the
+    /// answer that ended it said it used in all.
     used: Option<Tokens>,
+    in_all: Option<Tokens>,
 }
 
 /// The changes to files a tool call has said it makes.
 struct Reported {
-    /// The call's id.
+    /// The session it is of, and its id there.
+    session: Arc<str>,
     call: String,
     /// What they are, each time it said so: the last is what it says now.
     said: Vec<Vec<Edit>>,
+    /// Whether it still says so: what it shows can be taken back.
+    stands: bool,
     /// The files it says it is about, one it renames by both names.
     about: Vec<String>,
     /// Whether it said that it is done.
     done: bool,
-    /// What it holds as a permission request said, until a report of its
-    /// own says what it holds.
-    proposed: Option<Value>,
 }
 
 impl Reported {
@@ -117,14 +136,9 @@ impl Turn {
         }
     }
 
-    /// Adds one model call to the turn's count.
-    pub(super) fn used(&mut self, tokens: Tokens) {
-        self.used.get_or_insert_default().add(tokens);
-    }
-
     /// The files its agent said it changed, but for those of which `made`,
-    /// told whether the call that said so is done, says that it did not; and
-    /// those it was about that were `renamed`.
+    /// told whether the call that said so is done and still does, says that it
+    /// did not; and those it was about that were `renamed`.
     fn files(
         &self,
         made: impl Fn(&str, bool) -> bool,
@@ -134,7 +148,7 @@ impl Turn {
         for call in &self.calls {
             let edited = call.said.last().into_iter().flatten();
             let edited = edited.map(|edit| &edit.path);
-            let edited = edited.filter(|name| made(name, call.done));
+            let edited = edited.filter(|name| made(name, call.done && call.stands));
             let from = call.about.iter().filter(|name| renamed(name));
             for name in edited.chain(from) {
                 if !files.contains(name) {
@@ -145,169 +159,115 @@ impl Turn {
         files
     }
 
-    /// Keeps a tool call's report. Returns the call as a permission request
-    /// proposed it, where the report says only that it is done: what was
-    /// proposed is then what it changed.
-    pub(super) fn called(&mut self, call: ToolCall<'_>) -> Option<Value> {
-        self.told(call, false)
-    }
-
-    /// Keeps the proposal in a permission request.
-    pub(super) fn proposed(&mut self, call: ToolCall<'_>) {
-        self.told(call, true);
-    }
-
-    /// Keeps `call` as its agent tells of it: a report, or a `proposal`.
-    fn told(&mut self, call: ToolCall<'_>, proposal: bool) -> Option<Value> {
-        // Text either side of a tool is two things said.
-        if !self.said.is_empty() && !self.said.ends_with('\n') {
-            self.said.push('\n');
+    /// Keeps `call`, of `source`, as it now is: one that `begins`, or what a
+    /// request to allow it says it would change. ⚠ One given up said no more
+    /// itself: what it said by then stands.
+    pub(super) fn called(&mut self, source: &Source, call: &Call, begins: bool) {
+        // ⚠ What it prints meanwhile parts nothing that is said around it:
+        // that is drawn with its end.
+        if begins || call.status.is_over() && !call.output().running {
+            self.said.breaks();
         }
-        self.parts.keep(call.fields);
-        self.reported(call, proposal)
-    }
-
-    /// The call `id` is not to be made, or was not: what it said it changes
-    /// is no change, and what was proposed for it is not what it does.
-    pub(super) fn unmade(&mut self, id: &str) {
-        self.calls.retain_mut(|call| {
-            if call.call == id {
-                call.proposed = None;
-            }
-            call.done || call.call != id
-        });
-    }
-
-    /// Keeps the changes to files a tool call reports, or a permission
-    /// request proposes for it. Returns the proposal that a report confirms
-    /// by saying only that the call is done.
-    fn reported(&mut self, call: ToolCall<'_>, proposal: bool) -> Option<Value> {
-        let update = call.fields;
-        let id = call.id().unwrap_or_default();
-        if call.failed() {
-            self.unmade(id);
-            return None;
+        if call.status.is_undone() && !call.is_given_up() {
+            self.unmade(&source.session, &call.id);
+            return;
         }
-        let edits: Vec<Edit> = call
-            .changes()
-            .map(|change| Edit {
-                path: change.path.to_owned(),
-                old: change.old_text.map(str::to_owned),
-                new: change.new_text.unwrap_or_default().to_owned(),
+        // What it asks to make counts until that is refused. One of no file it
+        // names cannot be told from any other.
+        let edits = call.would_make().into_iter().filter_map(|change| {
+            Some(Edit {
+                path: change.path.clone()?,
+                old: change.old_text.clone(),
+                new: change.new_text.clone().unwrap_or_default(),
             })
-            .collect();
-        let about = update.get("locations").and_then(Value::as_array);
-        let about = about.map(|all| all.iter().filter_map(|at| text(at, "path")));
-        let about: Option<Vec<String>> = about.map(|all| all.map(str::to_owned).collect());
+        });
+        let edits: Vec<Edit> = edits.collect();
+        let about = call.locations.iter().map(|at| at.path.clone()).collect();
+        let done = call.status == Status::Completed;
         // The word that a call has begun is of another than one that is done.
-        let begins = call.announced;
-        let its = |call: &&mut Reported| call.call == id && !(begins && call.done);
-        let done = call.status() == Some("completed");
-        // What is null was not said.
-        let content = update.get("content").filter(|said| !said.is_null());
-        // ⚠ Only by its id is a later report known to be of the call proposed.
-        let held = content.filter(|_| proposal && call.id().is_some());
+        let its = |held: &&mut Reported| {
+            held.session == source.session && held.call == call.id && !(begins && held.done)
+        };
         match self.calls.iter_mut().rev().find(its) {
-            Some(call) => {
-                call.done |= done;
-                if proposal {
-                    // What a report has said already is not said only here.
-                    if !edits.is_empty() && call.said.last() != Some(&edits) {
-                        call.proposed = held.cloned();
-                    }
-                } else if content.is_some() {
-                    call.proposed = None;
+            Some(held) => {
+                held.done |= done;
+                held.stands = !edits.is_empty();
+                if held.stands {
+                    held.say(edits, held.done);
                 }
-                if !edits.is_empty() {
-                    call.say(edits, call.done);
-                }
-                call.about = about.unwrap_or_else(|| std::mem::take(&mut call.about));
-                if done && !proposal {
-                    let content = call.proposed.take()?;
-                    return Some(json!({ "toolCallId": id, "content": content }));
-                }
+                held.about = about;
             }
             None if edits.is_empty() => {}
             None => self.calls.push(Reported {
-                call: id.to_owned(),
+                session: Arc::clone(&source.session),
+                call: call.id.clone(),
                 said: vec![edits],
-                about: about.unwrap_or_default(),
+                stands: true,
+                about,
                 done,
-                proposed: held.cloned(),
             }),
         }
-        None
     }
 
-    /// Keeps what `update` adds to the turn's record: its text, and the
-    /// files a change names. Returns what [`Turn::called`] does, of a call.
-    pub(super) fn heard(
-        &mut self,
-        event: Option<AgentEvent<'_>>,
-        update: &Value,
-        cwd: &Path,
-    ) -> Option<Value> {
-        self.begun = true;
+    /// The call `id` of `session` is not to be made, or was not: what it said
+    /// it changes is no change.
+    pub(super) fn unmade(&mut self, session: &str, id: &str) {
+        let its = |held: &Reported| *held.session == *session && held.call == id;
+        self.calls.retain(|held| held.done || !its(held));
+    }
+
+    /// Keeps what `event`, of `source`, adds to the turn's record: what its
+    /// `own` agent says, not one that this has started, and the files that
+    /// either says it changes.
+    pub(super) fn heard(&mut self, source: &Source, event: &AgentEvent, own: bool) {
         match event {
-            Some(AgentEvent::Text(message)) => {
-                let open = !self.said.is_empty() && !self.said.ends_with('\n');
-                self.parts.keep(update);
-                self.said.push_str(&self.message.hear(message, open));
+            AgentEvent::Text(message) if own => {
+                self.said.hear(message, false);
             }
-            Some(AgentEvent::ToolCall(call)) => {
-                let proposed = self.called(call);
-                for ask in &mut self.asks {
-                    ask.hear(update, cwd);
-                }
-                return proposed;
-            }
-            _ => {
-                self.parts.keep(update);
-                if let Some(work) = &mut self.work {
-                    work.heard(update);
-                }
-            }
+            AgentEvent::ToolCall(ToolCall { begins, call }) => self.called(source, call, *begins),
+            AgentEvent::Agent(started) if started.status.is_over() => self.said.breaks(),
+            _ => {}
         }
-        None
+        if !matches!(event, AgentEvent::Usage(_) | AgentEvent::Background(_)) {
+            self.begun = true;
+        }
+        // ⚠ Only what is kept as its answer says that it answers: a call can
+        // be of work it has going beside its turns, and an agent it started
+        // speaks for itself.
+        if own
+            && matches!(event, AgentEvent::Text(_))
+            && let Some(work) = &mut self.work
+        {
+            work.says();
+        }
+    }
+
+    /// Counts `tokens`, which a model call of its agent's, or of one that this
+    /// has started, has used meanwhile.
+    pub(super) fn uses(&mut self, tokens: Tokens) {
+        self.used.get_or_insert_default().add(tokens);
+    }
+
+    /// Takes `update`, of its agent's own session: which of the person's
+    /// messages it says it is on. ⚠ It is no word that the agent has begun on
+    /// this one. Only what was read of an update, and is part of this turn,
+    /// says so: one of a kind this chat does not know, or that nobody can
+    /// read, may be about anything, and would hide a session that is gone.
+    pub(super) fn updated(&mut self, update: &Value) {
+        if let Some(work) = &mut self.work {
+            work.heard(update);
+        }
+    }
+
+    /// Whether its agent has the message: by its answer, where that says so
+    /// and no more, else by having begun on it.
+    fn received(&self) -> bool {
+        self.work.as_ref().map_or(self.begun, Work::received)
     }
 
     /// When an answer could first have been typed, even before a change.
     fn first_asked(&self) -> Option<Instant> {
         self.asks.front()?.first_shown()
-    }
-
-    /// Takes `line` as the answer to the request shown, or says why it is
-    /// none. ⚠ Never to one not yet shown: the chat shows the next that waits.
-    pub(super) fn answer(
-        &mut self,
-        agent: &mut Process,
-        screen: &mut Screen<'_, '_>,
-        line: &str,
-    ) -> Result<()> {
-        let Some((option, _, kind)) = self.asks.front().and_then(|ask| ask.chosen(line)) else {
-            return screen.aside("(answer with one of the numbers)");
-        };
-        let outcome = json!({ "outcome": "selected", "optionId": option });
-        let refused = kind.starts_with("reject");
-        if let Some(ask) = self.asks.pop_front() {
-            agent.respond(&ask.id, json!({ "outcome": outcome }));
-            if refused {
-                self.unmade(ask.call.id());
-            }
-        }
-        screen.settle()
-    }
-
-    pub(super) fn refuse_all(
-        &mut self,
-        agent: &mut Process,
-        screen: &mut Screen<'_, '_>,
-    ) -> Result<()> {
-        for ask in std::mem::take(&mut self.asks) {
-            agent.respond(&ask.id, CANCELLED.clone());
-            self.unmade(ask.call.id());
-        }
-        screen.settle()
     }
 }
 
@@ -322,11 +282,15 @@ impl Chat<'_> {
     ) -> Result<Option<Turn>> {
         let handoff = delivery.journaled;
         let seat = self.seat(slot)?;
+        if !self.review_ready(seat) {
+            screen.aside("(nothing was sent. The provider no longer confirms review mode.)")?;
+            return self.declined(screen, slot, handoff);
+        }
         let (id, title, signed, session, stood) = (
             seat.id.clone(),
             seat.title.clone(),
             seat.signed(),
-            seat.session.id().to_owned(),
+            seat.session.id().to_string(),
             seat.standing.clone(),
         );
         if handoff {
@@ -361,6 +325,7 @@ impl Chat<'_> {
         // are counted from that snapshot.
         let seen = self.files.quiet();
         let row = json!({ "by": "developer", "to": id, "text": delivery.message });
+        let (row, kept) = self.record.with_kept(row, &delivery.message, true);
         let row = with(row, "snapshot", seen);
         let row = with(row, "notes", self.files.noted(seen));
         let row = with(row, "began", seen.map(|_| millis()));
@@ -370,7 +335,17 @@ impl Chat<'_> {
             to: title,
             text: delivery.message,
         };
+        // ⚠ Sent once more, it is kept from whom it was: that is written first,
+        // so that nothing cut short leaves it open to them.
+        let as_before = delivery
+            .again
+            .and_then(|of| self.kept_as(index + 1, of + 1));
         self.record.push(entry, row);
+        let messages = self.record.entries.iter();
+        let messages = messages.filter(|entry| matches!(entry, Entry::Developer { .. }));
+        let number = messages.count();
+        let source = self.source(slot, Arc::from(session.as_str()), Some(number))?;
+        screen.begin_turn(&source);
         let seat = self.seat_mut(slot)?;
         let request = seat.agent.request(
             "session/prompt",
@@ -378,14 +353,19 @@ impl Chat<'_> {
         );
         if let Some(through) = delivery.context_through {
             seat.standing.trusted = true;
-            seat.standing.seen.caught_up(through);
+            seat.standing.seen.caught_up(through, delivery.held_back);
         }
         seat.standing.seen.spoke(index);
-        let work = seat.session.turn();
+        (seat.stop_owed, seat.had_turn) = (false, true);
+        let work = seat.session.turn(number);
         let title = seat.title.clone();
         if let Some(line) = notice {
             screen.note(&line)?;
         }
+        if let Some(line) = as_before {
+            screen.aside(&line)?;
+        }
+        self.tell_kept(screen, &kept)?;
         if delivery.context_through.is_none() {
             screen.note(&format!(
                 "(a command of {title}'s own goes alone: what {title} missed goes with your \
@@ -394,32 +374,42 @@ impl Chat<'_> {
         }
         Ok(Some(Turn {
             slot,
+            number,
             request,
             work,
             entry: index,
-            stood: delivery.hand_over.map(|_| stood),
+            stood,
+            caught_up: delivery.hand_over.is_some(),
             pending_handoff: handoff,
             begun: false,
             cancelling: false,
             undrawn: false,
             asks: VecDeque::new(),
-            said: String::new(),
-            message: Message::default(),
+            said: Messages::default(),
             calls: Vec::new(),
-            parts: Parts::default(),
             used: None,
+            in_all: None,
         }))
     }
 
+    /// Has `turn` stopped as the person asks for that, which is said.
+    pub(super) fn stops(&mut self, screen: &mut Screen<'_, '_>, turn: &mut Turn) -> Result<()> {
+        self.cancel(screen, turn)?;
+        screen.note("(stopping this turn; interrupt again to end the chat)")
+    }
+
     /// Tells its agent to stop `turn`, refusing what it has asked: the turn
-    /// ends when the agent says it has.
+    /// ends when the agent says it has. By the protocol its calls that are not
+    /// over are given up at once.
     pub(super) fn cancel(&mut self, screen: &mut Screen<'_, '_>, turn: &mut Turn) -> Result<()> {
         turn.cancelling = true;
         self.gone = turn.first_asked().or(self.gone);
-        let session = self.seat(turn.slot)?.session.id().to_owned();
-        let agent = self.agent(turn.slot)?;
-        agent.notify("session/cancel", json!({ "sessionId": session }));
-        turn.refuse_all(agent, screen)
+        let seat = self.seat_mut(turn.slot)?;
+        seat.stop();
+        let given_up = seat.session.settle(Left::Stopped);
+        let refused = self.refuse_all(screen, turn);
+        self.reports(turn.slot, given_up)?;
+        refused
     }
 
     /// Ends `turn` as the chat ends, for `why`. ⚠ Every agent is stopped
@@ -433,6 +423,7 @@ impl Chat<'_> {
     ) -> Result<()> {
         turn.undrawn = why == ENDED;
         Process::stop_all(self.seats.iter_mut().map(|seat| &mut seat.agent));
+        self.gone(turn.slot)?;
         self.over(screen, turn, Err(RpcError::unanswered(why)))
     }
 
@@ -446,7 +437,14 @@ impl Chat<'_> {
         result: Result<Value, RpcError>,
     ) -> Result<Option<Turn>> {
         let Some(work) = &mut turn.work else {
-            self.over(screen, turn, result)?;
+            let ended = result.and_then(|answer| {
+                turn.in_all = Tokens::read(&answer["usage"]);
+                // ⚠ The protocol has an agent say how a turn ended: without
+                // that nothing says it took the message.
+                let said = text(&answer, "stopReason").map(Stop::read);
+                said.ok_or_else(|| RpcError::unanswered("the agent did not say how it ended"))
+            });
+            self.over(screen, turn, ended)?;
             return Ok(None);
         };
         let received = work.answered(result);
@@ -469,58 +467,88 @@ impl Chat<'_> {
         screen: &mut Screen<'_, '_>,
         turn: &mut Option<Turn>,
     ) -> Result<()> {
-        let Some(active) = turn.as_mut() else {
-            return Ok(());
-        };
-        let busy = self.seat(active.slot)?.session.busy();
-        let work = active.work.as_ref();
-        let Some((ended, sure)) = work.and_then(|work| work.over(busy, active.cancelling)) else {
-            return Ok(());
-        };
-        if !sure && self.begins(active) {
-            return Ok(());
-        }
-        match turn.take() {
-            Some(over) => self.over(screen, over, ended),
-            None => Ok(()),
+        loop {
+            let Some(active) = turn.as_mut() else {
+                return Ok(());
+            };
+            let busy = self.seat(active.slot)?.session.busy();
+            let work = active.work.as_ref();
+            let over = work.and_then(|work| work.over(busy, active.cancelling));
+            let Some((ended, sure)) = over else {
+                return Ok(());
+            };
+            if !sure {
+                match self.begins(screen, active)? {
+                    Waited::Begins => return Ok(()),
+                    // How it ends is another by that.
+                    Waited::Stopped => continue,
+                    Waited::Rests => {}
+                }
+            }
+            // ⚠ Told to stop while it rested, it had nothing to stop: where it
+            // goes to work on that message once the turn is over, it is told
+            // again.
+            let owed = !sure && active.cancelling;
+            self.seat_mut(active.slot)?.stop_owed = owed;
+            return match turn.take() {
+                Some(over) => self.over(screen, over, ended),
+                None => Ok(()),
+            };
         }
     }
 
-    /// Whether the agent of `turn` goes to work within a moment. What comes
-    /// by then is taken after, in its turn.
-    fn begins(&mut self, turn: &mut Turn) -> bool {
-        let until = Instant::now() + BEGINS;
+    /// Waits a moment for the agent of `turn` to go to work, or to say where
+    /// the message stands that it is yet to work on: what comes by then is
+    /// taken after, in its turn. ⚠ Pressed to stop meanwhile, or typing the
+    /// word for that, the person stops this turn like any other: its agent
+    /// may be about to begin, and is told. Kept for after, the word would
+    /// find the turn over, and be about something else.
+    fn begins(&mut self, screen: &mut Screen<'_, '_>, turn: &mut Turn) -> Result<Waited> {
+        let silent = turn.work.as_ref().is_some_and(Work::silent) && !turn.cancelling;
+        let until = Instant::now() + if silent { SILENT } else { BEGINS };
+        let stops_it = |event: &Event| match event {
+            Event::Interrupt => true,
+            Event::Typed(line, _) => stops(line),
+            _ => false,
+        };
         let mut heard = 0;
         loop {
             while let Some(event) = self.deferred.get(heard) {
                 match event {
-                    Event::Agent(slot, Incoming::Closed) if *slot == turn.slot => return false,
+                    Event::Agent(slot, Incoming::Closed) if *slot == turn.slot => {
+                        return Ok(Waited::Rests);
+                    }
                     Event::Agent(slot, Incoming::Notification { method, params })
-                        if *slot == turn.slot
-                            && method == UPDATE
-                            && self
-                                .seat(*slot)
-                                .is_ok_and(|seat| seat.session.is_its(params))
-                            && went_to_work(&params["update"]) =>
+                        if *slot == turn.slot && method == UPDATE && self.goes_on(turn, params) =>
                     {
-                        return true;
+                        return Ok(Waited::Begins);
                     }
-                    // It was pressed to stop this turn, which is as good as over.
-                    Event::Interrupt if !turn.cancelling => {
-                        turn.cancelling = true;
+                    event if !turn.cancelling && stops_it(event) => {
                         self.deferred.remove(heard);
-                        return false;
+                        self.stops(screen, turn)?;
+                        return Ok(Waited::Stopped);
                     }
-                    Event::Interrupt => return false,
+                    // Pressed again, it is to end the chat.
+                    Event::Interrupt => return Ok(Waited::Rests),
                     _ => heard += 1,
                 }
             }
             let left = until.saturating_duration_since(Instant::now());
             match self.events.recv_timeout(left) {
                 Ok(event) => self.deferred.push_back(event),
-                Err(_) => return false,
+                Err(_) => return Ok(Waited::Rests),
             }
         }
+    }
+
+    /// Whether `params`, of an update of the agent of `turn`, say that the
+    /// turn goes on: its own session went to work, or tells where the message
+    /// stands.
+    fn goes_on(&self, turn: &Turn, params: &Value) -> bool {
+        let own = |seat: &Seat| seat.session.is_its(params);
+        let update = &params["update"];
+        let places = || turn.work.as_ref().is_some_and(|work| work.places(update));
+        self.seat(turn.slot).is_ok_and(own) && (went_to_work(update) || places())
     }
 
     fn mark_delivery(&mut self, screen: &mut Screen<'_, '_>, stage: Stage) -> Result<()> {
@@ -531,30 +559,24 @@ impl Chat<'_> {
         Ok(())
     }
 
-    /// Ends `turn` with `result`: what its agent answered or said as it came
-    /// to rest, or why there is no such word.
+    /// Ends `turn` with `result`: how its agent said it ended, or why there is
+    /// no such word.
     pub(super) fn over(
         &mut self,
         screen: &mut Screen<'_, '_>,
         mut turn: Turn,
-        mut result: Result<Value, RpcError>,
+        mut result: Result<Stop, RpcError>,
     ) -> Result<()> {
-        let slot = turn.slot;
-        // ⚠ One that has begun found its session.
-        if !turn.begun {
+        let (slot, entry) = (turn.slot, turn.entry);
+        // ⚠ One that has the message found its session: what is not found
+        // after that is something else.
+        if !turn.received() {
             self.heed(slot, &result);
-        }
-        if let Ok(answer) = &result
-            && text(answer, "stopReason").is_none()
-        {
-            // ⚠ The protocol has an agent say how a turn ended: without that
-            // nothing says it took the message.
-            result = Err(RpcError::unanswered("the agent did not say how it ended"));
         }
         let failed = result.is_err();
         if turn.cancelling && result.as_ref().is_err_and(|why| why.code.is_some()) {
             // One that fails on being told to stop has stopped.
-            result = Ok(json!({ "stopReason": "cancelled" }));
+            result = Ok(Stop::Cancelled);
         }
         let unknown = result.as_ref().is_err_and(|why| why.code.is_none());
         if turn.pending_handoff && !unknown {
@@ -567,14 +589,30 @@ impl Chat<'_> {
         }
         let closed = self.close(screen, &mut turn, &result);
         let after = self.snapshot(screen);
-        // ⚠ Kept first, whether all this can be shown or not: the chat may be
-        // ending as its terminal has gone.
-        let files = after.as_ref().ok().and_then(Option::as_deref);
-        let changed = self.ended(&turn, &result, files);
+        let reviewed = self.seat(slot).is_ok_and(|seat| self.reviews(&seat.id));
+        let before = self.files.begun.as_ref();
+        let before = before.and_then(|begun| begun.before.clone());
+        // A snapshot cannot say who changed a file during a review.
+        // Keep those changes separate from the reviewer's undo history.
+        let files = if reviewed {
+            before.as_deref()
+        } else {
+            after.as_ref().ok().and_then(Option::as_deref)
+        };
+        let (changed, kept) = self.ended(&turn, &result, files);
         let used = turn.used;
         self.stood(turn, failed, &result);
-        closed.and(after.map(|_| ()))?;
+        let after = closed.and(after)?;
         self.missed(screen)?;
+        if reviewed && after.is_some() && before != after {
+            let title = self.seat(slot)?.title.clone();
+            screen.note(&format!(
+                "(⚠ files here changed while {title} reviewed them. Check the findings against the current files.)"
+            ))?;
+            self.look_during_review(screen)?;
+        }
+        self.tell_kept(screen, &kept)?;
+        self.shared_again(screen)?;
         if let Some(line) = self.back_after(&result) {
             screen.note(&line)?;
         }
@@ -589,29 +627,29 @@ impl Chat<'_> {
         if let Some(line) = self.turn_used(slot, used, now()) {
             screen.hint(&format!("{line}\n"))?;
         }
-        Ok(())
+        self.at_limit(screen, slot, &result, entry)
     }
 
-    /// Draws the end of `turn`, `result` being what its agent answered: with
-    /// it goes whatever that had asked. All of it is heard, also where it can
-    /// no longer be drawn.
+    /// Draws the end of `turn`, `result` being how that came: with it goes
+    /// whatever that had asked. All of it is heard, also where it can no
+    /// longer be drawn.
     fn close(
         &mut self,
         screen: &mut Screen<'_, '_>,
         turn: &mut Turn,
-        result: &Result<Value, RpcError>,
+        result: &Result<Stop, RpcError>,
     ) -> Result<()> {
-        let seat = self.seat_mut(turn.slot)?;
+        let seat = self.seat(turn.slot)?;
         let keeps_refused = seat.protocol.keeps_refused();
+        let title = seat.title.clone();
         let mut said = Ok(());
         let asked = turn.first_asked();
         if asked.is_some() {
             said = screen.aside(&format!(
-                "(the question above is gone: {}'s turn ended before your answer)",
-                seat.title
+                "(the question above is gone: {title}'s turn ended before your answer)"
             ));
         }
-        let refused = turn.refuse_all(&mut seat.agent, screen);
+        let refused = self.refuse_all(screen, turn);
         // ⚠ Its answer may be on its way: it is no message to any agent.
         self.gone = asked.or(self.gone);
         // What an agent says in its turn comes before the word that it rests.
@@ -620,19 +658,29 @@ impl Chat<'_> {
         } else {
             Ok(())
         };
-        // A late model call still takes precedence over a legacy total.
+        let source = self.source_of(turn)?;
+        // A late model call still takes precedence over what it says in all.
         if turn.used.is_none()
-            && let Ok(answer) = result
-            && let Some(tokens) = Tokens::read(&answer["usage"])
+            && let Some(tokens) = turn.in_all
         {
             turn.used = Some(tokens);
-            (self.report)(turn.slot, AgentEvent::Usage(Usage::Tokens(tokens)));
+            self.report(&source, &AgentEvent::Usage(Usage::Tokens(tokens)));
         }
-        let outcome = result
-            .as_ref()
-            .map(|answer| text(answer, "stopReason").unwrap_or_default());
-        (self.report)(turn.slot, AgentEvent::TurnEnded(outcome));
-        let ended = screen.end_turn(outcome, keeps_refused);
+        let seat = self.seat_mut(turn.slot)?;
+        let given_up = match result {
+            Ok(Stop::Cancelled) => seat.session.settle(Left::Stopped),
+            Ok(_) => Vec::new(),
+            Err(_) => seat.session.settle(Left::Failed),
+        };
+
+        seat.session.rests();
+        let goes_on = seat.session.background();
+        let named = seat.leaves_going();
+        seat.beside.said(&named);
+        seat.beside.lets_be_only(&named);
+        self.reports(turn.slot, given_up)?;
+        self.report(&source, &AgentEvent::TurnEnded(result.clone()));
+        let ended = screen.end_turn(&source, result, keeps_refused, &title, &goes_on, &named);
         said.and(refused).and(heard).and(ended)
     }
 
@@ -671,50 +719,68 @@ impl Chat<'_> {
 
     /// Settles what the agent of `turn`, which has ended with `result` and
     /// whose answer is the last entry recorded, now knows of the chat.
-    fn stood(&mut self, turn: Turn, failed: bool, result: &Result<Value, RpcError>) {
+    fn stood(&mut self, turn: Turn, failed: bool, result: &Result<Stop, RpcError>) {
         let index = self.record.entries.len().saturating_sub(1);
         let Ok(seat) = self.seat_mut(turn.slot) else {
             return;
         };
-        seat.over.messages.extend(turn.parts.messages);
-        seat.over.calls.extend(turn.parts.calls);
-        if let Some(stood) = turn.stood {
-            let received = turn.work.as_ref().map_or(turn.begun, Work::received);
-            if failed && !received {
-                // It took nothing in: all of it goes again, shown first again.
-                seat.standing = stood;
-                return;
-            }
-            if !seat.protocol.keeps_refused() && refused_it(result) {
+        let received = turn.received();
+        let mut before = turn.stood;
+        let refused = matches!(result, Ok(Stop::Refusal));
+        if failed || refused {
+            // ⚠ Whatever is sent again: its session may have all of this, for as
+            // long as there is one.
+            let mut sent = seat.standing.seen.clone();
+            sent.spoke(index);
+            seat.standing.may.add(&sent);
+            before.may.add(&sent);
+        }
+        if turn.caught_up && failed && !received {
+            // It took nothing in: all of it goes again, shown first again.
+            seat.standing = before.clone();
+        } else {
+            if turn.caught_up && refused && !seat.protocol.keeps_refused() {
                 // ⚠ The protocol keeps nothing of a prompt that was refused:
                 // what went with it goes again, without what was refused.
-                seat.standing.seen = stood.seen;
+                seat.standing.seen = before.seen.clone();
                 seat.standing.seen.spoke(turn.entry);
             }
+            seat.standing.seen.spoke(index);
         }
-        seat.standing.seen.spoke(index);
+        // ⚠ Where nothing says what became of the message, a session opened
+        // again is told of it once more: better twice than never.
+        let unknown = result.as_ref().is_err_and(|why| why.code.is_none());
+        let standing = if unknown {
+            before
+        } else {
+            seat.standing.clone()
+        };
+        self.keep_session(turn.slot, standing);
     }
 
     /// Records a turn that ended with `result`, signed by its agent, the
     /// files then as the snapshot `after` has them. Returns what it changed
-    /// in them, in a line, when it changed any.
+    /// in them, in a line, when it changed any, and what the chat keeps of
+    /// what it said.
     fn ended(
         &mut self,
         turn: &Turn,
-        result: &Result<Value, RpcError>,
+        result: &Result<Stop, RpcError>,
         after: Option<&str>,
-    ) -> Option<String> {
+    ) -> (Option<String>, Found) {
         let Ok(seat) = self.seat(turn.slot) else {
-            return None;
+            return (None, Found::default());
         };
         let (id, signed) = (seat.id.clone(), seat.signed());
+        // None where its agent did not say.
         let stopped = match result {
-            Ok(answer) => text(answer, "stopReason").unwrap_or_default().to_owned(),
-            Err(refusal) => format!("error: {}", refusal.message),
+            Ok(stop) => stop.name().map(str::to_owned),
+            Err(refusal) => Some(format!("error: {}", refusal.message)),
         };
+        let said = turn.said.text();
         let calls = turn.calls.iter();
-        let said = calls.map(|call| (call.said.as_slice(), call.about.as_slice()));
-        let account = self.files.accounted(said, after);
+        let edits = calls.map(|call| (call.said.as_slice(), call.about.as_slice()));
+        let account = self.files.accounted(edits, after);
         let files = turn.files(
             |name, done| match &account {
                 Some(account) => account.made(&self.files.cwd, name, done),
@@ -736,7 +802,7 @@ impl Chat<'_> {
                 .collect()
         });
         let mut row = json!({
-            "by": id, "signed": signed, "text": turn.said, "files": files, "stopped": stopped,
+            "by": id, "signed": signed, "text": said, "files": files, "stopped": stopped,
         });
         if result.is_err()
             && let Some(slot) = self.before
@@ -766,23 +832,24 @@ impl Chat<'_> {
                 .collect::<Vec<_>>()
         });
         let row = with(row, "unsaid", others);
+        let (row, kept) = self.record.with_kept(row, &said, false);
         let changed = self.files.heed(&row);
         self.record.push(
             Entry::Agent {
                 by: signed.clone(),
-                text: told(&turn.said, &stopped),
-                silent: turn.said.trim().is_empty(),
+                text: told(&said, stopped.as_deref()),
+                silent: said.trim().is_empty(),
                 files,
                 unsaid,
             },
             row,
         );
-        changed.then(|| self.last_changed()).flatten()
+        (changed.then(|| self.last_changed()).flatten(), kept)
     }
 
     /// The line saying the chat went back to the agent before, when the turn
     /// that ended was a newly joined agent's first and failed.
-    fn back_after(&mut self, result: &Result<Value, RpcError>) -> Option<String> {
+    fn back_after(&mut self, result: &Result<Stop, RpcError>) -> Option<String> {
         let before = self.before.take()?;
         if result.is_ok() {
             return None;
@@ -796,9 +863,4 @@ impl Chat<'_> {
             self.working()
         ))
     }
-}
-
-/// Whether a turn ended with its agent refusing what it was asked.
-fn refused_it(result: &Result<Value, RpcError>) -> bool {
-    matches!(result, Ok(answer) if text(answer, "stopReason") == Some("refusal"))
 }

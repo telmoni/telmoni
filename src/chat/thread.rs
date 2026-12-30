@@ -1,0 +1,832 @@
+//! The chat's messages by their numbers: listed, shown, pinned, noted and
+//! left out of what an agent is told.
+
+use std::collections::BTreeSet;
+
+use anyhow::Result;
+use serde_json::{Value, json};
+
+use super::Chat;
+use super::changes::{quoted, some};
+use super::notes::{About, Asks, Deed, Found, Kept, Note, Standing, marked, sourced};
+use super::record::{Entry, Record, Told};
+use super::screen::{Screen, lines, plain};
+use crate::text::printable;
+
+/// The most messages listed at once, and how much of each.
+const LISTED: usize = 20;
+const GLIMPSE: usize = 90;
+
+/// The most notes listed that no longer stand.
+const PAST: usize = 10;
+
+/// What is kept from agents, as the person said, in the order they did.
+#[derive(Default)]
+pub(super) struct Hidden {
+    rules: Vec<Rule>,
+}
+
+/// One message kept from one agent, or from all, or no longer kept.
+struct Rule {
+    number: usize,
+    /// The agent's id; none for all of them.
+    agent: Option<String>,
+    hidden: bool,
+}
+
+impl Hidden {
+    /// Takes in a line of the chat's record, as it is written or read again.
+    pub(super) fn heed(&mut self, row: &Value) {
+        for (key, hidden) in [("hide", true), ("show", false)] {
+            let numbers = row.get(key).and_then(Value::as_array);
+            let numbers = numbers.into_iter().flatten().filter_map(Value::as_u64);
+            let agents: Vec<Option<String>> = match row.get("for").and_then(Value::as_array) {
+                Some(ids) => ids
+                    .iter()
+                    .filter_map(|id| Some(Some(id.as_str()?.to_owned())))
+                    .collect(),
+                None => vec![None],
+            };
+            for number in numbers.filter_map(|number| usize::try_from(number).ok()) {
+                self.rules.extend(agents.iter().map(|agent| Rule {
+                    number,
+                    agent: agent.clone(),
+                    hidden,
+                }));
+            }
+        }
+    }
+
+    /// Whether the message `number` is kept from the agent `id`: as was last
+    /// said of the two, or of it and every agent.
+    pub(super) fn from(&self, number: usize, id: &str) -> bool {
+        let of = |rule: &&Rule| {
+            rule.number == number && rule.agent.as_deref().is_none_or(|agent| agent == id)
+        };
+        self.rules.iter().rfind(of).is_some_and(|rule| rule.hidden)
+    }
+
+    /// The rows that say of the message `number` what was said of the one `of`.
+    fn as_was(&self, number: usize, of: usize) -> Vec<Value> {
+        let said = self.rules.iter().filter(|rule| rule.number == of);
+        let rows = said.map(|rule| {
+            let key = if rule.hidden { "hide" } else { "show" };
+            json!({ key: [number], "for": rule.agent.as_ref().map(|id| [id]) })
+        });
+        rows.collect()
+    }
+
+    /// The messages that anything was said of, by their numbers.
+    fn numbers(&self) -> BTreeSet<usize> {
+        self.rules.iter().map(|rule| rule.number).collect()
+    }
+
+    /// The agents that have been kept from the message `number`, or let have
+    /// it again, by their ids: none among them stands for all.
+    fn named(&self, number: usize) -> impl Iterator<Item = Option<&str>> {
+        let of = self.rules.iter().filter(move |rule| rule.number == number);
+        of.map(|rule| rule.agent.as_deref())
+    }
+}
+
+impl Record {
+    /// Whether the agent `id` is not to be told the message `number`: because
+    /// that is kept from it, or is only word of a note that came from one that
+    /// is.
+    pub(super) fn hides(&self, number: usize, id: &str) -> bool {
+        let told = number.checked_sub(1).and_then(|at| self.entries.get(at));
+        let of_note = || {
+            let mut notes = self.notes.all().iter().filter(|note| note.kept == number);
+            matches!(told, Some(Entry::Told(_))) && notes.any(|note| self.withholds(note, id))
+        };
+        self.hidden.from(number, id) || of_note()
+    }
+
+    /// Whether the agent `id` is not to be told of `note`: it was kept by a
+    /// message, or came from one, that is kept from it.
+    pub(super) fn withholds(&self, note: &Note, id: &str) -> bool {
+        let of = [Some(note.kept), note.from].into_iter().flatten();
+        let mut of = of.filter(|number| self.hidden.from(*number, id));
+        of.next().is_some()
+    }
+
+    /// The line of `told` as the agent `id` may read it, with the names of its
+    /// files or, `unnamed`, without. ⚠ It names a turn by what was asked for
+    /// it: a message kept from that agent is named by its number instead.
+    pub(super) fn told_to(&self, id: &str, told: &Told, unnamed: bool) -> String {
+        let line = if unnamed { &told.unnamed } else { &told.line };
+        // One written before a line said which message it quotes may quote any.
+        let of = match told.asked {
+            Some(number) => [number].into(),
+            None => self.hidden.numbers(),
+        };
+        let mut line = line.clone();
+        for number in of {
+            let said = number.checked_sub(1).and_then(|at| self.entries.get(at));
+            if let Some(Entry::Developer { text, .. }) = said
+                && self.hidden.from(number, id)
+            {
+                let kept = format!("#{number}, which is kept from you");
+                line = line.replacen(&quoted(text), &kept, 1);
+            }
+        }
+        line
+    }
+
+    /// Whether `knows`, of a session, is true of a message that its agent `id`
+    /// is not to have.
+    pub(super) fn has_hidden(&self, id: &str, knows: impl Fn(usize) -> bool) -> bool {
+        let mut known = (0..self.entries.len()).filter(|&at| knows(at));
+        known.any(|at| self.hides(at + 1, id))
+    }
+
+    /// The number of the last thing said: none before there is one.
+    fn last_said(&self) -> Option<usize> {
+        let said = |entry: &Entry| !matches!(entry, Entry::Told(_));
+        self.entries.iter().rposition(said).map(|at| at + 1)
+    }
+}
+
+/// What a line that follows `/exclude` or `/include` names: messages, each by
+/// its number, and agents. None where a word of it is neither.
+fn numbers(rest: &str) -> (Vec<(usize, usize)>, Vec<&str>) {
+    let (mut found, mut names) = (Vec::new(), Vec::new());
+    let words = rest.split(|c: char| c.is_whitespace() || c == ',');
+    for word in words.filter(|word| !word.is_empty()) {
+        let bare = |word: &str| word.trim_start_matches('#').parse::<usize>().ok();
+        let range = word
+            .split_once('-')
+            .and_then(|(a, b)| Some((bare(a)?, bare(b)?)));
+        match range.or_else(|| bare(word).map(|one| (one, one))) {
+            Some(range) => found.push(range),
+            None if !["from", "for", "to"].contains(&word) => names.push(word),
+            None => {}
+        }
+    }
+    (found, names)
+}
+
+/// `numbers`, sorted, as a line names messages by them: `#3, #5 and #6`.
+fn listed(numbers: &BTreeSet<usize>) -> String {
+    let named = numbers.iter().map(|number| format!("#{number}"));
+    listing(&named.collect::<Vec<_>>())
+}
+
+/// `all` in a line: `3, 5 and 6`.
+fn listing<T: std::fmt::Display>(all: &[T]) -> String {
+    let named: Vec<String> = all.iter().map(T::to_string).collect();
+    match named.split_last() {
+        Some((last, before)) if !before.is_empty() => {
+            format!("{} and {last}", before.join(", "))
+        }
+        _ => named.concat(),
+    }
+}
+
+impl Chat<'_> {
+    /// Shows the chat's last messages by their numbers, all of them, or the
+    /// one that `rest` gives the number of.
+    pub(super) fn thread(&self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+        let all = &self.record.entries;
+        let rest = rest.trim();
+        if let Ok(number) = rest.trim_start_matches('#').parse::<usize>() {
+            let Some(entry) = number.checked_sub(1).and_then(|at| all.get(at)) else {
+                return self.no_message(screen, number);
+            };
+            let (heading, text) = match entry {
+                Entry::Developer { to, text } => (format!("#{number}, you to {to}:"), text),
+                Entry::Agent { by, text, .. } => (format!("#{number}, {by}:"), text),
+                Entry::Told(told) => (format!("#{number}:"), &told.line),
+            };
+            return screen.shown(&heading, text);
+        }
+        if !matches!(rest, "" | "all") {
+            return screen.aside(
+                "(/thread lists the last messages, /thread all every one, and /thread <number> \
+                 shows one whole)",
+            );
+        }
+        if all.is_empty() {
+            return screen.aside("(nothing has been said in this chat yet)");
+        }
+        let from = match rest {
+            "all" => 0,
+            _ => all.len().saturating_sub(LISTED),
+        };
+        let mut rows = Vec::new();
+        if from > 0 {
+            rows.push(plain(&format!(
+                "({} before these: /thread all lists every one)",
+                some(from, "message")
+            )));
+        }
+        for (at, entry) in all.iter().enumerate().skip(from) {
+            let number = at + 1;
+            let mut row = format!("#{number} {}: {}", entry.who(), glimpse(entry.text()));
+            let marks: Vec<String> = [self.pinned(number), self.kept_from(number)]
+                .into_iter()
+                .flatten()
+                .collect();
+            if !marks.is_empty() {
+                row.push_str(&format!(" ({})", marks.join("; ")));
+            }
+            rows.push(plain(&row));
+        }
+        screen.listed(&rows)
+    }
+
+    fn no_message(&self, screen: &mut Screen<'_, '_>, number: usize) -> Result<()> {
+        screen.aside(&format!(
+            "(no message #{number} here: /thread lists them; nothing was changed)"
+        ))
+    }
+
+    /// What is said of the message `number` where it is pinned.
+    fn pinned(&self, number: usize) -> Option<String> {
+        let mut notes = self.record.notes.all().iter();
+        let pinned =
+            notes.any(|note| note.stands() && note.is_message() && note.from == Some(number));
+        pinned.then(|| "pinned".to_owned())
+    }
+
+    /// Whom the message `number` is kept from, by their names.
+    fn kept_from(&self, number: usize) -> Option<String> {
+        let named: BTreeSet<Option<&str>> = self.record.hidden.named(number).collect();
+        // By an id no agent has, whether it is kept from any there is.
+        let all = self.record.hidden.from(number, "");
+        let mut others: Vec<String> = named
+            .into_iter()
+            .flatten()
+            .filter(|id| self.record.hidden.from(number, id) != all)
+            .map(|id| self.title_of(id))
+            .collect();
+        others.sort();
+        match (all, others.is_empty()) {
+            (true, true) => Some("kept from every agent".to_owned()),
+            (true, false) => Some(format!("kept from every agent but {}", others.join(", "))),
+            (false, true) => None,
+            (false, false) => Some(format!("kept from {}", others.join(", "))),
+        }
+    }
+
+    /// Does what `/note` with `rest` asks for.
+    pub(super) fn note(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+        match Asks::read(rest) {
+            Asks::List => self.list_notes(screen),
+            Asks::New(about, text) => {
+                let (text, from) = sourced(text);
+                self.keep(screen, about, text, from, None)
+            }
+            Asks::Correct(id, text) => {
+                let Some(note) = self.standing_note(screen, id)? else {
+                    return Ok(());
+                };
+                let (about, (text, from)) = (note.about, sourced(text));
+                self.keep(screen, about, text, from, Some(id))
+            }
+            Asks::Mark(id, deed) => self.mark(screen, id, deed),
+            Asks::Unclear => screen.aside(
+                "(/note lists what the chat keeps. /note decision: TEXT keeps one; so do \
+                 objective, constraint, rejected, question and todo. /note 3: TEXT corrects the \
+                 third, and /note 3 done, drop or keep marks it)",
+            ),
+        }
+    }
+
+    /// The note `id`, where it still stands: else why nothing is done is said.
+    fn standing_note(&self, screen: &mut Screen<'_, '_>, id: usize) -> Result<Option<&Note>> {
+        let why = match self.record.notes.get(id) {
+            Some(note) if note.stands() => return Ok(Some(note)),
+            Some(Note {
+                standing: Standing::Replaced(by),
+                ..
+            }) => format!("note {by} took the place of note {id}"),
+            Some(_) => format!("note {id} no longer stands"),
+            None => format!("there is no note {id}"),
+        };
+        screen.aside(&format!("({why}: /note lists them; nothing was changed)"))?;
+        Ok(None)
+    }
+
+    /// Keeps `text` as what it is `about`, from the message `from` or the last
+    /// one, in the place of the note `replaces`. ⚠ Each agent hears of it by
+    /// the line this adds to the chat, so nothing of an earlier note is in it:
+    /// that may have come from a message kept from one of them.
+    fn keep(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        about: About,
+        text: &str,
+        from: Option<usize>,
+        replaces: Option<usize>,
+    ) -> Result<()> {
+        let count = self.record.entries.len();
+        if let Some(number) = from.filter(|number| !(1..=count).contains(number)) {
+            return self.no_message(screen, number);
+        }
+        let whole = about == About::Pinned && text.is_empty();
+        // What an agent said becomes theirs as they say it too.
+        if replaces.is_none()
+            && let Some(note) = self.record.notes.like(about, text)
+        {
+            return match note.by {
+                Some(_) => self.mark(screen, note.id, Deed::Keep),
+                None => screen.aside(&format!("(note {} says that already)", note.id)),
+            };
+        }
+        // ⚠ Only guessed at, the message is no reason to keep this from any.
+        let open = |number: &usize| self.kept_from(*number).is_none();
+        let from = from.or_else(|| self.record.last_said().filter(open));
+        let id = self.record.notes.next();
+        let what = match (whole, from) {
+            (true, Some(from)) => format!("pinned #{from}, whole"),
+            _ => format!("keeps {} {}", article(about.one()), about.one()),
+        };
+        let mut line = format!("The developer {what} (note {id}");
+        if let Some(from) = from.filter(|_| !whole) {
+            line.push_str(&format!(", from #{from}"));
+        }
+        if let Some(replaced) = replaces {
+            line.push_str(&format!(", in the place of note {replaced}"));
+        }
+        line.push(')');
+        if !whole {
+            line.push_str(&format!(": {}", printable(text)));
+        }
+        let kept = Kept {
+            id,
+            about,
+            text: printable(text),
+            from,
+            replaces,
+        };
+        self.tell_all(screen, line.clone(), "note", json!(kept))?;
+        let hidden = from.and_then(|number| Some((number, self.kept_from(number)?)));
+        let goes = match hidden {
+            Some((number, whom)) => format!("it is {whom}, as #{number} is"),
+            None => GOES.to_owned(),
+        };
+        screen.aside(&format!("({}; {goes})", yours(&line)))?;
+        self.shared_again(screen)
+    }
+
+    /// Marks the note `id` as the person says.
+    fn mark(&mut self, screen: &mut Screen<'_, '_>, id: usize, deed: Deed) -> Result<()> {
+        let Some(note) = self.standing_note(screen, id)? else {
+            return Ok(());
+        };
+        let one = note.about.one();
+        if deed == Deed::Keep && note.by.is_none() {
+            return screen.aside(&format!("(note {id} is yours already)"));
+        }
+        let message = note.from.filter(|_| note.is_message());
+        let line = match deed {
+            // ⚠ What it says stands or not as it did before it was pinned.
+            Deed::Drop if let Some(number) = message => {
+                format!("The developer unpinned #{number}")
+            }
+            Deed::Done => format!(
+                "The developer marked note {id}, {} {one}, done",
+                article(one)
+            ),
+            Deed::Drop => format!(
+                "The developer took note {id}, {} {one}, off: it no longer stands",
+                article(one)
+            ),
+            Deed::Keep => format!("The developer confirmed note {id}, {} {one}", article(one)),
+        };
+        self.tell_all(screen, line.clone(), "marked", marked(id, deed))?;
+        screen.aside(&format!("({}; {GOES})", yours(&line)))?;
+        self.shared_again(screen)
+    }
+
+    /// Adds `line` to the chat, as something each agent is told once, with
+    /// what it changes in the notes under `key`.
+    pub(super) fn tell_all(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        line: String,
+        key: &str,
+        change: Value,
+    ) -> Result<()> {
+        let mut row = json!({ "told": line, "unnamed": line });
+        row[key] = change;
+        let told = Told {
+            unnamed: line.clone(),
+            line,
+            names: BTreeSet::new(),
+            asked: None,
+        };
+        self.record.push(Entry::Told(told), row);
+        self.lasts(screen)
+    }
+
+    /// Keeps what the agent in `slot` said since its last turn ended, where
+    /// it said anything: once, as something each other agent is told. ⚠ An
+    /// answer can come once its turn is over, and was drawn: no turn holds
+    /// it, and the next agent would not know of it. Whether there was any.
+    pub(super) fn keeps_late(&mut self, slot: usize) -> Result<bool> {
+        let seat = self.seat_mut(slot)?;
+        let said = std::mem::take(&mut seat.said_late).text();
+        if said.trim().is_empty() {
+            return Ok(false);
+        }
+        let line = format!(
+            "{} said this after its turn had ended:\n{}",
+            seat.signed(),
+            said.trim_end()
+        );
+        let row = json!({ "told": line, "unnamed": line, "late": seat.id });
+        let told = Told {
+            unnamed: line.clone(),
+            line,
+            names: BTreeSet::new(),
+            asked: None,
+        };
+        // Its own words: it is not told them again.
+        let index = self.record.entries.len();
+        self.record.push(Entry::Told(told), row);
+        self.seat_mut(slot)?.standing.seen.spoke(index);
+        Ok(true)
+    }
+
+    /// [`Self::keeps_late`] for every agent, before anything is sent to one.
+    pub(super) fn keeps_all_late(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+        let slots: Vec<usize> = self.seats.iter().map(|seat| seat.slot).collect();
+        let mut any = false;
+        for slot in slots {
+            any |= self.keeps_late(slot)?;
+        }
+        if any { self.lasts(screen) } else { Ok(()) }
+    }
+
+    /// Has what the person was just told is kept outlast the computer: said
+    /// where it cannot.
+    fn lasts(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+        match self.record.synced() {
+            Ok(()) => Ok(()),
+            Err(why) => screen.aside(&format!(
+                "(⚠ that may be lost once this chat ends: {})",
+                printable(&format!("{why:#}"))
+            )),
+        }
+    }
+
+    /// Keeps the message `number` from whom the one `of` is kept, the same
+    /// sent before; and what is said of that, where it is from any.
+    pub(super) fn kept_as(&mut self, number: usize, of: usize) -> Option<String> {
+        let whom = self.kept_from(of)?;
+        for row in self.record.hidden.as_was(number, of) {
+            self.record.keep(&row);
+        }
+        Some(format!("(#{number} is {whom}, as #{of} is)"))
+    }
+
+    /// Says what the chat keeps of the message that was just recorded, and
+    /// what it does not, though that says so.
+    pub(super) fn tell_kept(&self, screen: &mut Screen<'_, '_>, found: &Found) -> Result<()> {
+        let mut said = Vec::new();
+        if !found.kept.is_empty() {
+            let kept = found.kept.iter();
+            let kept: Vec<String> = kept
+                .map(|one| match one.replaces {
+                    Some(id) => format!("{} {} in the place of {id}", one.about.one(), one.id),
+                    None => format!("{} {}", one.about.one(), one.id),
+                })
+                .collect();
+            said.push(format!("kept from this: {}", kept.join(", ")));
+        }
+        if !found.settled.is_empty() {
+            let done: Vec<String> = found.settled.iter().map(usize::to_string).collect();
+            said.push(format!("done by this: note {}", done.join(", ")));
+        }
+        for id in &found.confirmed {
+            said.push(format!("note {id} is yours now"));
+        }
+        if let Some(first) = found.claimed.first() {
+            let says = match found.claimed.as_slice() {
+                [_] => format!("note {first} is done, which stands"),
+                all => format!("notes {} are done, which stand", listing(all)),
+            };
+            let marks = if found.claimed.len() == 1 {
+                "it"
+            } else {
+                "the first"
+            };
+            said.push(format!(
+                "this says that your {says} until you say so: /note {first} done marks {marks}"
+            ));
+        }
+        for id in &found.again {
+            said.push(format!(
+                "⚠ this says note {id} again, which no longer stands: that stays so"
+            ));
+        }
+        for (id, text) in &found.proposed {
+            said.push(format!(
+                "this would change your note {id}, which stands as it is: /note {id}: {} does so",
+                printable(text)
+            ));
+        }
+        if said.is_empty() {
+            return Ok(());
+        }
+        screen.aside(&format!("({}; /note lists them)", said.join("; ")))
+    }
+
+    /// Lists what the chat keeps: what stands, then what no longer does.
+    fn list_notes(&self, screen: &mut Screen<'_, '_>) -> Result<()> {
+        let notes = &self.record.notes;
+        if notes.all().is_empty() {
+            return screen.aside(
+                "(nothing is kept yet: /note decision: TEXT keeps a decision, and /pin <number> \
+                 a message)",
+            );
+        }
+        let mut rows = Vec::new();
+        for about in About::ALL {
+            let of = notes.all().iter().filter(|note| note.about == about);
+            let mut of = of.filter(|note| note.stands()).peekable();
+            if of.peek().is_some() {
+                rows.push(plain(about.heading()));
+            }
+            rows.extend(of.map(|note| plain(&format!("  {}", self.note_line(note)))));
+        }
+        let mut past: Vec<&Note> = notes.all().iter().filter(|note| !note.stands()).collect();
+        if !past.is_empty() {
+            rows.push(plain("No longer standing"));
+            let left = past.len().saturating_sub(PAST);
+            if left > 0 {
+                rows.push(plain(&format!("  ({} before these)", some(left, "note"))));
+            }
+            for note in past.split_off(left) {
+                let how = match note.standing {
+                    Standing::Replaced(by) => format!("note {by} took its place"),
+                    Standing::Settled(Some(by)) => format!("done by #{by}"),
+                    Standing::Settled(None) => "done".to_owned(),
+                    Standing::Dropped | Standing::Stands => "taken off".to_owned(),
+                };
+                rows.push(plain(&format!("  {} [{how}]", self.note_line(note))));
+            }
+        }
+        screen.listed(&rows)
+    }
+
+    /// A note in a line, as the person is shown it.
+    fn note_line(&self, note: &Note) -> String {
+        let text = match (note.is_message(), note.from) {
+            (true, Some(from)) => {
+                let said = self.record.entries.get(from.saturating_sub(1));
+                let said = match said {
+                    Some(Entry::Developer { text, .. } | Entry::Agent { text, .. }) => text,
+                    Some(Entry::Told(told)) => &told.line,
+                    None => "",
+                };
+                return format!("{}. #{from}, whole: {}", note.id, glimpse(said));
+            }
+            _ => printable(&note.text),
+        };
+        let from = note
+            .from
+            .map_or_else(String::new, |from| format!(" (#{from})"));
+        let by = note.by.as_ref().map_or_else(String::new, |by| {
+            format!(
+                ", said by {}: /note {} keep makes it yours",
+                printable(by),
+                note.id
+            )
+        });
+        let done = note.claim().filter(|_| note.stands());
+        let done = done.map(|(_, done)| format!(" ({done})"));
+        let done = done.unwrap_or_default();
+        format!("{}. {text}{from}{done}{by}", note.id)
+    }
+
+    /// Pins what `rest` says: a message by its number, else that itself.
+    pub(super) fn pin(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return screen.aside(
+                "(/pin <number> has every agent told that message whole, and /pin TEXT an \
+                 instruction)",
+            );
+        }
+        let Ok(number) = rest.trim_start_matches('#').parse::<usize>() else {
+            let (text, from) = sourced(rest);
+            return self.keep(screen, About::Pinned, text, from, None);
+        };
+        if self.pinned(number).is_some() {
+            return screen.aside(&format!("(#{number} is pinned already)"));
+        }
+        self.keep(screen, About::Pinned, "", Some(number), None)
+    }
+
+    /// Takes off the pin that `rest` names: by its message's number, or by its
+    /// own among the notes.
+    pub(super) fn unpin(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+        let rest = rest.trim();
+        let of_message = rest.starts_with('#');
+        let Ok(number) = rest.trim_start_matches('#').parse::<usize>() else {
+            return screen.aside("(/unpin <number> takes off the pin of a message)");
+        };
+        let pins = self.record.notes.all().iter();
+        let mut pins = pins.filter(|note| note.stands() && note.about == About::Pinned);
+        let by_message = |note: &&Note| note.is_message() && note.from == Some(number);
+        let found = pins
+            .clone()
+            .find(by_message)
+            .or_else(|| pins.find(|note| !of_message && note.id == number));
+        match found.map(|note| note.id) {
+            Some(id) => self.mark(screen, id, Deed::Drop),
+            None => screen.aside(&format!(
+                "(nothing pinned by the number {number}: /note lists what is)"
+            )),
+        }
+    }
+
+    /// Keeps the messages that `rest` gives the numbers of from the agents it
+    /// names, or from all, where they are to be left `out`; else lets those
+    /// have them again.
+    pub(super) fn exclude(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        rest: &str,
+        out: bool,
+    ) -> Result<()> {
+        let (ranges, names) = numbers(rest);
+        if ranges.is_empty() {
+            return screen.aside(if out {
+                "(/exclude 3 5-7 @<name> keeps those messages from that agent, and without a name \
+                 from every one: /thread lists them)"
+            } else {
+                "(/include 3 @<name> lets that agent have a message again that was excluded, and \
+                 without a name every one)"
+            });
+        }
+        let count = self.record.entries.len();
+        let wrong = ranges
+            .iter()
+            .find(|(first, last)| *first == 0 || last > &count || first > last);
+        if let Some((first, last)) = wrong {
+            return self.no_message(screen, if *last > count { *last } else { *first });
+        }
+        let numbers: BTreeSet<usize> = ranges.iter().flat_map(|(a, b)| *a..=*b).collect();
+        let mut agents = Vec::new();
+        for name in names {
+            // ⚠ One that is nobody's leaves all of it as it was, which is said.
+            match self.resolve(screen, name.trim_start_matches('/'))? {
+                Some(target) => agents.push((target.id, target.name)),
+                None => return screen.aside("(nothing was changed of what they are told)"),
+            }
+        }
+        let ids = (!agents.is_empty())
+            .then(|| -> Vec<&str> { agents.iter().map(|(id, _)| id.as_str()).collect() });
+        let key = if out { "hide" } else { "show" };
+        let mut row = json!({ "for": ids });
+        row[key] = json!(numbers);
+        self.record.keep(&row);
+        self.lasts(screen)?;
+
+        let whom = match agents.as_slice() {
+            [] => "every agent".to_owned(),
+            some => some
+                .iter()
+                .map(|(_, name)| name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let shown = listed(&numbers);
+        if !out {
+            screen.aside(&format!(
+                "({shown} can go to {whom} again: with your next message, where it was missed)"
+            ))?;
+            return self.shared_again(screen);
+        }
+        let is = if numbers.len() == 1 { "is" } else { "are" };
+        screen.aside(&format!(
+            "({shown} {is} kept from {whom}: out of every hand-over, and out of the copy of the \
+             chat an agent can read)"
+        ))?;
+        let with: Vec<String> = self
+            .record
+            .notes
+            .all()
+            .iter()
+            .filter(|note| note.stands())
+            .filter(|note| {
+                let of = [Some(note.kept), note.from];
+                of.into_iter().flatten().any(|of| numbers.contains(&of))
+            })
+            .map(|note| note.id.to_string())
+            .collect();
+        if !with.is_empty() {
+            screen.aside(&format!(
+                "(what came from there goes with it: note {})",
+                with.join(", ")
+            ))?;
+        }
+        // One that is not here now joins with a new session instead, for as long
+        // as it is kept from that.
+        let here = |id: &String| self.slot_of(id).is_some();
+        let named = |id: &String| agents.is_empty() || agents.iter().any(|(named, _)| named == id);
+        let away: Vec<String> = self.record.sessions.knowing(&numbers);
+        let away: Vec<String> = away
+            .into_iter()
+            .filter(|id| !here(id) && named(id))
+            .collect();
+        for id in away {
+            screen.aside(&format!(
+                "({} had some of that in the session it had here: it gets a new one, without it)",
+                self.title_of(&id)
+            ))?;
+        }
+        // ⚠ What a session was sent, or wrote, is there to stay.
+        for seat in self.seats.iter().filter(|seat| named(&seat.id)) {
+            let any = |of: &dyn Fn(usize) -> bool| numbers.iter().any(|number| of(number - 1));
+            let has = if any(&|at| seat.standing.seen.knows(at)) {
+                "already has"
+            } else if any(&|at| seat.standing.has(at)) {
+                "may have"
+            } else {
+                continue;
+            };
+            screen.aside(&format!(
+                "(⚠ {} {has} some of that in its session here, which cannot be taken back: it gets \
+                 a new one once it is started again)",
+                seat.title
+            ))?;
+        }
+        self.shared_again(screen)
+    }
+}
+
+/// What is said of a change that agents hear of later.
+const GOES: &str = "each agent is told with its next message";
+
+/// `line`, told to agents of the developer, as it is told to them.
+fn yours(line: &str) -> String {
+    let said = line.strip_prefix("The developer ").unwrap_or(line);
+    match said.split_once(' ') {
+        Some(("keeps", rest)) => format!("kept {rest}"),
+        _ => said.to_owned(),
+    }
+}
+
+fn article(word: &str) -> &'static str {
+    if word.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        "an"
+    } else {
+        "a"
+    }
+}
+
+/// How `text` begins, in a line, and how much more there is of it.
+fn glimpse(text: &str) -> String {
+    let text = lines(text);
+    let mut full = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let first = full.next().unwrap_or("(nothing)");
+    let mut shown: String = first.chars().take(GLIMPSE).collect();
+    if first.chars().nth(GLIMPSE).is_some() {
+        shown.push('…');
+    }
+    match full.count() {
+        0 => shown,
+        more => format!("{shown} (and {})", some(more, "more line")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What was said last of a message and an agent holds, whether it was said
+    /// of that one or of all.
+    #[test]
+    fn a_message_is_kept_from_whom_it_was_last_said_to_be() {
+        let mut hidden = Hidden::default();
+        hidden.heed(&json!({ "hide": [3, 4], "for": null }));
+        hidden.heed(&json!({ "show": [3], "for": ["one"] }));
+        let from =
+            |hidden: &Hidden, number| [hidden.from(number, "one"), hidden.from(number, "two")];
+        assert_eq!(from(&hidden, 2), [false, false]);
+        assert_eq!(from(&hidden, 3), [false, true]);
+        assert_eq!(from(&hidden, 4), [true, true]);
+        hidden.heed(&json!({ "hide": [3], "for": ["one"] }));
+        hidden.heed(&json!({ "show": [4], "for": null }));
+        assert_eq!(from(&hidden, 3), [true, true]);
+        assert_eq!(from(&hidden, 4), [false, false]);
+    }
+
+    /// Messages are named by number, one or a range, and anything else is
+    /// taken for an agent's name.
+    #[test]
+    fn messages_are_named_by_number() {
+        assert_eq!(
+            numbers("3, #5-7 from @codex claude"),
+            (vec![(3, 3), (5, 7)], vec!["@codex", "claude"])
+        );
+        assert_eq!(numbers("@codex"), (vec![], vec!["@codex"]));
+        assert_eq!(listed(&[1, 2, 3].into()), "#1, #2 and #3");
+        assert_eq!(listed(&[4].into()), "#4");
+    }
+}

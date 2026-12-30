@@ -1,5 +1,5 @@
-//! What is v1's own. The chat has what an agent says in v1's shape, so here
-//! that stays as it came.
+//! What is v1's own: how a connection starts, and how an agent tells of its
+//! session.
 
 mod initialize;
 mod session;

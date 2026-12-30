@@ -10,10 +10,10 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail, ensure};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
-use telmoni::acp::{Offer, PATIENCE, Said, SignIn, ask_each, probe_problem};
+use telmoni::acp::{Offer, Offered, PATIENCE, Protocol, Said, SignIn, ask_each, probe_problem};
 use telmoni::agents::install::{self, Confirmation};
 use telmoni::agents::registry::{self, Entry, Plan, SourcePackage, catalog, download};
 use telmoni::agents::{
@@ -22,7 +22,7 @@ use telmoni::agents::{
 use telmoni::text::{printable, quoted};
 
 use super::{tell, warn};
-use crate::settings;
+use crate::settings::{self, Settings};
 
 #[derive(Debug, Subcommand)]
 pub enum AgentCommand {
@@ -39,6 +39,19 @@ pub enum AgentCommand {
     List(Listing),
     /// Add an agent a scan found, or with --command one it did not.
     Add(Added),
+    /// Set the one version of ACP an agent uses, or let it agree on one.
+    Protocol(Spoken),
+    /// Choose the ACP mode your provider enforces as read-only for reviews.
+    ReviewMode {
+        /// The agent id shown by telmoni agent list.
+        id: String,
+        /// Exact mode id. Verify that the provider blocks writes by commands and child processes too.
+        #[arg(required_unless_present = "clear")]
+        mode: Option<String>,
+        /// Remove the review mode for this agent.
+        #[arg(long, conflicts_with = "mode")]
+        clear: bool,
+    },
     /// Remove an agent you added. Nothing on the machine is deleted.
     Remove(Id),
 }
@@ -54,6 +67,24 @@ pub struct Listing {
 pub struct Id {
     /// The agent's id, as `telmoni agent scan` shows it.
     pub id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct Spoken {
+    /// The agent's id, as `telmoni agent list` shows it.
+    pub id: String,
+    /// The version it uses from now on.
+    pub version: Version,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum Version {
+    /// ACP v1 and no other.
+    V1,
+    /// ACP v2 and no other, though it is in preview.
+    V2,
+    /// Whichever the agent and Telmoni agree on.
+    Auto,
 }
 
 #[derive(Debug, Args)]
@@ -123,7 +154,7 @@ pub fn execute(command: AgentCommand) -> Result<()> {
             // ⚠ Asked in the configuration directory, never the working one:
             // a checkout this is run in must not have agents started in it.
             let enough = AtomicBool::new(false);
-            let listed = asked(&config.agents, &found, path, binary, &enough);
+            let listed = asked(&config, &config.agents, &found, path, binary, &enough);
             if json {
                 let agents: Vec<Value> = listed.iter().map(Listed::json).collect();
                 tell(format_args!("{:#}", json!({ "agents": agents })))?;
@@ -195,17 +226,55 @@ pub fn execute(command: AgentCommand) -> Result<()> {
                 tell(format_args!("{} is already added", agent.id))?;
             }
         }
-        AgentCommand::Remove(Id { id }) => {
-            if !settings::remove(path, &id)? {
-                bail!(
-                    "`{}` is not one of your agents: telmoni agent list shows them",
+        AgentCommand::Protocol(Spoken { id, version }) => {
+            let only = match version {
+                Version::V1 => Some(Protocol::V1),
+                Version::V2 => Some(Protocol::V2),
+                Version::Auto => None,
+            };
+            ensure!(settings::use_protocol(path, &id, only)?, not_yours(&id));
+            match only {
+                Some(only) => tell(format_args!(
+                    "✓ {} uses ACP v{} and no other",
+                    printable(&id),
+                    only as u64
+                ))?,
+                None => tell(format_args!(
+                    "✓ {} uses the version of ACP it and Telmoni agree on",
                     printable(&id)
+                ))?,
+            }
+        }
+        AgentCommand::ReviewMode { id, mode, .. } => {
+            if let Some(mode) = &mode {
+                ensure!(
+                    !mode.trim().is_empty() && printable(mode) == *mode,
+                    "give a printable ACP mode id"
                 );
             }
+            ensure!(
+                settings::review_mode(path, &id, mode.clone())?,
+                not_yours(&id)
+            );
+            let id = printable(&id);
+            match mode {
+                Some(mode) => tell(format_args!(
+                    "{id} reviews in ACP mode {mode}. Its provider must enforce read-only access."
+                ))?,
+                None => tell(format_args!("Cleared the review mode for {id}"))?,
+            }
+        }
+        AgentCommand::Remove(Id { id }) => {
+            ensure!(settings::remove(path, &id)?, not_yours(&id));
             tell(format_args!("✓ Removed {}", printable(&id)))?;
         }
     }
     Ok(())
+}
+
+fn not_yours(id: &str) -> String {
+    let id = printable(id);
+    format!("`{id}` is not one of your agents: telmoni agent list shows them")
 }
 
 fn refresh(roots: &Roots, entries: &[Entry]) {
@@ -369,9 +438,10 @@ impl<R: BufRead, W: Write> Confirmation for Prompt<R, W> {
 }
 
 /// Each of `ids` with the agent `found` holds for it, if any, and what that
-/// agent said when asked in `cwd`, all at once, or why it could not be: none
-/// is waited for once there is `enough`.
+/// agent said when asked in `cwd` as `config` has it, all at once, or why it
+/// could not be: none is waited for once there is `enough`.
 pub(crate) fn asked<'a>(
+    config: &Settings,
     ids: &'a [String],
     found: &'a [Agent],
     cwd: &Path,
@@ -379,15 +449,9 @@ pub(crate) fn asked<'a>(
     enough: &AtomicBool,
 ) -> Vec<Listed<'a>> {
     let here = |id: &String| found.iter().find(|agent| &agent.id == id);
-    let mut said = ask_each(
-        ids.iter().filter_map(here).map(Agent::command),
-        cwd,
-        binary,
-        settings::offered(),
-        PATIENCE,
-        enough,
-    )
-    .into_iter();
+    let agents = ids.iter().filter_map(here);
+    let agents = agents.map(|agent| (agent.command(), config.offered(&agent.id)));
+    let mut said = ask_each(agents, cwd, binary, PATIENCE, enough).into_iter();
     ids.iter()
         .map(|id| {
             let agent = here(id).map(|agent| {
@@ -396,7 +460,8 @@ pub(crate) fn asked<'a>(
                     .unwrap_or_else(|| Err(anyhow::anyhow!("the agent could not be asked")));
                 (agent, said)
             });
-            Listed { id, agent }
+            let offered = config.offered(id);
+            Listed { id, offered, agent }
         })
         .collect()
 }
@@ -404,6 +469,7 @@ pub(crate) fn asked<'a>(
 /// One of the person's agents as `list` shows it.
 pub(crate) struct Listed<'a> {
     pub(crate) id: &'a str,
+    offered: Offered,
     /// Where it is, and what it said when asked or why it could not be;
     /// none when it is no longer found on this machine.
     pub(crate) agent: Option<(&'a Agent, Result<Said>)>,
@@ -438,6 +504,14 @@ impl Listed<'_> {
         row(agent, self.version(), state)
     }
 
+    /// The one version of ACP that the person set for it.
+    fn only(&self) -> Option<Protocol> {
+        match self.offered {
+            Offered::Only(only) => Some(only),
+            Offered::UpTo(_) => None,
+        }
+    }
+
     /// The lines under its row: for one not ready the step that fixes it,
     /// then its models and modes.
     fn details(&self) -> Vec<String> {
@@ -451,7 +525,7 @@ impl Listed<'_> {
             Ok(said) => said,
             Err(why) => return vec![printable(&format!("{why:#}"))],
         };
-        let mut lines = vec![support(said)];
+        let mut lines = vec![support(said, self.only())];
         if let Some(why) = said.sign_in_problem() {
             lines.push(format!("sign-in: {why}"));
         }
@@ -519,6 +593,7 @@ impl Listed<'_> {
             "found": agent.is_some(),
             "name": agent.map(|agent| printable(&agent.name)),
             "protocolVersion": said.map(|said| said.protocol as u64),
+            "onlyProtocolVersion": self.only().map(|only| only as u64),
             "capabilities": said.map(|said| said.capabilities),
             "version": self.version().map(printable),
             "source": agent.map(|agent| source_label(agent.source)),
@@ -548,8 +623,9 @@ impl Listed<'_> {
     }
 }
 
-/// The agent's ACP features, independent of what this terminal can send.
-fn support(said: &Said) -> String {
+/// The agent's ACP features, independent of what this terminal can send, and
+/// whether the version is the `only` one it may use.
+fn support(said: &Said, only: Option<Protocol>) -> String {
     let can = said.capabilities;
     let supported = |features: &[(bool, &str)]| {
         features
@@ -573,8 +649,9 @@ fn support(said: &Said) -> String {
         (can.delete_session, "delete"),
         (can.session_title, "title"),
     ]);
+    let set = if only.is_some() { ", set by you" } else { "" };
     format!(
-        "ACP v{} · agent inputs: {inputs} · sessions: {sessions}",
+        "ACP v{}{set} · agent inputs: {inputs} · sessions: {sessions}",
         said.protocol as u64
     )
 }
@@ -665,7 +742,7 @@ mod tests {
 
     #[test]
     fn optional_check_problems_leave_a_usable_row_and_explain_each_gap() {
-        use telmoni::acp::{Capabilities, CheckError, Protocol};
+        use telmoni::acp::{Capabilities, CheckError};
         let agent = Agent {
             id: "fake".to_owned(),
             name: "Fake".to_owned(),
@@ -716,6 +793,7 @@ mod tests {
             };
             let listed = Listed {
                 id: &agent.id,
+                offered: Offered::UpTo(Protocol::V1),
                 agent: Some((&agent, Ok(said))),
             };
             let row = listed.row();

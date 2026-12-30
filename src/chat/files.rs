@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use super::changes::quoted;
+use super::names::as_name;
 use super::record::from_person;
 use super::undo::{Cut, Plan};
 use crate::acp::text;
@@ -262,7 +263,7 @@ pub(super) struct Step {
 impl Step {
     /// Whose turn it was and what was asked, as a line names it.
     pub(super) fn name(&self) -> String {
-        format!("{}'s turn ({})", self.by, quoted(&self.asked))
+        format!("{}'s turn ({})", as_name(&self.by), quoted(&self.asked))
     }
 
     /// The snapshots either side, where the files differ between them.
@@ -298,7 +299,7 @@ fn dated(began: Option<u64>) -> Option<SystemTime> {
 /// A turn begun and not ended.
 #[derive(Clone)]
 pub(super) struct Begun {
-    turn: u64,
+    pub(super) turn: u64,
     /// The agent it went to, by its id.
     pub(super) to: String,
     pub(super) asked: String,

@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 
 use telmoni::acp::Process;
-use telmoni::agents::{Roots, scan};
+use telmoni::agents::{Roots, by_program, scan};
 use telmoni::chat::{
-    Event, Other, Place, Stopped, Terminal, finish, from_person, now, record_rows, run,
+    EDITED, Event, Other, Place, Stopped, Terminal, WRITTEN_AS, erase, finish, from_person, now,
+    record_rows, run, unshare,
 };
 use telmoni::text::printable;
 
@@ -40,6 +41,8 @@ struct Edge {
     roots: Roots,
     settings: Settings,
     chats: PathBuf,
+    folders: PathBuf,
+    shared: PathBuf,
 }
 
 impl Edge {
@@ -60,6 +63,8 @@ impl Edge {
             roots: settings::roots(&directory),
             settings: settings::load(&directory)?,
             chats: directory.join("chats"),
+            folders: directory.join("folders"),
+            shared: directory.join(SHARED),
         })
     }
 }
@@ -99,7 +104,7 @@ pub fn resume(chat: Option<String>, agent: Option<&String>) -> Result<()> {
                 held.id,
                 ago(at.saturating_sub(held.started)),
                 held.agents.join(", "),
-                held.first
+                if held.newer { NEWER } else { &held.first }
             ))?;
         }
         tell(format_args!(
@@ -114,13 +119,16 @@ pub fn resume(chat: Option<String>, agent: Option<&String>) -> Result<()> {
     let _lock = lock_chat(&path)?;
     let read = std::fs::read(&path)
         .with_context(|| format!("could not read the chat's record {}", path.display()))?;
-    let Some(held) = summary(&chat, &read) else {
+    let Some(held) = Held::of(&chat, &record_rows(&read).rows) else {
         bail!(
             "the start of the chat's record {} is missing or damaged, so the chat cannot be \
              reopened",
             path.display()
         );
     };
+    if held.newer {
+        bail!("`{chat}` was {NEWER}: this one cannot read all of it, and would lose the rest");
+    }
     if held.cwd.as_deref() != Some(edge.cwd.as_path()) {
         bail!("reopen this chat from the folder where it started");
     }
@@ -140,11 +148,16 @@ pub fn resume(chat: Option<String>, agent: Option<&String>) -> Result<()> {
 /// snapshots of the files. ⚠ What each agent keeps of its own sessions is
 /// its own, and stays.
 pub fn forget(chat: &str) -> Result<()> {
-    let path = chat_file(&settings::directory()?.join("chats"), chat)?;
+    let directory = settings::directory()?;
+    let path = chat_file(&directory.join("chats"), chat)?;
     if !path.exists() {
         bail!("`{}` {NOT_HELD}", printable(chat));
     }
     let _lock = lock_chat(&path)?;
+    let read = std::fs::read(&path).unwrap_or_default();
+    if Held::of(chat, &record_rows(&read).rows).is_some_and(|held| held.newer) {
+        bail!("`{chat}` was {NEWER}: that one can say whether it holds what is nowhere else");
+    }
     let files = path.with_extension(SNAPSHOTS);
     for line in finish(&path, &files, git_environment())? {
         tell(format_args!("({line})"))?;
@@ -156,6 +169,10 @@ pub fn forget(chat: &str) -> Result<()> {
     if files.symlink_metadata().is_ok() {
         std::fs::remove_dir_all(&files).map_err(|why| deleting(&files, why))?;
     }
+    let shared = directory.join(SHARED);
+    unshare(&shared, chat).map_err(|why| deleting(&shared, why))?;
+    let edited = path.with_extension(EDITED);
+    erase(&edited).map_err(|why| deleting(&edited, why))?;
     std::fs::remove_file(&path).map_err(|why| deleting(&path, why))?;
     std::fs::remove_file(path.with_extension("lock"))?;
     tell(format_args!(
@@ -223,89 +240,104 @@ fn chat_file(dir: &Path, chat: &str) -> Result<PathBuf> {
     Ok(dir.join(format!("{chat}.jsonl")))
 }
 
+/// How a chat was kept that this program cannot read all of.
+const NEWER: &str = "kept by a newer telmoni, which can reopen it";
+
 /// A chat as `resume` lists it.
-struct Held {
-    id: String,
-    started: u64,
+pub(super) struct Held {
+    pub(super) id: String,
+    pub(super) started: u64,
     turns: usize,
     /// The names of the agents that worked in it, in order.
-    agents: Vec<String>,
+    pub(super) agents: Vec<String>,
     /// The person's first message, in a line.
     first: String,
     last_agent: Option<String>,
-    cwd: Option<PathBuf>,
+    pub(super) cwd: Option<PathBuf>,
+    /// Whether it is written as only a later version knows.
+    newer: bool,
+}
+
+/// Every chat in `dir`, by its name, and what its file holds.
+pub(super) fn each_chat(dir: &Path) -> impl Iterator<Item = (String, std::io::Result<Vec<u8>>)> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|entry| {
+        let name = entry.file_name();
+        let id = name.to_str()?.strip_suffix(".jsonl")?;
+        Some((id.to_owned(), std::fs::read(entry.path())))
+    })
 }
 
 /// The chats in `dir` held in `cwd`, newest first.
 fn held_here(dir: &Path, cwd: &Path) -> Vec<Held> {
-    let mut found: Vec<Held> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let id = name.to_str()?.strip_suffix(".jsonl")?;
-            summary(id, &std::fs::read(entry.path()).ok()?)
-        })
+    let mut found: Vec<Held> = each_chat(dir)
+        .filter_map(|(id, read)| Held::of(&id, &record_rows(&read.ok()?).rows))
         .filter(|held| held.cwd.as_deref() == Some(cwd))
         .collect();
-    found.sort_by(|a, b| b.started.cmp(&a.started).then(b.id.cmp(&a.id)));
+    found.sort_by(Held::newest_first);
     found
 }
 
-/// What the record says of chat `id`; none when it is no record.
-fn summary(id: &str, read: &[u8]) -> Option<Held> {
-    let lines = record_rows(read).rows;
-    let opening = lines.first()?;
-    let field = |line: &serde_json::Value, key: &str| {
-        line.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
-    let mut held = Held {
-        id: id.to_owned(),
-        started: opening.get("started")?.as_u64()?,
-        turns: 0,
-        agents: Vec::new(),
-        first: String::new(),
-        last_agent: None,
-        cwd: field(opening, "cwd").map(PathBuf::from),
-    };
-    for line in &lines {
-        if held.last_agent.is_none() {
-            held.last_agent = field(line, "agent");
-        }
-        if let Some(name) = field(line, "name")
-            && field(line, "agent").is_some()
-            && !held.agents.contains(&printable(&name))
-        {
-            held.agents.push(printable(&name));
-        }
-        if let Some(active) = field(line, "working") {
-            held.last_agent = Some(active);
-        }
-        if from_person(line) {
-            held.turns += 1;
-            if held.first.is_empty() {
-                let text = field(line, "text").unwrap_or_default();
-                let text = printable(text.lines().next().unwrap_or_default());
-                let mut shown: String = text.chars().take(60).collect();
-                if text.chars().nth(60).is_some() {
-                    shown.push('…');
-                }
-                held.first = shown;
-            }
-        } else if let Some(by) = field(line, "by")
-            && line.get("working").is_none()
-        {
-            held.last_agent = Some(by);
-        }
+impl Held {
+    pub(super) fn newest_first(a: &Self, b: &Self) -> std::cmp::Ordering {
+        b.started.cmp(&a.started).then(b.id.cmp(&a.id))
     }
-    Some(held)
+
+    /// What the rows of its record say of chat `id`; none when it is no record.
+    pub(super) fn of(id: &str, lines: &[serde_json::Value]) -> Option<Self> {
+        let opening = lines.first()?;
+        let field = |line: &serde_json::Value, key: &str| {
+            line.get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        let written_as = opening.get("chat").and_then(serde_json::Value::as_u64);
+        let mut held = Self {
+            id: id.to_owned(),
+            started: opening.get("started")?.as_u64()?,
+            turns: 0,
+            agents: Vec::new(),
+            first: String::new(),
+            last_agent: None,
+            cwd: field(opening, "cwd").map(PathBuf::from),
+            newer: written_as.is_some_and(|number| number > WRITTEN_AS),
+        };
+        for line in lines {
+            if held.last_agent.is_none() {
+                held.last_agent = field(line, "agent");
+            }
+            if let Some(name) = field(line, "name")
+                && field(line, "agent").is_some()
+                && !held.agents.contains(&printable(&name))
+            {
+                held.agents.push(printable(&name));
+            }
+            if let Some(active) = field(line, "working") {
+                held.last_agent = Some(active);
+            }
+            if from_person(line) {
+                held.turns += 1;
+                if held.first.is_empty() {
+                    let text = field(line, "text").unwrap_or_default();
+                    let text = printable(text.lines().next().unwrap_or_default());
+                    let mut shown: String = text.chars().take(60).collect();
+                    if text.chars().nth(60).is_some() {
+                        shown.push('…');
+                    }
+                    held.first = shown;
+                }
+            } else if let Some(by) = field(line, "by")
+                && line.get("working").is_none()
+            {
+                held.last_agent = Some(by);
+            }
+        }
+        Some(held)
+    }
 }
 
 /// How long ago, in its largest unit.
-fn ago(seconds: u64) -> String {
+pub(super) fn ago(seconds: u64) -> String {
     match seconds {
         0..60 => "just now".to_owned(),
         60..3_600 => format!("{}m ago", seconds / 60),
@@ -359,7 +391,7 @@ fn hold(wanted: Option<&String>, edge: Edge, record: PathBuf, reopened: bool) ->
         .cloned()
         .collect();
     let others = |enough: &AtomicBool| {
-        asked(&rest, &all, cwd, binary, enough)
+        asked(config, &rest, &all, cwd, binary, enough)
             .into_iter()
             .map(|listed| match listed.agent {
                 Some((agent, said)) => Other {
@@ -407,22 +439,30 @@ fn hold(wanted: Option<&String>, edge: Edge, record: PathBuf, reopened: bool) ->
     typed_lines(edge.sender.clone(), edge.at_terminal);
     let first = start(id, 0)?;
     let place = Place {
+        thread: record
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .unwrap_or_default(),
         cwd,
         first: id,
-        offered: settings::offered(),
+        offered: &|id| config.offered(id),
         agents: config
             .agents
             .iter()
             .filter_map(|added| here(added))
             .map(|agent| (agent.id.clone(), agent.name.clone()))
             .collect(),
+        called: by_program(),
         others: &others,
         start: &start,
+        reviews: Some(&config.review_modes),
         files: Some((
             record.with_extension(SNAPSHOTS),
             edge.git_environment.clone(),
         )),
         record: Some(record.clone()),
+        folders: Some(edge.folders.clone()),
+        shared: Some(edge.shared.clone()),
     };
     let wide = Cell::new(None);
     let held = run(
@@ -477,6 +517,9 @@ const GONE: &str = "it is no longer found on this machine";
 /// What ends the name of the folder a chat's snapshots of the files are
 /// kept in, beside its record.
 const SNAPSHOTS: &str = "files";
+
+/// The folder of the copies of chats that agents can read.
+const SHARED: &str = "shared";
 
 /// What a chat named that has no record is told.
 const NOT_HELD: &str = "is no chat of yours: telmoni resume lists them";
@@ -696,7 +739,9 @@ mod tests {
     fn the_list_reads_no_row_that_was_cut_short() {
         let first = "{\"chat\":1,\"cwd\":\"/work\",\"started\":7}\n";
         let said = "{\"by\":\"developer\",\"to\":\"fake\",\"text\":\"hi\"}";
-        let turns = |record: String| summary("1", record.as_bytes()).map(|held| held.turns);
+        let turns = |record: String| {
+            Held::of("1", &record_rows(record.as_bytes()).rows).map(|held| held.turns)
+        };
         assert_eq!(turns(format!("{first}{said}\n")), Some(1));
         assert_eq!(turns(format!("{first}{said}")), Some(0));
         assert_eq!(turns(format!("{first}{said}\n{said}")), Some(1));

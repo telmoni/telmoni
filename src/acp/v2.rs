@@ -1,9 +1,8 @@
-//! What is v2's own, which is in preview: how a turn ends, and what an agent
-//! says of its tool calls, its questions and the agents it starts. The chat
-//! draws, records and asks about those in v1's shape, so they are put in that
-//! here. A change is the text it replaced and the text it put there, what a
-//! terminal printed is what the call that shows it did, and what an agent it
-//! started does is its own work.
+//! What is v2's own, which is in preview: how a turn ends, and how an agent
+//! tells of its tool calls, its questions, what it has going on in the
+//! background and the agents it starts. A chat is told of all that as of any
+//! agent's: a patch is what it changes in each file, and what a terminal
+//! printed is what the call that shows it did.
 
 mod calls;
 mod initialize;

@@ -17,10 +17,11 @@ pub use shared::event::{self, AgentEvent};
 pub use shared::message::{AUTH_REQUIRED, Incoming, NOT_FOUND, RpcError, probe_problem};
 pub use shared::offer::{Choice, Offer};
 pub use shared::process::Process;
-pub use shared::version::{Capabilities, NO_SESSIONS, Protocol};
+pub use shared::version::{Capabilities, NO_SESSIONS, Offered, Protocol};
 
 pub(crate) use shared::ask::GLANCE;
 pub(crate) use shared::message::{TO_SIGN_IN, refused, text, unanswered};
-pub(crate) use shared::session::Session;
-pub(crate) use shared::version::initialize;
+pub(crate) use shared::session::{Goes, Left, Session};
+pub(crate) use shared::told::Happened;
+pub(crate) use shared::version::{Initialized, Reopens, initialize};
 pub(crate) use v2::{Work, went_to_work};

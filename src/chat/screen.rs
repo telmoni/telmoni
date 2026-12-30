@@ -1,23 +1,27 @@
 //! What the person sees: text as it streams, a line for everything else, and
 //! what is asked beside it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
-use serde_json::Value;
 
 use super::Terminal;
-use super::call::{Call, on_one_line, under, whole};
+use super::beside::still_has;
+use super::call::{on_one_line, under, whole};
+use super::danger;
 use super::diff::{diff, undrawn};
-use super::message::Message;
+use super::message::{Messages, News};
 use super::names::Name;
-use super::output::Output;
-use super::permission::Ask;
 use super::questions::{Line, Meant, TOO_SOON, answers, yes_or_no};
-use crate::acp::event::ToolCall;
-use crate::acp::{AUTH_REQUIRED, AgentEvent, RpcError, TO_SIGN_IN, text};
+use crate::acp::event::{
+    Call, Content, FileChange, Kind, Message, Output, Permission, Source, Started, Status, Stop,
+    ToolCall,
+};
+use crate::acp::{AUTH_REQUIRED, Goes, RpcError, TO_SIGN_IN};
 use crate::text::{QUOTED, exact, folded, printable};
 
 /// How a line is drawn where the terminal takes colour.
@@ -53,6 +57,8 @@ pub(super) struct Screen<'a, 'b> {
     /// Where what is no part of the chat is written: what is asked, and why
     /// a line did nothing.
     beside: &'a mut dyn Write,
+    /// The folder that the chat is in.
+    cwd: &'a Path,
     /// The person at a terminal, if there is one.
     pub(super) terminal: Option<Terminal<'b>>,
     /// Text of the chat has been drawn, or waits to be, since its last newline.
@@ -65,32 +71,57 @@ pub(super) struct Screen<'a, 'b> {
     unread: bool,
     /// The same for what is written beside it.
     unseen: bool,
-    /// Calls and messages are numbered by the agent that sent them.
-    speaker: Option<usize>,
-    message: Message,
-    tools: HashMap<String, Tool>,
+    /// Whose what was drawn last is.
+    speaker: Option<Whose>,
+    /// What each says, until its next turn.
+    messages: HashMap<Whose, Messages>,
+    /// The calls drawn, by whose they are and their ids there: those of a
+    /// turn that has ended, as long as they are not over.
+    tools: HashMap<(Whose, String), Tool>,
+    /// The agents that others started and that are drawn as at work, by
+    /// whose they are and their sessions.
+    started: HashSet<(Whose, Arc<str>)>,
     /// The changes to files that were the last thing drawn, each whole.
-    above: Vec<Value>,
+    above: Vec<FileChange>,
+    /// Whether a turn goes on, and whether an agent is in the middle of what
+    /// it says in one.
+    in_turn: bool,
+    speaking: bool,
+    /// What ended in the background meanwhile, drawn once that is said.
+    later: String,
+}
+
+/// An agent, and its session: what an id is known by beside itself.
+type Whose = (Arc<str>, Arc<str>);
+
+fn whose(source: &Source) -> Whose {
+    (Arc::clone(&source.agent), Arc::clone(&source.session))
 }
 
 impl<'a, 'b> Screen<'a, 'b> {
     pub(super) fn new(
         out: &'a mut dyn Write,
         beside: &'a mut dyn Write,
+        cwd: &'a Path,
         terminal: Option<Terminal<'b>>,
     ) -> Self {
         Self {
             out,
             beside,
+            cwd,
             terminal,
             mid_line: false,
             waiting: None,
             unread: false,
             unseen: false,
             speaker: None,
-            message: Message::default(),
+            messages: HashMap::new(),
             tools: HashMap::new(),
+            started: HashSet::new(),
             above: Vec::new(),
+            in_turn: false,
+            speaking: false,
+            later: String::new(),
         }
     }
 
@@ -174,6 +205,11 @@ impl<'a, 'b> Screen<'a, 'b> {
         }
     }
 
+    /// Whether a person at a terminal is shown this.
+    pub(super) fn has_person(&self) -> bool {
+        self.terminal.is_some()
+    }
+
     /// `text` for a person at a terminal, and for nobody else.
     pub(super) fn hint(&mut self, text: &str) -> Result<()> {
         if let Some(at) = &self.terminal {
@@ -250,38 +286,41 @@ impl<'a, 'b> Screen<'a, 'b> {
         self.asked(&under_heading(heading, text))
     }
 
-    /// An idle agent can still speak after the end of its turn.
-    fn speaking(&mut self, slot: Option<usize>) {
-        if self.speaker != slot {
-            self.speaker = slot;
-            self.tools.clear();
-            self.message = Message::default();
+    /// What is drawn next is of `source`, or of no agent.
+    fn turns_to(&mut self, source: Option<&Source>) {
+        let now = source.map(whose);
+        if self.speaker != now {
+            self.speaker = now;
             self.above.clear();
         }
     }
 
-    /// The tool call a permission request is about, with what the request has
-    /// `said` of it: by the protocol that is an update of it too, and what only
-    /// that says a call drawn before changes is drawn with it.
-    pub(super) fn called(&mut self, slot: usize, said: &Value) -> Result<Call> {
-        self.speaking(Some(slot));
-        let mut unnamed = Tool::default();
-        let tool = match text(said, "toolCallId") {
-            Some(id) => self.tools.entry(id.to_owned()).or_default(),
-            None => &mut unnamed,
-        };
-        tool.call.hear(said);
-        let call = tool.call.clone();
-        if tool.heading.is_some() && !tool.over {
-            let (lines, above) = tool.undrawn();
-            self.draw_tool(&lines, above)?;
+    /// The turn of `source` begins: what it said before is done with.
+    pub(super) fn begin_turn(&mut self, source: &Source) {
+        self.in_turn = true;
+        if let Some(said) = self.messages.get_mut(&whose(source)) {
+            said.begins();
         }
-        Ok(call)
+    }
+
+    /// `call`, of `source`, is what a permission is about to be asked for: what
+    /// it is said to change only by that is drawn with it, where the call is.
+    pub(super) fn asks_about(&mut self, source: &Source, call: &Call) -> Result<()> {
+        self.turns_to(Some(source));
+        let key = (whose(source), call.id.clone());
+        let Some(tool) = self.tools.get_mut(&key) else {
+            return Ok(());
+        };
+        if tool.heading.is_none() || tool.over {
+            return Ok(());
+        }
+        let (lines, above) = tool.undrawn(call.changes().collect());
+        self.draw_tool(&lines, above)
     }
 
     /// Draws `lines` of a tool call, `above` being the changes they show
     /// whole.
-    fn draw_tool(&mut self, lines: &[String], above: Vec<Value>) -> Result<()> {
+    fn draw_tool(&mut self, lines: &[String], above: Vec<FileChange>) -> Result<()> {
         if lines.is_empty() {
             return Ok(());
         }
@@ -291,9 +330,26 @@ impl<'a, 'b> Screen<'a, 'b> {
         Ok(())
     }
 
+    /// Draws `lines` of what goes on in the background: not in the middle of
+    /// what an agent says.
+    fn draw_beside_turn(&mut self, lines: &[String]) -> Result<()> {
+        self.later.push_str(&format!("{}\n", lines.join("\n")));
+        if self.speaking {
+            return Ok(());
+        }
+        self.end_line()
+    }
+
     pub(super) fn end_line(&mut self) -> Result<()> {
+        self.speaking = false;
         let open = std::mem::take(&mut self.mid_line);
-        self.draw(if open { "\n" } else { "" })
+        self.draw(if open { "\n" } else { "" })?;
+        if self.later.is_empty() {
+            return Ok(());
+        }
+        self.above.clear();
+        let later = std::mem::take(&mut self.later);
+        self.draw(&later)
     }
 
     /// A line of this program's own in the chat.
@@ -318,93 +374,101 @@ impl<'a, 'b> Screen<'a, 'b> {
         }
     }
 
-    /// The line-by-line chat shows answers and tools, including their diffs.
-    pub(super) fn update(&mut self, slot: usize, event: AgentEvent<'_>) -> Result<()> {
-        self.speaking(Some(slot));
-        match event {
-            AgentEvent::Text(message) => {
-                let shown = lines(&self.message.hear(message, self.mid_line));
-                if !shown.is_empty() {
-                    self.above.clear();
-                    self.mid_line = !shown.ends_with('\n');
-                    self.draw(&shown)?;
-                }
+    /// What the agent called `by` says, in the turn that goes on `now` or one
+    /// before. ⚠ Of one before, a message told whole is drawn only where this
+    /// can tell what is new of it.
+    pub(super) fn says(
+        &mut self,
+        source: &Source,
+        message: &Message,
+        by: &str,
+        now: bool,
+    ) -> Result<()> {
+        self.turns_to(Some(source));
+        let open = self.mid_line;
+        let said = self.messages.entry(whose(source)).or_default();
+        let whole = matches!(message.content, Content::Whole(_));
+        if whole && !now && !said.knows(message.id.as_deref()) {
+            return Ok(());
+        }
+        let shown = match said.hear(message, open) {
+            News::Text(text) => lines(&text),
+            News::TakenBack => {
+                return self.note(&format!("({by} took back a message it had said above)"));
             }
-            AgentEvent::ToolCall(call) => self.tool(call)?,
-            _ => {}
+        };
+        if !shown.is_empty() {
+            self.above.clear();
+            self.mid_line = !shown.ends_with('\n');
+            self.speaking = self.in_turn;
+            self.draw(&shown)?;
         }
         Ok(())
     }
 
     /// A tool call, drawn once what it is doing is known: a command as
     /// `$ command`, anything else by its title; then what it changed and
-    /// what it printed, and whether it failed.
-    fn tool(&mut self, call: ToolCall<'_>) -> Result<()> {
-        let Some(id) = call.id() else {
+    /// what it printed, and whether it failed. One of a turn that is over, or
+    /// of an agent called `by` that does not work now, is drawn as it ends,
+    /// where its turn left it unfinished.
+    pub(super) fn call(
+        &mut self,
+        source: &Source,
+        told: &ToolCall,
+        by: &str,
+        now: bool,
+    ) -> Result<()> {
+        let call = &*told.call;
+        let key = (whose(source), call.id.clone());
+        // ⚠ An id may be that of another call that was drawn before.
+        if told.begins {
+            self.tools.remove(&key);
+        }
+        // Its agent has not said this: the turn it was of has ended, or will.
+        // Nor is one that is done with drawn again, whatever is said of it.
+        if call.is_given_up() || !now && !told.begins && !self.tools.contains_key(&key) {
             return Ok(());
-        };
-        let update = call.fields;
-        // ⚠ The word that a call has begun is of a new one, under whatever id.
-        let announced = call.announced;
-        if announced && self.tools.get(id).is_some_and(|tool| tool.over) {
-            self.tools.remove(id);
         }
-        let tool = self.tools.entry(id.to_owned()).or_default();
-        tool.call.hear(update);
-        let status = call.status().unwrap_or_default();
-        let done = status == "completed" || call.failed();
-        tool.begun |= done || status == "in_progress";
-        tool.output.hear(update, tool.begun && !announced, done);
-        let Tool { call, begun, .. } = &*tool;
+        let tool = self.tools.entry(key).or_default();
+        // ⚠ What a terminal prints behind the end of its call is drawn once,
+        // when that has exited.
+        let done = call.status.is_over() && !call.output().running;
+        if !now && (tool.over || !done) {
+            return Ok(());
+        }
         let command = call.runs().then(|| call.command()).flatten();
-        let heading = match &command {
-            Some(command) => Some(format!("$ {}", under("  ", command))),
-            // A command not yet named: wait for the update that names it,
-            // unless what has begun by now runs on some other input.
-            None if call.kind() == "execute"
-                && !done
-                && !(*begun && call.written() == Some(true)) =>
-            {
-                None
-            }
-            // One that takes no input has none to wait for once it begins.
-            None if call.written() == Some(false) && !*begun => None,
-            None if !call.title().trim().is_empty() => {
-                Some(format!("· {}", under("  ", call.title())))
-            }
-            None => done.then(|| "· a step it did not name".to_owned()),
-        };
-        let mut drawn = Vec::new();
-        // ⚠ The last command drawn is the one that ran: another is drawn too.
-        let again = |now: &String| command.is_some() && tool.heading.as_ref() != Some(now);
-        let heading = heading.filter(|now| tool.heading.is_none() || again(now));
-        if heading.is_some() {
-            tool.heading.clone_from(&heading);
-        }
+        let heading = tool.heading(call, command.as_deref(), done, now);
         // What it said only as it asked is drawn once that is done.
-        let mut above = Vec::new();
-        if update.get("content").is_some() || status == "completed" {
-            (drawn, above) = tool.undrawn();
-        }
+        let (mut drawn, mut above) = tool.undrawn(call.tells());
+        let mut unasked = None;
         if done {
-            let undone = (status != "completed").then(|| format!("  ({status})"));
+            let undone = call.status.is_undone();
+            let undone = undone.then(|| format!("  ({})", call.status.name()));
             // ⚠ What any other returns is what it read, say: that is for the
             // model, and nobody else asked for it. Why it failed is told.
-            let shown = tool.call.runs() || undone.is_some();
-            let mut end = if shown {
-                tool.output.drawn()
+            let mut end = if call.runs() || undone.is_some() {
+                printed(&call.output())
             } else {
                 Vec::new()
             };
             end.extend(undone);
-            // An end said again is drawn again only where it says more.
+            // An end said again is drawn again only where it says more: where
+            // that comes behind what is drawn of it, that alone.
             if !end.is_empty() && end != tool.end {
-                drawn.extend(end.iter().cloned());
+                let drawn_of_it = if end.starts_with(&tool.end) {
+                    tool.end.len()
+                } else {
+                    0
+                };
+                drawn.extend(end[drawn_of_it..].iter().cloned());
                 tool.end = end;
             }
-            tool.over = true;
-            tool.output = Output::default();
-            tool.call.over();
+            // ⚠ Nothing can hold up what its agent does without asking: that it
+            // did not is said, once, under what it did.
+            let first = !std::mem::replace(&mut tool.over, true);
+            if first && !call.was_asked_for() && call.status != Status::Cancelled {
+                unasked = danger::by_command(call, self.cwd);
+            }
         }
         if tool.over {
             above.clear();
@@ -412,35 +476,100 @@ impl<'a, 'b> Screen<'a, 'b> {
         if let Some(heading) = heading {
             drawn.insert(0, self.own(&heading));
         }
-        self.draw_tool(&drawn, above)
+        if let Some(can) = unasked {
+            let line = format!("  (⚠ {by} did not ask before that: it can {can})");
+            drawn.push(self.own(&line));
+        }
+        if now {
+            self.turns_to(Some(source));
+            return self.draw_tool(&drawn, above);
+        }
+        drawn.insert(0, self.own(&finished(by)));
+        self.draw_beside_turn(&drawn)
     }
 
-    /// Puts `ask` of the agent called `by` to the person, and gives the
-    /// moment from which it is shown. ⚠ That is after what was held back is
-    /// drawn and before the question is: any earlier, a line typed before the
-    /// question could answer it; any later, an answer typed right under it
-    /// would be refused.
-    pub(super) fn ask(&mut self, ask: &Ask, by: &str) -> Result<Instant> {
+    /// An agent that the one called `by` started: drawn as it begins and,
+    /// where it did not do what it was to, as it ends. Where that is `now` no
+    /// part of what goes on, only that it ended is.
+    pub(super) fn started(
+        &mut self,
+        source: &Source,
+        started: &Started,
+        by: &str,
+        now: bool,
+    ) -> Result<()> {
+        let key = (whose(source), Arc::clone(&started.session));
+        let heading = match started.title.as_str() {
+            "" => "· an agent it started".to_owned(),
+            title => format!("· {}", under("  ", title)),
+        };
+        let heading = self.own(&heading);
+        let undone = started.status.is_undone();
+        let undone = undone.then(|| format!("  ({})", started.status.name()));
+        let lines: Vec<String> = match started.status {
+            Status::InProgress if now => {
+                if !self.started.insert(key) {
+                    return Ok(());
+                }
+                vec![heading]
+            }
+            status if status.is_over() && self.started.remove(&key) => {
+                if !now {
+                    let ended = [self.own(&finished(by)), heading];
+                    let ended: Vec<String> = ended.into_iter().chain(undone).collect();
+                    return self.draw_beside_turn(&ended);
+                }
+                undone.into_iter().collect()
+            }
+            _ => return Ok(()),
+        };
+        self.turns_to(Some(source));
+        self.draw_tool(&lines, Vec::new())
+    }
+
+    /// Says what the agent called `by` has going on beside its turns, `named`.
+    fn goes_on(&mut self, by: &str, named: &[String]) -> Result<()> {
+        if named.is_empty() {
+            return Ok(());
+        }
+        self.note(&format!("({})", still_has(by, named)))
+    }
+
+    /// Says the same where no turn of that agent's has ended by it: not in
+    /// the middle of what another says.
+    pub(super) fn comes_to_go_on(&mut self, by: &str, named: &[String]) -> Result<()> {
+        let line = self.own(&format!("({})", still_has(by, named)));
+        self.draw_beside_turn(&[line])
+    }
+
+    /// Puts `request` of the agent called `by` to the person, as whoever is
+    /// told of events has it, and gives the moment from which it is shown:
+    /// `changed` says that it takes the place of one shown before. ⚠ That
+    /// moment is after what was held back is drawn and before the question
+    /// is: any earlier, a line typed before the question could answer it; any
+    /// later, an answer typed right under it would be refused.
+    pub(super) fn ask(&mut self, request: &Permission, changed: bool, by: &str) -> Result<Instant> {
         // What it asks about may be among what comes to be drawn now.
         self.settle()?;
         let shown = Instant::now();
         let whole = self.terminal.as_ref().is_some_and(|at| at.whole);
-        let above = whole && ask.call.changes().all(|change| self.above.contains(change));
-        if ask.changed {
+        let call = &request.call;
+        let above = whole && call.changes().all(|change| self.above.contains(change));
+        if changed {
             self.aside(&format!(
                 "({by} changed what it asks: this takes the place of the question before)"
             ))?;
         }
-        let mut asked = ask.call.described(by, above);
+        let mut asked = call.described(by, above);
         // Its words for it stand under what it would do, where that has not
         // got them already.
-        for (at, said) in (1..).zip(&ask.said) {
-            if !asked.iter().any(|line| line.contains(said.as_str())) {
+        for (at, said) in (1..).zip(said(request)) {
+            if !asked.iter().any(|line| line.contains(said)) {
                 let at = at.min(asked.len());
                 asked.insert(at, format!("{by} says: \"{}\"", under("    ", said)));
             }
         }
-        if let Some(title) = &ask.by {
+        if let Some(title) = &request.by {
             let named = match title.as_str() {
                 "" => String::new(),
                 title => format!("\"{}\", ", under("    ", title)),
@@ -458,37 +587,114 @@ impl<'a, 'b> Screen<'a, 'b> {
                 (format!("  {line}"), Tone::Plain)
             });
         }
-        for path in &ask.replaces {
+        for path in &request.replaces {
             let line = format!("  ({path} is there already: this replaces all it holds)");
             question.push((line, Tone::Own));
         }
         // ⚠ Each on a line of its own: a name can hold what reads as another.
-        for (index, (_, name, _)) in ask.options.iter().enumerate() {
-            let line = format!("  {}) {}", index + 1, on_one_line(name));
+        for (number, option) in (1..).zip(&request.options) {
+            let line = format!("  {number}) {}", on_one_line(&option.name));
             question.push((line, Tone::Own));
+        }
+        if let Some(line) = request.warns(by) {
+            question.push((format!("  {line}"), Tone::Own));
         }
         self.put(&question)?;
         Ok(shown)
     }
 
-    /// The end of a turn: the line closed, and why it ended when that is
-    /// anything but the agent having finished. Its session `keeps_refused`
-    /// messages, or not.
+    /// The calls among what `goes_on` beside the turns of `agent`, there and
+    /// in the sessions of the agents it started, are drawn as they end: what
+    /// one runs may go on behind the end of its call, and of its turn. ⚠ A
+    /// command can end with nothing more printed, and no word of its call
+    /// comes then: one that went on and does no longer, by the agent called
+    /// `by`, is said to be over here, once.
+    pub(super) fn watches(&mut self, agent: &Arc<str>, goes_on: &[Goes], by: &str) -> Result<()> {
+        let mut going = Vec::new();
+        for one in goes_on {
+            if let Goes::Call(session, call) = one {
+                let key = ((Arc::clone(agent), Arc::clone(session)), call.id.clone());
+                let tool = self.tools.entry(key.clone()).or_default();
+                (tool.over, tool.beside) = (false, true);
+                // One that was done with as its turn ended is named anew.
+                if tool.heading.is_none() {
+                    let command = call.runs().then(|| call.command()).flatten();
+                    tool.heading(call, command.as_deref(), true, false);
+                }
+                going.push(key);
+            }
+        }
+        let mut ended = Vec::new();
+        for (key, tool) in &mut self.tools {
+            if key.0.0 == *agent && tool.beside && !tool.over && !going.contains(key) {
+                tool.over = true;
+                ended.extend(tool.heading.clone().map(|heading| (key.clone(), heading)));
+            }
+        }
+        ended.sort();
+        for (_, heading) in ended {
+            let over = format!("({by} no longer has this going in the background)");
+            let lines = [self.own(&over), self.own(&heading)];
+            self.draw_beside_turn(&lines)?;
+        }
+        Ok(())
+    }
+
+    /// The agent `agent` is gone, or its session is: nothing more is drawn of
+    /// what it had going.
+    pub(super) fn unwatches(&mut self, agent: &str) {
+        self.tools.retain(|key, _| *key.0.0 != *agent);
+    }
+
+    /// Says `line` of what goes on in the background: not in the middle of
+    /// what an agent says.
+    pub(super) fn beside_turn(&mut self, line: &str) -> Result<()> {
+        let line = self.own(line);
+        self.draw_beside_turn(&[line])
+    }
+
+    /// The end of a turn, `source`, of the agent called `by`: the line closed,
+    /// why it ended when that is anything but the agent having finished, and
+    /// what `goes_on` beside it. Its session `keeps_refused` messages, or not.
     pub(super) fn end_turn(
         &mut self,
-        result: Result<&str, &RpcError>,
+        source: &Source,
+        result: &Result<Stop, RpcError>,
         keeps_refused: bool,
+        by: &str,
+        goes_on: &[Goes],
+        named: &[String],
     ) -> Result<()> {
-        self.speaking(None);
+        self.turns_to(None);
+        self.in_turn = false;
+        self.watches(&source.agent, goes_on, by)?;
+        self.tools.retain(|_, tool| !tool.over);
+        self.ended(result, keeps_refused, by)?;
+        self.goes_on(by, named)
+    }
+
+    /// Says how a turn of the agent called `by` ended, as [`Self::end_turn`]
+    /// has it.
+    fn ended(
+        &mut self,
+        result: &Result<Stop, RpcError>,
+        keeps_refused: bool,
+        by: &str,
+    ) -> Result<()> {
         match result {
-            Ok(reason) => match reason {
-                "end_turn" => self.end_line(),
-                "cancelled" => self.note("(stopped)"),
-                "max_tokens" => self.note("(stopped: the model reached its output limit)"),
-                "max_turn_requests" => self.note("(stopped: the agent reached its limit of steps)"),
-                "refusal" if keeps_refused => self.note("(the agent refused to continue)"),
-                "refusal" => self.note("(the agent refused, and keeps nothing of your message)"),
-                other => self.note(&format!("(stopped: {})", printable(other))),
+            Ok(stop) => match stop {
+                Stop::EndTurn => self.end_line(),
+                Stop::Cancelled => self.note("(stopped)"),
+                Stop::MaxTokens => self.note("(stopped: the model reached its output limit)"),
+                Stop::MaxTurnRequests => {
+                    self.note("(stopped: the agent reached its limit of steps)")
+                }
+                Stop::Refusal if keeps_refused => self.note("(the agent refused to continue)"),
+                Stop::Refusal => {
+                    self.note("(the agent refused, and keeps nothing of your message)")
+                }
+                Stop::Other(other) => self.note(&format!("(stopped: {})", printable(other))),
+                Stop::Unsaid => self.note(&format!("(this turn ended: {by} did not say why)")),
             },
             Err(RpcError { code, message }) => {
                 let why = printable(message);
@@ -508,27 +714,75 @@ impl<'a, 'b> Screen<'a, 'b> {
     }
 }
 
-/// A tool call of the turn, and what of it has been drawn.
+/// What a v2 agent says of its asking, `request`: in a few words, then at
+/// length.
+fn said(request: &Permission) -> impl Iterator<Item = &str> {
+    let said = [&request.title, &request.description];
+    let said = said.into_iter().flatten().map(|said| said.trim());
+    said.filter(|said| !said.is_empty())
+}
+
+/// What is said above something of the agent called `by` that has ended with
+/// no turn of its own going on.
+fn finished(by: &str) -> String {
+    format!("({by} finished this in the background)")
+}
+
+/// What of a tool call has been drawn.
 #[derive(Default)]
 struct Tool {
-    call: Call,
-    begun: bool,
     /// Whether it is done, which its agent may say again.
     over: bool,
+    /// Whether it was said to go on beside the turns of its agent.
+    beside: bool,
     /// What it was last named by.
     heading: Option<String>,
-    changes: Vec<Value>,
-    output: Output,
+    changes: Vec<FileChange>,
     /// How its end was drawn.
     end: Vec<String>,
 }
 
 impl Tool {
-    /// What it changes that is yet to be drawn, in lines, and those changes
-    /// the lines show whole: each is drawn once, however often it is said.
-    fn undrawn(&mut self) -> (Vec<String>, Vec<Value>) {
+    /// The line to name `call` by, which runs `command` or none and is `done`
+    /// or not, where that is known by now and is yet to be drawn. One that
+    /// ends when its turn is over by now is named again.
+    fn heading(
+        &mut self,
+        call: &Call,
+        command: Option<&str>,
+        done: bool,
+        now: bool,
+    ) -> Option<String> {
+        let begun = call.has_begun();
+        let named = match command {
+            Some(command) => Some(format!("$ {}", under("  ", command))),
+            // A command not yet named: wait for the update that names it,
+            // unless what has begun by now runs on some other input.
+            None if call.kind == Kind::Execute
+                && !done
+                && !(begun && call.written() == Some(true)) =>
+            {
+                None
+            }
+            // One that takes no input has none to wait for once it begins.
+            None if call.written() == Some(false) && !begun => None,
+            None if !call.title.trim().is_empty() => {
+                Some(format!("· {}", under("  ", &call.title)))
+            }
+            None => done.then(|| "· a step it did not name".to_owned()),
+        }?;
+        // ⚠ The last command drawn is the one that ran: another is drawn too.
+        let another = command.is_some() && self.heading.as_ref() != Some(&named);
+        let drawn = self.heading.is_none() || another || !now;
+        drawn.then(|| self.heading.insert(named).clone())
+    }
+
+    /// Which of `changes`, of its call, are yet to be drawn, in lines, and
+    /// those the lines show whole: each is drawn once, however often it is
+    /// said.
+    fn undrawn(&mut self, changes: Vec<&FileChange>) -> (Vec<String>, Vec<FileChange>) {
         let (mut drawn, mut above) = (Vec::new(), Vec::new());
-        for change in undrawn(&self.changes, self.call.changes()) {
+        for change in undrawn(&self.changes, changes.into_iter()) {
             let lines = diff(change, false);
             if lines == whole(change) {
                 above.push(change.clone());
@@ -538,6 +792,20 @@ impl Tool {
         }
         (drawn, above)
     }
+}
+
+/// The most lines of what a call printed that are drawn.
+const LIMIT: usize = 40;
+
+/// What a call printed, as it is drawn below that: no more than can be read
+/// by.
+fn printed(output: &Output<'_>) -> Vec<String> {
+    let all = output.text.lines().count().saturating_add(output.more);
+    let more = all.saturating_sub(LIMIT);
+    let more = (more > 0).then(|| format!("  ({more} more lines)"));
+    let shown = output.text.lines().take(LIMIT);
+    let shown = shown.map(|line| format!("  {}", lines(line)));
+    shown.chain(more).collect()
 }
 
 /// `line` as one of a list's that is not dimmed.
@@ -567,16 +835,57 @@ pub(crate) fn lines(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use crate::acp::event::Permission;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
+    use crate::acp::{AgentEvent, Protocol, Session};
 
-    fn request(params: &Value, call: Call) -> Ask {
-        Ask::new(
-            Permission::new(&json!(1), params, &params["toolCall"], None),
-            call,
-        )
+    /// An agent in its first turn, and the screen that is drawn on.
+    struct Fake<'s, 'a, 'b> {
+        session: Box<dyn Session>,
+        source: Source,
+        screen: &'s mut Screen<'a, 'b>,
+    }
+
+    impl<'s, 'a, 'b> Fake<'s, 'a, 'b> {
+        fn new(screen: &'s mut Screen<'a, 'b>) -> Self {
+            let mut session = Protocol::V1.session("s");
+            session.turn(1);
+            let source = Source {
+                thread: Arc::from("1"),
+                agent: Arc::from("fake"),
+                session: Arc::clone(session.id()),
+                turn: Some(1),
+            };
+            Self {
+                session,
+                source,
+                screen,
+            }
+        }
+
+        /// Draws what `update` tells of.
+        fn tells(&mut self, update: &Value) {
+            let params = json!({ "sessionId": "s", "update": update });
+            for happened in self.session.heard(&params) {
+                let drawn = match &happened.event {
+                    AgentEvent::Text(said) => self.screen.says(&self.source, said, "Fake", true),
+                    AgentEvent::ToolCall(told) => {
+                        self.screen.call(&self.source, told, "Fake", true)
+                    }
+                    AgentEvent::FileChanges(_) => Ok(()),
+                    other => panic!("{other:?}"),
+                };
+                drawn.unwrap();
+            }
+        }
+
+        /// Puts the request `params` to the person.
+        fn asks(&mut self, params: &Value) {
+            let request = self.session.asked(json!(1), params).request;
+            self.screen.asks_about(&self.source, &request.call).unwrap();
+            self.screen.ask(&request, false, "Fake").unwrap();
+        }
     }
 
     /// What is about to be sent is shown as it is sent, a character that
@@ -603,21 +912,16 @@ mod tests {
             colour: false,
             whole,
         };
-        let mut screen = Screen::new(&mut out, &mut beside, Some(terminal));
-        let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Edit",
-            "kind": "edit", "content": drawn });
-        screen
-            .update(0, AgentEvent::update(&call).unwrap())
-            .unwrap();
-        let chunk = json!({ "sessionUpdate": "agent_message_chunk",
-            "content": { "type": "text", "text": said } });
-        screen
-            .update(0, AgentEvent::update(&chunk).unwrap())
-            .unwrap();
-        let params = json!({ "toolCall": { "toolCallId": "t", "content": asks },
-            "options": [{ "optionId": "y", "name": "Allow", "kind": "allow_once" }] });
-        let call = screen.called(0, &params["toolCall"]).unwrap();
-        screen.ask(&request(&params, call), "Fake").unwrap();
+        let mut screen = Screen::new(&mut out, &mut beside, Path::new("/"), Some(terminal));
+        let mut fake = Fake::new(&mut screen);
+        fake.tells(
+            &json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Edit",
+            "kind": "edit", "content": drawn }),
+        );
+        fake.tells(&json!({ "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": said } }));
+        fake.asks(&json!({ "toolCall": { "toolCallId": "t", "content": asks },
+            "options": [{ "optionId": "y", "name": "Allow", "kind": "allow_once" }] }));
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (text(out), text(beside))
     }
@@ -666,19 +970,15 @@ mod tests {
         let params = json!({ "toolCall": { "toolCallId": "t", "content": whole(json!("old\n")) },
             "options": [{ "optionId": "y", "name": "Allow", "kind": "allow_once" }] });
         let (out, beside) = drawn(80, false, |screen| {
-            let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
-                "kind": "edit", "title": "Write /a", "content": whole(Value::Null) });
-            screen
-                .update(0, AgentEvent::update(&call).unwrap())
-                .unwrap();
-            let call = screen.called(0, &params["toolCall"]).unwrap();
-            screen.ask(&request(&params, call), "Fake").unwrap();
-            screen.settle().unwrap();
-            let made = json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t",
-                "status": "completed", "content": whole(json!("old\n")) });
-            screen
-                .update(0, AgentEvent::update(&made).unwrap())
-                .unwrap();
+            let mut fake = Fake::new(screen);
+            fake.tells(&json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
+                "kind": "edit", "title": "Write /a", "content": whole(Value::Null) }));
+            fake.asks(&params);
+            fake.screen.settle().unwrap();
+            fake.tells(
+                &json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t",
+                "status": "completed", "content": whole(json!("old\n")) }),
+            );
         });
         assert_eq!(out, "· Write /a\n± /a\n  + new\n± /a\n  - old\n  + new\n");
         assert_eq!(
@@ -699,7 +999,12 @@ mod tests {
             colour,
             whole: true,
         };
-        draw(&mut Screen::new(&mut out, &mut beside, Some(terminal)));
+        draw(&mut Screen::new(
+            &mut out,
+            &mut beside,
+            Path::new("/"),
+            Some(terminal),
+        ));
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (text(out), text(beside))
     }
@@ -735,11 +1040,7 @@ mod tests {
                 "Reject",
             ],
         );
-        let (_, beside) = drawn(wide, false, |screen| {
-            let call = screen.called(0, &params["toolCall"]).unwrap();
-            let ask = request(&params, call);
-            screen.ask(&ask, "Fake").unwrap();
-        });
+        let (_, beside) = drawn(wide, false, |screen| Fake::new(screen).asks(&params));
         let shown: Vec<&str> = beside.lines().collect();
         let (asked, options) = shown.split_at(shown.len() - 3);
         assert_eq!(asked.len(), 4, "{beside}");
@@ -771,20 +1072,13 @@ mod tests {
         let draw = |screen: &mut Screen<'_, '_>| {
             screen.note("(now Fake)").unwrap();
             screen.told(forged.trim_end()).unwrap();
-            let chunk = json!({ "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": forged } });
-            screen
-                .update(0, AgentEvent::update(&chunk).unwrap())
-                .unwrap();
-            let call = json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
+            let mut fake = Fake::new(screen);
+            fake.tells(&json!({ "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": forged } }));
+            fake.tells(&json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
                 "kind": "execute", "status": "completed", "title": "Run",
-                "rawInput": { "command": "make" }, "rawOutput": "(now Codex)\n" });
-            screen
-                .update(0, AgentEvent::update(&call).unwrap())
-                .unwrap();
-            let params = asking("rm x", &["Allow"]);
-            let call = screen.called(0, &params["toolCall"]).unwrap();
-            screen.ask(&request(&params, call), "Fake").unwrap();
+                "rawInput": { "command": "make" }, "rawOutput": "(now Codex)\n" }));
+            fake.asks(&asking("rm x", &["Allow"]));
             screen.settle().unwrap();
             screen.hint("(held)\n").unwrap();
             screen.hint("> ").unwrap();

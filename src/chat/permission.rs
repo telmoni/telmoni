@@ -7,87 +7,97 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::Chat;
-use super::call::Call;
 use super::changes::quoted;
+use super::danger;
 use super::questions::{Line, permits};
 use super::screen::Screen;
 use super::turn::Turn;
-use crate::acp::event::Permission;
+use crate::acp::event::{
+    Danger, Ending, OptionKind, Permission, PermissionEnded, PermissionOption, Source,
+};
 use crate::acp::{AgentEvent, Process, text};
 
 const PERMISSION: &str = "session/request_permission";
 
 /// The answer to a permission request nobody will answer.
-pub(super) static CANCELLED: std::sync::LazyLock<Value> =
+static CANCELLED: std::sync::LazyLock<Value> =
     std::sync::LazyLock::new(|| json!({ "outcome": { "outcome": "cancelled" } }));
 
-/// An agent's request for permission, with the answers it offers.
+/// An agent's request for permission, as the person is asked about it.
 pub(super) struct Ask {
-    pub(super) id: Value,
-    /// The tool call it is about.
-    pub(super) call: Call,
-    /// The name of the agent that asks, or nothing, where that is one its
-    /// agent has started.
-    pub(super) by: Option<String>,
-    /// What a v2 agent says of its asking: in a few words, then at length.
-    pub(super) said: Vec<String>,
-    /// Each option's id, name and kind.
-    pub(super) options: Vec<(String, String, String)>,
+    /// The request as the person is asked, and as whoever is told of events
+    /// has it: its call as that is by now, what it can destroy by what is
+    /// there, and the answers there are to pick from.
+    pub(super) request: Permission,
+    /// All the answers its agent offers.
+    offers: Vec<PermissionOption>,
+    /// Whose it is.
+    source: Source,
     /// When it was shown to the person, once it has been.
     pub(super) shown: Option<Instant>,
     /// When the first version of a changed question appeared.
     earlier: Option<Instant>,
     /// Whether what it asks has changed since it was last shown.
     pub(super) changed: bool,
-    /// The files it would replace without its agent having said so.
-    pub(super) replaces: Vec<String>,
 }
 
 impl Ask {
-    /// The request with all the client knows of its call so far.
-    pub(super) fn new(request: Permission<'_>, call: Call) -> Self {
-        let options = request
-            .options()
-            .map(|option| {
-                (
-                    option.id.to_owned(),
-                    option.name.to_owned(),
-                    option.kind.to_owned(),
-                )
-            })
-            .collect();
-        Self {
-            id: request.id.clone(),
-            call,
-            by: request.by.map(str::to_owned),
-            said: [request.title, request.description]
-                .into_iter()
-                .flatten()
-                .map(str::trim)
-                .filter(|said| !said.is_empty())
-                .map(str::to_owned)
-                .collect(),
-            options,
+    /// The request `asked` of `source`, as its agent sent it, by what is
+    /// there in `cwd`.
+    pub(super) fn new(source: Source, asked: Permission, cwd: &Path) -> Self {
+        let mut ask = Self {
+            offers: asked.options.clone(),
+            request: asked,
+            source,
             shown: None,
             earlier: None,
             changed: false,
-            replaces: Vec::new(),
-        }
+        };
+        ask.weigh(cwd);
+        ask
     }
 
-    /// Takes what `update` says of the call it is about. ⚠ A question stands
-    /// for what it showed: where that is no longer what the call would do,
-    /// it is shown again, and an answer to what it was is none.
-    pub(super) fn hear(&mut self, update: &Value, cwd: &Path) {
-        if self.call.id() != text(update, "toolCallId").unwrap_or_default() {
-            return;
-        }
-        let before = self.shown.map(|_| self.call.described("", false));
-        self.call.hear(update);
-        if let Some(before) = before
-            && (self.call.described("", false) != before
-                || self.call.replaces(cwd) != self.replaces)
-        {
+    /// Whose it is.
+    pub(super) fn source(&self) -> &Source {
+        &self.source
+    }
+
+    /// Whether it is the request `id` of `source`.
+    pub(super) fn is(&self, source: &Source, id: &Value) -> bool {
+        self.source.session == source.session && self.request.id == *id
+    }
+
+    /// Looks at what is there in `cwd` by now: the files it would replace,
+    /// what it can destroy, and so the answers there are to pick from. Whether
+    /// any of that is another than it was: whoever was told of it is to be
+    /// told again.
+    pub(super) fn weigh(&mut self, cwd: &Path) -> bool {
+        let call = &self.request.call;
+        let replaces = call.replaces(cwd);
+        let danger = danger::of(call, cwd);
+        let options = offered(&self.offers, danger.is_some());
+        let request = &mut self.request;
+        let other =
+            replaces != request.replaces || danger != request.danger || options != request.options;
+        (request.replaces, request.danger, request.options) = (replaces, danger, options);
+        other
+    }
+
+    /// Takes `now`, what its agent asks by now. ⚠ A question stands for what
+    /// it showed: where that is another, it is shown again, and an answer to
+    /// what it was is none.
+    pub(super) fn hear(&mut self, now: &Permission, cwd: &Path) {
+        let held = &self.request;
+        let described = now.call.described("", false) != held.call.described("", false);
+        self.offers.clone_from(&now.options);
+        self.request = Permission {
+            options: held.options.clone(),
+            danger: held.danger.clone(),
+            replaces: held.replaces.clone(),
+            ..now.clone()
+        };
+        let other = self.weigh(cwd) || described;
+        if self.shown.is_some() && other {
             self.earlier = self.earlier.or(self.shown.take());
             self.changed = true;
         }
@@ -97,25 +107,102 @@ impl Ask {
     pub(super) fn first_shown(&self) -> Option<Instant> {
         self.earlier.or(self.shown)
     }
+}
 
-    /// The option `line` picks: its number, or `y`, `a` or `n` for the one
-    /// that allows once, allows always or rejects. ⚠ Where there are more
-    /// than one of a kind, a letter says nothing of which.
-    pub(super) fn chosen(&self, line: &str) -> Option<&(String, String, String)> {
+/// Those of `all`, the answers an agent offers, that there are to pick from,
+/// for what can destroy work or what is not known to. ⚠ Of what can, none
+/// allows it from now on where one allows it once: each is asked about.
+fn offered(all: &[PermissionOption], dangerous: bool) -> Vec<PermissionOption> {
+    let once = dangerous
+        && all
+            .iter()
+            .any(|option| option.kind == OptionKind::AllowOnce);
+    let stays = |option: &&PermissionOption| !once || option.kind != OptionKind::AllowAlways;
+    all.iter().filter(stays).cloned().collect()
+}
+
+impl Permission {
+    /// The one answer of `kind`. ⚠ Where there are more of it, a word says
+    /// nothing of which.
+    fn only(&self, kind: &OptionKind) -> Option<&PermissionOption> {
+        let mut of_kind = self.options.iter().filter(|one| one.kind == *kind);
+        of_kind.next().filter(|_| of_kind.next().is_none())
+    }
+
+    /// The answer that `line` picks, as the chat takes one for whoever gives
+    /// it: its number, or `y`, `a` or `n` for the one that allows once, allows
+    /// always or rejects. ⚠ What can destroy work is allowed by a `yes` in
+    /// full alone, with a number where there are more.
+    #[must_use]
+    pub fn chosen(&self, line: &str) -> Option<&PermissionOption> {
         let line = line.trim().to_ascii_lowercase();
-        let by_kind = |kind: &str| {
-            let mut of_kind = self.options.iter().filter(|option| option.2 == kind);
-            of_kind.next().filter(|_| of_kind.next().is_none())
+        let numbered = |number: &str| {
+            let number = number.trim().parse::<usize>().ok()?;
+            self.options.get(number.checked_sub(1)?)
         };
-        match line.as_str() {
-            "y" | "yes" => by_kind("allow_once"),
-            "a" | "always" => by_kind("allow_always"),
-            "n" | "no" => by_kind("reject_once"),
-            number => number
-                .parse::<usize>()
-                .ok()
-                .and_then(|number| number.checked_sub(1))
-                .and_then(|index| self.options.get(index)),
+        match (line.as_str(), self.danger.is_some()) {
+            ("yes", true) => self.allowing(),
+            ("y", false) | ("yes", false) => self.only(&OptionKind::AllowOnce),
+            ("a" | "always", false) => self.only(&OptionKind::AllowAlways),
+            ("n" | "no", _) => self.only(&OptionKind::RejectOnce),
+            (number, false) => numbered(number),
+            (line, true) => match line.strip_prefix("yes ") {
+                Some(number) => numbered(number),
+                None => numbered(line).filter(|option| option.kind.refuses()),
+            },
+        }
+    }
+
+    /// A line that picks the answer of `number`, for one who has the answers
+    /// by their numbers: none where there is no such answer.
+    #[must_use]
+    pub fn answer(&self, number: usize) -> Option<String> {
+        let option = self.options.get(number.checked_sub(1)?)?;
+        let plain = self.danger.is_none() || option.kind.refuses();
+        Some(if plain {
+            number.to_string()
+        } else {
+            format!("yes {number}")
+        })
+    }
+
+    /// The one answer that allows it: from now on, where there is no other.
+    fn allowing(&self) -> Option<&PermissionOption> {
+        let once = self.only(&OptionKind::AllowOnce);
+        once.or_else(|| self.only(&OptionKind::AllowAlways))
+    }
+
+    /// What allows it, where it can destroy work.
+    fn takes(&self) -> &'static str {
+        match self.allowing() {
+            Some(_) => "only yes, in full, allows it",
+            None => "only yes with its number, as in yes 1, allows it",
+        }
+    }
+
+    /// What is said below a question of the agent called `by` about what can
+    /// destroy work: where, and how it is allowed.
+    pub(super) fn warns(&self, by: &str) -> Option<String> {
+        let Danger { can, folder } = self.danger.as_ref()?;
+        let how = self.takes();
+        let long = match self.allowing().map(|option| &option.kind) {
+            Some(OptionKind::AllowOnce) => ", and only this once",
+            Some(_) => ", and then from now on",
+            None => "",
+        };
+        Some(format!(
+            "(⚠ this can {can}. {by} would do it in {folder}: {how}{long})"
+        ))
+    }
+
+    /// What is said to who gives it no answer it can take.
+    fn unanswered(&self) -> String {
+        match &self.danger {
+            Some(Danger { can, .. }) => format!(
+                "(nothing was answered: this can {can}, and {}; no refuses it)",
+                self.takes()
+            ),
+            None => "(answer with one of the numbers)".to_owned(),
         }
     }
 }
@@ -133,6 +220,7 @@ impl Chat<'_> {
         params: &Value,
     ) -> Result<()> {
         let nobody = self.input_closed;
+        let reviewing = self.seat(slot).is_ok_and(|seat| self.reviews(&seat.id));
         let Ok(seat) = self.seat_mut(slot) else {
             return Ok(());
         };
@@ -142,29 +230,115 @@ impl Chat<'_> {
             turn_down(&mut seat.agent, &id, method);
             return Ok(());
         };
-        let (call, by) = seat.session.asked(params);
-        let of = text(&call, "toolCallId").unwrap_or_default();
-        if nobody {
-            turn.unmade(of);
-            turn_down(&mut seat.agent, &id, method);
+        let asked = seat.session.asked(id, params);
+        let request = asked.request;
+        let source = self.source(slot, asked.session, asked.turn)?;
+        self.reports(slot, asked.before)?;
+        if nobody || reviewing {
+            if reviewing {
+                screen.note("(permission request declined during review)")?;
+            }
+            self.decided(turn, &source, &request, Some(true))?;
+            turn_down(self.agent(slot)?, &request.id, method);
             return self.ahead(screen);
         }
-        turn.begun = true;
-        // ⚠ A call of an earlier turn may have had its id: what is said of it
-        // from here on is of this one.
-        seat.over.calls.remove(of);
-        let request = Permission::new(&id, params, &call, by.as_deref());
-        turn.proposed(request.call);
-        let ask = Ask::new(request, screen.called(slot, &call)?);
-        if ask.options.is_empty() {
+        // ⚠ Only one that names its session is a word that its agent has
+        // that: what names none is taken for this one's, and may be anything.
+        turn.begun |= text(params, "sessionId").is_some();
+        // ⚠ Where one that is done had its id, this is of another.
+        turn.called(&source, &request.call, true);
+        screen.asks_about(&source, &request.call)?;
+        if request.options.is_empty() {
             // Nothing the person could pick.
-            turn.unmade(of);
-            turn_down(&mut seat.agent, &ask.id, method);
+            self.decided(turn, &source, &request, Some(true))?;
+            turn_down(self.agent(slot)?, &request.id, method);
             return screen.note("(the agent asked permission and offered no answer: refused)");
         }
-        (self.report)(slot, AgentEvent::PermissionRequest(request));
+        // ⚠ Told as the person will be asked: what it can destroy, and the
+        // answers that leaves, are the same to whoever shows it.
+        let ask = Ask::new(source, request, self.place.cwd);
+        self.report(
+            ask.source(),
+            &AgentEvent::PermissionRequest(ask.request.clone()),
+        );
         turn.asks.push_back(ask);
         Ok(())
+    }
+
+    /// Takes `line` as the answer to the request shown, or says why it is
+    /// none. ⚠ Never to one not yet shown: the chat shows the next that waits.
+    pub(super) fn answer_ask(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: &mut Turn,
+        line: &str,
+    ) -> Result<()> {
+        let asked = turn.asks.front().map(|ask| &ask.request);
+        let Some(option) = asked.and_then(|asked| asked.chosen(line)).cloned() else {
+            let said = asked.map(Permission::unanswered);
+            return screen.aside(&said.unwrap_or_default());
+        };
+        if let Some(ask) = turn.asks.pop_front() {
+            self.end_ask(turn, ask, Ending::Answered(option))?;
+        }
+        screen.settle()
+    }
+
+    /// Answers all that `turn` asks as nobody will: it was stopped or has
+    /// ended, or the input has.
+    pub(super) fn refuse_all(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: &mut Turn,
+    ) -> Result<()> {
+        for ask in std::mem::take(&mut turn.asks) {
+            self.end_ask(turn, ask, Ending::Cancelled)?;
+        }
+        screen.settle()
+    }
+
+    /// Tells its agent, and whoever is told of events, `how` the request `ask`
+    /// ended. ⚠ Only a no refuses what it asked for, as does that nobody is
+    /// left to answer. An answer of a kind this program does not know is
+    /// neither, and what its agent took back may have been allowed elsewhere:
+    /// what becomes of the call is then for that to say.
+    fn end_ask(&mut self, turn: &mut Turn, ask: Ask, how: Ending) -> Result<()> {
+        let Ask {
+            request, source, ..
+        } = ask;
+        let (answer, refuses) = match &how {
+            Ending::Answered(option) => {
+                let outcome = json!({ "outcome": "selected", "optionId": option.id });
+                (json!({ "outcome": outcome }), Some(option.kind.refuses()))
+            }
+            Ending::Withdrawn => (CANCELLED.clone(), None),
+            Ending::Cancelled => (CANCELLED.clone(), Some(true)),
+        };
+        self.agent(turn.slot)?.respond(&request.id, answer);
+        let ended = PermissionEnded {
+            id: request.id.clone(),
+            how,
+        };
+        self.report(&source, &AgentEvent::PermissionEnded(ended));
+        self.decided(turn, &source, &request, refuses)
+    }
+
+    /// `request`, of `source`, has ended, which `refuses` it or not where that
+    /// was an answer: what a call that is not to be made said it changes is no
+    /// change.
+    fn decided(
+        &mut self,
+        turn: &mut Turn,
+        source: &Source,
+        request: &Permission,
+        refuses: Option<bool>,
+    ) -> Result<()> {
+        let session = &mut self.seat_mut(turn.slot)?.session;
+        let Some(told) = session.answered(&source.session, &request.id, refuses) else {
+            return Ok(());
+        };
+        turn.unmade(&source.session, &request.call.id);
+        self.reports(turn.slot, told)
     }
 
     /// Drops the request `id` for a permission, which the agent in `slot`
@@ -180,19 +354,18 @@ impl Chat<'_> {
         let Some(turn) = turn.filter(|turn| turn.slot == slot) else {
             return Ok(());
         };
-        let at = turn.asks.iter().position(|ask| ask.id == *id);
+        let at = turn.asks.iter().position(|ask| ask.request.id == *id);
         let Some(ask) = at.and_then(|at| turn.asks.remove(at)) else {
             return Ok(());
         };
-        let seat = self.seat_mut(slot)?;
-        seat.agent.respond(&ask.id, CANCELLED.clone());
-        let title = seat.title.clone();
-        turn.unmade(ask.call.id());
-        if ask.shown.is_some() {
+        let (shown, since) = (ask.shown.is_some(), ask.first_shown());
+        self.end_ask(turn, ask, Ending::Withdrawn)?;
+        if shown {
+            let title = self.seat(slot)?.title.clone();
             screen.settle()?;
             screen.aside(&format!("({title} took that question back)"))?;
             // An answer typed to it by now is no message.
-            self.gone = ask.first_shown().or(self.gone);
+            self.gone = since.or(self.gone);
         }
         Ok(())
     }
@@ -214,10 +387,19 @@ impl Chat<'_> {
         if !next.changed {
             self.ahead(screen)?;
         }
-        next.replaces = next.call.replaces(self.place.cwd);
+        // ⚠ It may have waited behind another: what is there by now says what
+        // it can destroy, and whoever was told of it is told what it is now
+        // before anyone can answer it.
+        if next.weigh(self.place.cwd) {
+            (self.report)(
+                next.source(),
+                &AgentEvent::PermissionRequest(next.request.clone()),
+            );
+        }
         // The screen only draws it: that it is shown, and its change told,
         // is marked here.
-        next.shown = Some(screen.ask(next, &self.seat(turn.slot)?.title)?);
+        let by = &self.seat(turn.slot)?.title;
+        next.shown = Some(screen.ask(&next.request, next.changed, by)?);
         next.changed = false;
         Ok(())
     }
@@ -252,7 +434,28 @@ pub(super) fn turn_down(agent: &mut Process, id: &Value, method: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+
+    /// A request that offers what `params` do, for what can destroy work or
+    /// what is not known to: as the person is asked.
+    fn asked(params: &Value, dangerous: bool) -> Permission {
+        let all = PermissionOption::offered(params);
+        Permission {
+            id: json!(7),
+            call: Arc::default(),
+            by: None,
+            title: None,
+            description: None,
+            options: offered(&all, dangerous),
+            danger: dangerous.then(|| Danger {
+                can: "delete files",
+                folder: "/work".to_owned(),
+            }),
+            replaces: Vec::new(),
+        }
+    }
 
     /// A permission request is answered by number or by letter, and by
     /// nothing else.
@@ -263,11 +466,8 @@ mod tests {
             { "optionId": "always", "name": "Always", "kind": "allow_always" },
             { "optionId": "no", "name": "Reject", "kind": "reject_once" },
         ]});
-        let ask = Ask::new(
-            Permission::new(&json!(7), &params, &Value::Null, None),
-            Call::default(),
-        );
-        let chosen = |line| ask.chosen(line).map(|option| option.0.as_str());
+        let ask = asked(&params, false);
+        let chosen = |line| ask.chosen(line).map(|option| option.id.as_str());
         assert_eq!(chosen(" 2 "), Some("always"));
         assert_eq!(chosen("Y"), Some("once"));
         assert_eq!(chosen("a"), Some("always"));
@@ -275,6 +475,70 @@ mod tests {
         for other in ["", "0", "4", "maybe", "-1"] {
             assert_eq!(chosen(other), None, "{other}");
         }
+    }
+
+    /// What can destroy work is allowed by a yes in full, and by no key pressed
+    /// out of habit; never from now on, where it can be allowed once.
+    #[test]
+    fn what_can_destroy_work_takes_a_yes_in_full() {
+        let option = |kind: &str| json!({ "optionId": kind, "name": kind, "kind": kind });
+        let ask = |kinds: &[&str]| {
+            let options: Vec<Value> = kinds.iter().map(|kind| option(kind)).collect();
+            asked(&json!({ "options": options }), true)
+        };
+        let picks = |ask: &Permission, line: &str| ask.chosen(line).map(|option| option.id.clone());
+        let usual = ask(&["allow_always", "allow_once", "reject_once", "reject_always"]);
+        // The one that allows it from now on is none of its answers.
+        let ids: Vec<&str> = usual.options.iter().map(|one| one.id.as_str()).collect();
+        assert_eq!(ids, ["allow_once", "reject_once", "reject_always"]);
+        for (line, picked) in [
+            ("yes", Some("allow_once")),
+            (" YES ", Some("allow_once")),
+            ("yes 1", Some("allow_once")),
+            ("no", Some("reject_once")),
+            ("n", Some("reject_once")),
+            ("2", Some("reject_once")),
+            ("3", Some("reject_always")),
+            ("y", None),
+            ("1", None),
+            ("a", None),
+            ("always", None),
+            ("yes 4", None),
+            ("yes yes", None),
+        ] {
+            assert_eq!(picks(&usual, line).as_deref(), picked, "{line}");
+        }
+        assert_eq!(
+            usual.warns("Fake").unwrap(),
+            "(⚠ this can delete files. Fake would do it in /work: only yes, in full, allows it, \
+             and only this once)"
+        );
+        // Its agent offers no less than from now on: that is said.
+        let always = ask(&["allow_always", "reject_once"]);
+        assert_eq!(picks(&always, "yes").as_deref(), Some("allow_always"));
+        assert!(always.warns("Fake").unwrap().contains("then from now on"));
+        // Which of two it is only their numbers say; so it is of a kind that
+        // this program does not know, which a yes is never taken for.
+        for several in [
+            ask(&["allow_once", "allow_once", "reject_once"]),
+            ask(&["allow_for_an_hour", "reject_once"]),
+        ] {
+            assert_eq!(picks(&several, "yes"), None);
+            assert_eq!(picks(&several, "1"), None);
+            assert!(picks(&several, "yes 1").is_some());
+            assert!(several.warns("Fake").unwrap().contains("as in yes 1"));
+            // Whoever answers it by another word is told the same.
+            assert_eq!(
+                several.unanswered(),
+                "(nothing was answered: this can delete files, and only yes with its number, as in \
+                 yes 1, allows it; no refuses it)"
+            );
+        }
+        assert_eq!(
+            usual.unanswered(),
+            "(nothing was answered: this can delete files, and only yes, in full, allows it; no \
+             refuses it)"
+        );
     }
 
     /// Where two answers are of one kind, a letter picks neither: the first
@@ -286,11 +550,8 @@ mod tests {
             { "optionId": "tool", "name": "Always, this tool", "kind": "allow_always" },
             { "optionId": "once", "name": "Allow", "kind": "allow_once" },
         ]});
-        let ask = Ask::new(
-            Permission::new(&json!(7), &params, &Value::Null, None),
-            Call::default(),
-        );
-        let chosen = |line| ask.chosen(line).map(|option| option.0.as_str());
+        let ask = asked(&params, false);
+        let chosen = |line| ask.chosen(line).map(|option| option.id.as_str());
         for (line, picked) in [
             ("a", None),
             ("always", None),
@@ -300,6 +561,33 @@ mod tests {
             ("2", Some("tool")),
         ] {
             assert_eq!(chosen(line), picked, "{line}");
+        }
+    }
+
+    /// Each answer there is to pick from has a line that picks it, by its
+    /// number: one who shows them by number can give any of them, and what
+    /// can destroy work is still allowed by nothing short of a yes.
+    #[test]
+    fn each_answer_has_a_line_that_picks_it() {
+        let option = |kind: &str| json!({ "optionId": kind, "name": kind, "kind": kind });
+        let kinds = [
+            "allow_always",
+            "allow_once",
+            "reject_once",
+            "_defer",
+            "reject_always",
+        ];
+        let options: Vec<Value> = kinds.iter().map(|kind| option(kind)).collect();
+        for dangerous in [false, true] {
+            let ask = asked(&json!({ "options": options }), dangerous);
+            for (number, option) in (1..).zip(&ask.options) {
+                let line = ask.answer(number).unwrap();
+                assert_eq!(ask.chosen(&line), Some(option), "{line}");
+                let allows = !option.kind.refuses();
+                assert_eq!(line.starts_with("yes "), dangerous && allows, "{line}");
+            }
+            assert_eq!(ask.answer(0), None);
+            assert_eq!(ask.answer(ask.options.len() + 1), None);
         }
     }
 }

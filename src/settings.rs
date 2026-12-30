@@ -2,14 +2,15 @@
 //! holds no secret.
 
 use std::{
+    collections::BTreeMap,
     env, fs, io,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use telmoni::acp::Protocol;
+use telmoni::acp::{Offered, Protocol};
 use telmoni::agents::{ByHand, Roots};
 
 use crate::server::store;
@@ -22,9 +23,52 @@ pub struct Settings {
     /// Agents named with `agent add --command`: how each is started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_commands: Vec<ByHand>,
+    /// The one version of ACP that an agent uses, by its id, for those where
+    /// the person set one.
+    #[serde(
+        default,
+        deserialize_with = "protocols",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub agent_protocols: BTreeMap<String, Protocol>,
+    /// The provider's read-only ACP mode id for each agent the person trusts to review.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub review_modes: BTreeMap<String, String>,
     /// What an earlier or later version keeps here, left as it is.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Reads [`Settings::agent_protocols`]. ⚠ A person who writes there may use the
+/// word by which the command takes one out.
+fn protocols<'de, D: Deserializer<'de>>(held: D) -> Result<BTreeMap<String, Protocol>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "lowercase")]
+    enum Set {
+        Auto,
+        V1,
+        V2,
+    }
+    let set = BTreeMap::<String, Set>::deserialize(held)?;
+    let set = set.into_iter().filter_map(|(id, set)| match set {
+        Set::Auto => None,
+        Set::V1 => Some((id, Protocol::V1)),
+        Set::V2 => Some((id, Protocol::V2)),
+    });
+    Ok(set.collect())
+}
+
+impl Settings {
+    /// The versions of ACP offered to the agent `id`: the one the person set
+    /// for it, or up to the highest that is offered to all. ⚠ v2 is in
+    /// preview: until it is not, it is for the person to ask for.
+    pub fn offered(&self, id: &str) -> Offered {
+        if let Some(&only) = self.agent_protocols.get(id) {
+            return Offered::Only(only);
+        }
+        let on = env::var_os("TELMONI_ACP_V2").is_some_and(|on| !on.is_empty() && on != "0");
+        Offered::UpTo(if on { Protocol::V2 } else { Protocol::V1 })
+    }
 }
 
 /// Where the settings and chats are kept. ⚠ Never a path resolved against
@@ -91,6 +135,8 @@ pub fn add(directory: &Path, id: &str) -> Result<bool> {
 /// Adds `named`, in place of any with its id that was named before.
 pub fn add_by_hand(directory: &Path, named: ByHand) -> Result<()> {
     update(directory, |settings| {
+        // An id can now name a different program with different modes.
+        settings.review_modes.remove(&named.id);
         settings.agent_commands.retain(|known| known.id != named.id);
         if !settings.agents.contains(&named.id) {
             settings.agents.push(named.id.clone());
@@ -101,22 +147,51 @@ pub fn add_by_hand(directory: &Path, named: ByHand) -> Result<()> {
     .map(drop)
 }
 
-/// Removes the agent `id`; false if it was not there.
+/// Has the agent `id` use the version `only` of ACP, or with none whichever it
+/// agrees to; false if it is not one of the person's.
+pub fn use_protocol(directory: &Path, id: &str, only: Option<Protocol>) -> Result<bool> {
+    let mut added = false;
+    update(directory, |settings| {
+        added = settings.agents.iter().any(|added| added == id);
+        if !added {
+            return false;
+        }
+        let set = &mut settings.agent_protocols;
+        let before = match only {
+            Some(only) => set.insert(id.to_owned(), only),
+            None => set.remove(id),
+        };
+        before != only
+    })?;
+    Ok(added)
+}
+
+/// Sets or clears the exact ACP mode the person chose for reviews.
+pub fn review_mode(directory: &Path, id: &str, mode: Option<String>) -> Result<bool> {
+    update(directory, |settings| {
+        if !settings.agents.iter().any(|added| added == id) {
+            return false;
+        }
+        if let Some(mode) = mode {
+            settings.review_modes.insert(id.to_owned(), mode);
+        } else {
+            settings.review_modes.remove(id);
+        }
+        true
+    })
+}
+
+/// Removes the agent `id`, and what was set for it; false if it was not there.
 pub fn remove(directory: &Path, id: &str) -> Result<bool> {
     update(directory, |settings| {
         let held = |of: &Settings| (of.agents.len(), of.agent_commands.len());
         let before = held(settings);
         settings.agents.retain(|added| added != id);
         settings.agent_commands.retain(|named| named.id != id);
-        held(settings) != before
+        settings.review_modes.remove(id);
+        let set = settings.agent_protocols.remove(id);
+        held(settings) != before || set.is_some()
     })
-}
-
-/// The highest version of ACP offered to an agent. ⚠ v2 is in preview: until it
-/// is not, it is for the person to ask for.
-pub fn offered() -> Protocol {
-    let on = env::var_os("TELMONI_ACP_V2").is_some_and(|on| !on.is_empty() && on != "0");
-    if on { Protocol::V2 } else { Protocol::V1 }
 }
 
 /// This program, to be run again beside each agent it starts. ⚠ On Linux by
@@ -167,5 +242,19 @@ mod tests {
         assert_eq!((mode(&scratch), mode(&directory)), (0o700, 0o700));
         assert_eq!(load(&directory).unwrap().agents, ["fake"]);
         fs::remove_dir_all(scratch).unwrap();
+    }
+
+    /// A version set by hand may be `auto`, and one that there is not is named.
+    #[test]
+    fn a_version_set_by_hand_is_read_as_the_command_has_it() {
+        let read = |set: &str| {
+            let held = format!(r#"{{"agent_protocols":{{"a":"v1","b":"{set}"}}}}"#);
+            serde_json::from_str::<Settings>(&held).map(|read| read.agent_protocols)
+        };
+        let v1 = ("a".to_owned(), Protocol::V1);
+        assert_eq!(read("auto").unwrap(), BTreeMap::from([v1.clone()]));
+        let v2 = ("b".to_owned(), Protocol::V2);
+        assert_eq!(read("v2").unwrap(), BTreeMap::from([v1, v2]));
+        assert!(read("v3").unwrap_err().to_string().contains("`v3`"));
     }
 }

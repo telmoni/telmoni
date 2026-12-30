@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use super::Chat;
 use super::changes::{ANYONE, Names, OUTSIDE, most, named, shown, some, unread};
 use super::files::{Files, Renamed, Step, places, read_paths, saved};
+use super::folder::{BACK, hold};
 use super::questions::Asked;
 use super::record::{before_deletion, millis, with};
 use super::screen::Screen;
@@ -350,6 +351,17 @@ pub fn finish(
         .filter(|cwd| cwd.is_absolute())
         .context("the start of the chat's record is damaged")
         .map_err(keep)?;
+    // ⚠ Before anything is opened: that would leave snapshots where there were
+    // none, for the next time the chat is to be forgotten.
+    let held = interrupted.then(|| hold(cwd));
+    if matches!(held, Some(None)) {
+        bail!(
+            "an undo or redo of this chat was cut short, and is tidied up first: an agent of \
+             another chat is at work in {} now, or in a folder around it or in it. The chat is \
+             kept: forget it once that is over",
+            shown(cwd)
+        );
+    }
     let stored = snapshots
         .try_exists()
         .context("could not check the snapshots")
@@ -622,6 +634,9 @@ impl Chat<'_> {
     /// disk before any file changes, so that a chat cut short in the middle
     /// says so when it is reopened.
     pub(super) fn put_back(&mut self, screen: &mut Screen<'_, '_>, plan: Plan) -> Result<()> {
+        if !self.alone(screen, None, &BACK)? || !self.holds(screen, None, &BACK)? {
+            return Ok(());
+        }
         let Some(was) = self.look(screen)? else {
             let why = self.files.why();
             return screen.note(&format!(
@@ -713,6 +728,7 @@ impl Chat<'_> {
         let not = Names::new(not.collect());
         let back: Vec<Value> = done.keys().map(|path| saved(path)).collect();
         let row = json!({ plan.key(): plan.turn, "paths": back });
+        let row = with(row, "asked", self.record.asked_in(plan.turn));
         let row = with(row, "snapshot", now);
         let row = with(row, "notes", self.files.noted(now));
         if done.is_empty() {
@@ -799,6 +815,7 @@ impl Chat<'_> {
             let name = self.files.step(cut.plan.turn).map_or_default(Step::name);
             // None is said to be back: the next /undo passes over those that are.
             let row = json!({ cut.plan.key(): cut.plan.turn, "paths": [] });
+            let row = with(row, "asked", self.record.asked_in(cut.plan.turn));
             let row = with(row, "snapshot", now.as_deref());
             let row = with(row, "notes", self.files.noted(now.as_deref()));
             let (line, names) = cut.plan.unknown(&name);

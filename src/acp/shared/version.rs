@@ -1,18 +1,57 @@
 //! One negotiation per connection, shared by probes and chat sessions.
 
 use anyhow::{Result, anyhow, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::message::{RpcError, refused};
 use crate::acp::{v1, v2};
 
-/// A major version of ACP: the highest offered to an agent, or the one it
-/// selected on this connection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+/// A major version of ACP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Protocol {
     V1 = 1,
     V2 = 2,
+}
+
+/// The versions an agent may select from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offered {
+    /// This one, and any before it.
+    UpTo(Protocol),
+    /// This one alone, as the person set for the agent: one that will not
+    /// have it is not spoken to in another.
+    Only(Protocol),
+}
+
+impl Offered {
+    fn highest(self) -> Protocol {
+        let (Self::UpTo(highest) | Self::Only(highest)) = self;
+        highest
+    }
+
+    fn has(self, selected: Protocol) -> bool {
+        match self {
+            Self::UpTo(highest) => selected <= highest,
+            Self::Only(one) => selected == one,
+        }
+    }
+
+    /// What helps where an agent speaks none of them.
+    fn unmet(self) -> &'static str {
+        match self {
+            Self::UpTo(_) => NEEDS_V2,
+            Self::Only(Protocol::V1) => {
+                "the agent does not speak ACP v1, the only version you set for it: \
+                 telmoni agent protocol changes that"
+            }
+            Self::Only(Protocol::V2) => {
+                "the agent does not speak ACP v2, the only version you set for it: \
+                 telmoni agent protocol changes that"
+            }
+        }
+    }
 }
 
 /// Why an agent that speaks v2 alone is of no use where that is not offered.
@@ -30,11 +69,20 @@ pub(crate) fn client() -> Value {
 }
 
 impl Protocol {
-    /// What an agent is sent where this is the highest it may select.
+    /// What an agent is sent where this is the highest it may select. ⚠ One
+    /// that speaks v1 alone reads the same request, and finds nothing of its
+    /// own in what v2 has: what v1 has instead stands beside that. By the
+    /// protocol a v2 agent passes over what it does not know.
     fn params(self) -> Value {
         match self {
             Self::V1 => v1::params(),
-            Self::V2 => v2::params(),
+            Self::V2 => {
+                let (mut params, mut v1) = (v2::params(), v1::params());
+                for key in ["clientCapabilities", "clientInfo"] {
+                    params[key] = v1[key].take();
+                }
+                params
+            }
         }
     }
 
@@ -104,6 +152,35 @@ impl Capabilities {
     }
 }
 
+/// How an agent opens a session again that it had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reopens {
+    /// As it was left, telling nothing of what was said there.
+    Resumes,
+    /// Telling all of that again first, up to its answer.
+    Loads,
+}
+
+impl Reopens {
+    pub(crate) fn method(self) -> &'static str {
+        match self {
+            Self::Resumes => "session/resume",
+            Self::Loads => "session/load",
+        }
+    }
+}
+
+impl Capabilities {
+    /// How it opens a session again: none where it cannot.
+    pub(crate) fn reopens(&self) -> Option<Reopens> {
+        match (self.resume_session, self.load_session) {
+            (true, _) => Some(Reopens::Resumes),
+            (false, true) => Some(Reopens::Loads),
+            (false, false) => None,
+        }
+    }
+}
+
 /// What an agent said of itself as the version was agreed.
 pub(crate) struct Initialized {
     pub protocol: Protocol,
@@ -112,36 +189,39 @@ pub(crate) struct Initialized {
     pub capabilities: Capabilities,
 }
 
-/// Agrees the version with an agent, `offered` the highest it may select. A v1
-/// selection already completes initialization. Where v2 is offered, a second
-/// request, in the old format, goes only to an agent that rejects these
-/// parameters (-32602), or repeats the version and says nothing in v2's shape.
+/// Agrees the version with an agent, one of those `offered`. A v1 selection
+/// already completes initialization. Where v2 is offered, an agent that
+/// rejects these parameters (-32602), or repeats the version and says nothing
+/// in v2's shape, knows the old format alone: a second request, in that, goes
+/// to it where v1 is offered too.
 pub(crate) fn initialize(
-    offered: Protocol,
+    offered: Offered,
     mut send: impl FnMut(Value) -> Result<Result<Value, RpcError>>,
 ) -> Result<Initialized> {
-    let first = send(offered.params())?;
-    let retry = offered == Protocol::V2
+    let highest = offered.highest();
+    let first = send(highest.params())?;
+    let old = highest == Protocol::V2
         && match &first {
             Ok(reply) => v2::only_repeats(reply),
             Err(error) => error.code == Some(-32602),
         };
-    let answer = if retry {
+    ensure!(!old || offered.has(Protocol::V1), offered.unmet());
+    let answer = if old {
         send(Protocol::V1.params())?
     } else {
         first
     };
     let reply = answer.map_err(|why| {
-        if offered == Protocol::V1 && why.code == Some(NO_SUCH_VERSION) {
-            anyhow!(NEEDS_V2)
+        if highest == Protocol::V1 && why.code == Some(NO_SUCH_VERSION) {
+            anyhow!(offered.unmet())
         } else {
             refused("initialize", &why)
         }
     })?;
     let protocol = check_version(&reply)?;
-    ensure!(protocol <= offered, NEEDS_V2);
+    ensure!(offered.has(protocol), offered.unmet());
     ensure!(
-        !retry || protocol == Protocol::V1,
+        !old || protocol == Protocol::V1,
         "the agent selected ACP version 2 after a version 1 request"
     );
     match protocol {
@@ -172,7 +252,7 @@ mod tests {
             json!({"protocolVersion":2,"info":{"name":"agent","version":"1.2"},"capabilities":false}),
         ] {
             let mut requests = 0;
-            let result = initialize(Protocol::V2, |_| {
+            let result = initialize(Offered::UpTo(Protocol::V2), |_| {
                 requests += 1;
                 Ok(Ok(reply.clone()))
             });
@@ -202,7 +282,7 @@ mod tests {
             (refusal(-32602), Err("the agent refused initialize: no")),
         ] {
             let mut offered = Vec::new();
-            let result = initialize(Protocol::V1, |params| {
+            let result = initialize(Offered::UpTo(Protocol::V1), |params| {
                 offered.push(params);
                 Ok(answer.clone())
             });
@@ -219,6 +299,85 @@ mod tests {
         }
     }
 
+    /// An agent that is to use one version alone is asked once, for that, and
+    /// never spoken to in the other: neither one below it, nor the old format
+    /// for one that knows no other.
+    #[test]
+    fn an_agent_held_to_one_version_is_offered_no_other() {
+        let refusal = |code| {
+            Err(RpcError {
+                code: Some(code),
+                message: "no".to_owned(),
+            })
+        };
+        let v1 = json!({"protocolVersion":1});
+        let v2 = json!({"protocolVersion":2,"info":{"name":"v2","version":"1"},"capabilities":{}});
+        for (only, answer, agreed) in [
+            (Protocol::V1, Ok(v1.clone()), true),
+            (Protocol::V1, Ok(v2.clone()), false),
+            (Protocol::V1, refusal(NO_SUCH_VERSION), false),
+            (Protocol::V2, Ok(v2), true),
+            (Protocol::V2, Ok(v1), false),
+            (Protocol::V2, Ok(json!({"protocolVersion":2})), false),
+            (Protocol::V2, refusal(-32602), false),
+        ] {
+            let mut asked = Vec::new();
+            let result = initialize(Offered::Only(only), |params| {
+                asked.push(params["protocolVersion"].clone());
+                Ok(answer.clone())
+            });
+            let expected = if agreed {
+                Ok(only)
+            } else {
+                Err(format!(
+                    "the agent does not speak ACP v{}, the only version you set for it: \
+                     telmoni agent protocol changes that",
+                    only as u64
+                ))
+            };
+            let result = result.map(|started| started.protocol);
+            assert_eq!(
+                result.map_err(|why| why.to_string()),
+                expected,
+                "{answer:?}"
+            );
+            assert_eq!(asked, [json!(only as u64)], "{answer:?}");
+        }
+    }
+
+    /// Whichever version it selects, an agent finds in the one request what
+    /// that has it told: that its plans and token counts are read, in v1.
+    #[test]
+    fn what_v1_has_an_agent_told_is_beside_what_v2_has() {
+        let sent = |offered| {
+            let mut sent = Value::Null;
+            let started = initialize(Offered::UpTo(offered), |params| {
+                sent = params;
+                Ok(Ok(json!({"protocolVersion":1})))
+            });
+            assert_eq!(started.unwrap().protocol, Protocol::V1);
+            sent
+        };
+        let can = json!({
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+            "plan": {},
+            "session": { "tokenUsage": {} },
+        });
+        for (offered, version) in [(Protocol::V1, 1), (Protocol::V2, 2)] {
+            let sent = sent(offered);
+            assert_eq!(sent["protocolVersion"], version);
+            assert_eq!(sent["clientCapabilities"], can, "{sent}");
+            assert_eq!(sent["clientInfo"], client(), "{sent}");
+            // v2 needs no such word, and v1 has none of its keys.
+            let own = [&sent["capabilities"], &sent["info"]];
+            match offered {
+                Protocol::V1 => assert_eq!(own, [&Value::Null; 2]),
+                Protocol::V2 => assert_eq!(own, [&json!({}), &client()]),
+            }
+        }
+    }
+
     /// An agent that repeats the version it is offered, in v1's shape, is
     /// asked for v1: once, and it has to say so then.
     #[test]
@@ -231,7 +390,7 @@ mod tests {
         ] {
             for (second, selects) in [(1, Some(Protocol::V1)), (2, None)] {
                 let mut offered = Vec::new();
-                let result = initialize(Protocol::V2, |params| {
+                let result = initialize(Offered::UpTo(Protocol::V2), |params| {
                     offered.push(params["protocolVersion"].as_u64().unwrap());
                     let mut reply = shape.clone();
                     reply["protocolVersion"] = json!(if offered.len() == 1 { 2 } else { second });
@@ -250,7 +409,7 @@ mod tests {
             Err(RpcError {code: Some(-32602), message: "invalid params".to_owned()}),
             Ok(json!({"protocolVersion":2,"info":{"name":"agent","version":"1.2"},"capabilities":{}})),
         ].into_iter();
-        let result = initialize(Protocol::V2, |_| Ok(replies.next().unwrap()));
+        let result = initialize(Offered::UpTo(Protocol::V2), |_| Ok(replies.next().unwrap()));
         assert!(result.is_err());
         assert!(replies.next().is_none());
     }

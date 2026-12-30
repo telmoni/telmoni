@@ -6,7 +6,7 @@ use std::time::Instant;
 use anyhow::Result;
 
 use super::handoff::{Delivery, Recipient};
-use super::names::{Command, addressed, command, quits};
+use super::names::{Command, Target, addressed, command, quits, stops};
 use super::screen::Screen;
 use super::turn::Turn;
 use super::undo::Plan;
@@ -15,15 +15,39 @@ use super::{Chat, Event, changes};
 /// What a line typed before a question could be read is told.
 pub(crate) const TOO_SOON: &str = "(typed before the question could be read: answer it again)";
 
-/// What the person is asked a yes or no to.
+/// What the person is asked: a yes or no to all but one, which is a choice.
 pub(super) enum Asked {
     /// A hand-over shown to them, and the message that would follow it.
     Send(Recipient, Delivery),
     /// Lines typed for where the chat then did not move, to be taken by the
-    /// agent working now.
-    Here(Vec<String>),
+    /// agent in that slot, which works now.
+    Here(usize, Vec<String>),
+    /// A message that begins with an `@` that names nobody, to be sent as it
+    /// is to the agent in that slot, which works now; and that name.
+    AsItIs(usize, String, String),
+    /// Whether to require the provider's mode for an ordinary review request.
+    Review(Target, String, Option<usize>),
+    /// A message, the one of that entry, that an agent at the limit of its plan
+    /// did not answer: which of the others goes on with it, if any.
+    Instead(String, usize, Vec<Target>),
     /// Files shown to them, to be put back as a snapshot has them.
     PutBack(Plan),
+}
+
+impl Asked {
+    /// What the line that waits for the answer begins with.
+    pub(super) fn waits_for(&self) -> &'static str {
+        match self {
+            Self::Instead(..) => "a number, or no? ",
+            _ => "yes or no? ",
+        }
+    }
+
+    /// Whether `line` reads as an answer to it.
+    fn is_answered_by(&self, line: &str) -> bool {
+        let number = || line.trim().parse::<usize>().is_ok();
+        yes_or_no(line).is_some() || matches!(self, Self::Instead(..)) && number()
+    }
 }
 
 /// A question shown to the person, waiting for their yes.
@@ -119,6 +143,13 @@ impl Chat<'_> {
             }
             return self.quit(screen, turn.is_some());
         }
+        // As Ctrl-C does: only between turns is it about anything else.
+        if line.at.is_some()
+            && stops(&line.text)
+            && let Some(turn) = turn.as_mut().filter(|turn| !turn.cancelling)
+        {
+            return self.stops(screen, turn);
+        }
         let permission = turn.as_ref().and_then(|turn| turn.asks.front());
         let shown = match (permission, &self.pending) {
             (Some(ask), _) => ask.shown,
@@ -131,14 +162,17 @@ impl Chat<'_> {
             // earlier one, like a yes just behind a command, is no message.
             let meant_for = match permission {
                 Some(ask) => line.at >= ask.first_shown() && permits(&line.text),
-                None => self.held.is_empty() && yes_or_no(&line.text).is_some(),
+                None => {
+                    let asked = self.pending.as_ref().map(|pending| &pending.asked);
+                    self.held.is_empty() && asked.is_some_and(|it| it.is_answered_by(&line.text))
+                }
             };
             match screen.meant(&line, shown, meant_for)? {
                 Meant::Message => {}
                 Meant::Neither => return Ok(()),
                 Meant::Answer => {
                     match turn.as_mut() {
-                        Some(turn) => turn.answer(self.agent(turn.slot)?, screen, &line.text)?,
+                        Some(turn) => self.answer_ask(screen, turn, &line.text)?,
                         None => *turn = self.take(screen, line)?,
                     }
                     return Ok(());
@@ -169,7 +203,10 @@ impl Chat<'_> {
             Some((Command::Model, pick)) => !astray.here && pick.parse::<usize>().is_ok(),
             Some((Command::Mode, pick)) => !astray.here && !pick.is_empty(),
             Some(_) => false,
-            None => addressed(line).is_none_or(|(name, _)| self.is_theirs(name)),
+            None => match addressed(line) {
+                Some((name, _)) => self.is_theirs(name),
+                None => !self.leads_away(line),
+            },
         }
     }
 
@@ -210,7 +247,7 @@ impl Chat<'_> {
             &lines.join("\n"),
         )?;
         let question = format!("? Send it to {here}? yes sends it; no drops it");
-        self.ask(screen, &question, Asked::Here(lines))?;
+        self.ask(screen, &question, Asked::Here(self.current, lines))?;
         Ok(true)
     }
 
@@ -287,6 +324,13 @@ impl Chat<'_> {
         pending: Pending,
         line: &Line,
     ) -> Result<Option<Turn>> {
+        if self.edits(&pending.asked, &line.text) {
+            self.edit(screen, pending.asked)?;
+            return Ok(None);
+        }
+        if matches!(pending.asked, Asked::Instead(..)) {
+            return self.goes_on_with(screen, pending, line);
+        }
         let Some(yes) = screen.confirmation(&line.text)? else {
             self.pending = Some(pending);
             return Ok(None);
@@ -294,7 +338,7 @@ impl Chat<'_> {
         screen.settle()?;
         match pending.asked {
             Asked::Send(recipient, delivery) => self.deliver(screen, recipient, delivery, yes),
-            Asked::Here(lines) => {
+            Asked::Here(_, lines) => {
                 if yes {
                     let at = Some(Instant::now());
                     for text in lines.into_iter().rev() {
@@ -305,6 +349,16 @@ impl Chat<'_> {
                 }
                 Ok(None)
             }
+            Asked::AsItIs(_, text, _) if yes => self.says(screen, &text),
+            Asked::AsItIs(_, _, name) => {
+                screen.note("(dropped: nothing was sent)")?;
+                self.strays(name, false);
+                Ok(None)
+            }
+            Asked::Review(target, message, again) => {
+                self.go_review(screen, &target, (&message, again), yes)
+            }
+            Asked::Instead(..) => Ok(None),
             Asked::PutBack(plan) => {
                 if yes {
                     self.put_back(screen, plan)?;
@@ -344,12 +398,14 @@ impl Chat<'_> {
             screen.settle()?;
         }
         match asked {
-            Some(Asked::Send(..)) => {
+            Some(Asked::Send(..) | Asked::AsItIs(..) | Asked::Review(..)) => {
                 screen.aside("(the message shown for a yes was not sent)")?;
             }
             Some(Asked::PutBack(_)) => screen.aside("(no file was put back)")?,
-            Some(Asked::Here(lines)) => unsent += lines.len(),
-            None => {}
+            Some(Asked::Here(_, lines)) => unsent += lines.len(),
+            // It was sent, and is in the record: that nobody goes on with it is
+            // how it was.
+            Some(Asked::Instead(..)) | None => {}
         }
         match unsent {
             0 => Ok(()),
@@ -404,8 +460,9 @@ pub(super) fn answers(line: &str) -> bool {
 
 /// Whether `line` reads as the answer to a permission request.
 pub(super) fn permits(line: &str) -> bool {
-    let line = line.trim();
-    yes_or_no(line).is_some()
-        || line.parse::<usize>().is_ok()
-        || ["a", "always"].contains(&line.to_ascii_lowercase().as_str())
+    let line = line.trim().to_ascii_lowercase();
+    let number = line.strip_prefix("yes ").unwrap_or(&line).trim();
+    yes_or_no(&line).is_some()
+        || number.parse::<usize>().is_ok()
+        || ["a", "always"].contains(&line.as_str())
 }

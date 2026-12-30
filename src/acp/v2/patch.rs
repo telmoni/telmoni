@@ -1,39 +1,53 @@
 //! Changes to files, which v2 has as one patch and v1 as the text before and
 //! after each.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use crate::acp::shared::call::{self, FileChange, Part, names};
 use crate::acp::text;
 
-/// `part`, of what a call holds, as v1 has it: a change to several files, or
-/// in several places of one, is a part for each. ⚠ Where the patch and what
-/// it is said to change differ, each is shown.
-pub(super) fn parts(part: &Value) -> Vec<Value> {
+/// Whether `part`, of the things a call shows, is as the protocol has it in
+/// all that is read of it: a change to several files names each as text.
+pub(super) fn is_whole(part: &Value) -> bool {
+    let changes = part.get("changes").and_then(Value::as_array);
+    let named = changes.is_none_or(|all| all.iter().all(|change| names(change, "path")));
+    named && call::is_whole(part)
+}
+
+/// What `part`, of the things a call shows, is: a change to several files, or
+/// in several places of one, is one for each. ⚠ Where the patch and what it is
+/// said to change differ, each is told of, and so is a change that names no
+/// file.
+pub(super) fn parts(part: &Value) -> Vec<Part> {
     let changes = part.get("changes").and_then(Value::as_array);
     let Some(changes) = changes.filter(|_| text(part, "type") == Some("diff")) else {
-        return vec![part.clone()];
+        return Part::read(part).into_iter().collect();
     };
     let patch = &part["patch"];
     let known = text(patch, "format") == Some("git_patch");
     let mut files = patched(text(patch, "text").filter(|_| known).unwrap_or_default());
     let mut parts = Vec::new();
     for change in changes {
-        let of = |file: &mut Patched| file.path.as_deref() == text(change, "path");
-        let whole = json!({ "type": "diff", "path": change["path"],
-            "operation": change["operation"], "oldPath": change["oldPath"] });
-        match files
-            .extract_if(.., of)
-            .next()
-            .filter(|file| !file.runs.is_empty())
-        {
-            Some(file) => parts.extend(file.parts(&whole)),
+        // The text of it is in the patch alone.
+        let whole = FileChange {
+            old_text: None,
+            new_text: None,
+            ..FileChange::read(change)
+        };
+        let of = |file: &mut Patched| file.path == whole.path;
+        let file = files.extract_if(.., of).next();
+        match file.filter(|file| !file.runs.is_empty()) {
+            Some(file) => parts.extend(file.changes(&whole)),
             None => parts.push(whole),
         }
     }
     for file in files {
-        parts.extend(file.parts(&json!({ "type": "diff", "path": file.path })));
+        parts.extend(file.changes(&FileChange {
+            path: file.path.clone(),
+            ..FileChange::default()
+        }));
     }
-    parts
+    parts.into_iter().map(Part::Change).collect()
 }
 
 /// A file in a patch.
@@ -47,13 +61,12 @@ struct Patched {
 }
 
 impl Patched {
-    /// Each run changed in it, as a part like `whole`, which is of the file.
-    fn parts(&self, whole: &Value) -> impl Iterator<Item = Value> {
-        self.runs.iter().map(move |(was, is)| {
-            let mut part = whole.clone();
-            part["oldText"] = json!(self.was.then_some(was));
-            part["newText"] = json!(is);
-            part
+    /// Each run changed in it, as a change like `whole`, which is of the file.
+    fn changes(&self, whole: &FileChange) -> impl Iterator<Item = FileChange> {
+        self.runs.iter().map(move |(was, is)| FileChange {
+            old_text: self.was.then(|| was.clone()),
+            new_text: Some(is.clone()),
+            ..whole.clone()
         })
     }
 }
@@ -163,6 +176,8 @@ fn named(name: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     /// Each run of a patch is read as Git writes it: how long one is says
@@ -217,17 +232,21 @@ mod tests {
         ] {
             let mut change = json!({ "type": "diff", "changes": [],
                 "patch": { "format": "git_patch", "text": format!("diff --git x y\n{patch}") } });
-            let shown = |change: &Value| -> Vec<Value> { parts(change) };
-            let read: Vec<Value> = read
+            let read: Vec<Part> = read
                 .into_iter()
-                .map(|(path, was, is)| {
-                    json!({ "type": "diff", "path": path, "oldText": was, "newText": is })
+                .map(|(path, was, is): (&str, Option<&str>, &str)| {
+                    Part::Change(FileChange {
+                        path: Some(path.to_owned()),
+                        old_text: was.map(str::to_owned),
+                        new_text: Some(is.to_owned()),
+                        ..FileChange::default()
+                    })
                 })
                 .collect();
-            assert_eq!(shown(&change), read, "{patch}");
+            assert_eq!(parts(&change), read, "{patch}");
             // One in a form that is not known says nothing.
             change["patch"]["format"] = json!("git_patch_2");
-            assert_eq!(shown(&change), Vec::<Value>::new(), "{patch}");
+            assert_eq!(parts(&change), [], "{patch}");
         }
     }
 }

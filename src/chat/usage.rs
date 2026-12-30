@@ -1,14 +1,15 @@
 //! What each agent says it used: tokens, its context, and its plan's limit.
 
 use anyhow::Result;
-use serde_json::Value;
 
 use super::Chat;
 use super::changes::some;
 use super::screen::Screen;
-use crate::acp::event::Tokens;
-use crate::acp::text;
+use crate::acp::event::{Context, Limit, Tokens};
 use crate::text::printable;
+
+/// About how many characters of text one token is.
+const CHARACTERS: u64 = 4;
 
 /// What one agent has said of its use in this chat.
 #[derive(Default)]
@@ -25,21 +26,19 @@ pub(super) struct Use {
     /// How many turns said what they used, and how many did not.
     said: usize,
     unsaid: usize,
-    /// The tokens in its context and the context's size, each as it last said.
-    filled: Option<u64>,
-    size: Option<u64>,
+    /// Its context, as it last said.
+    context: Context,
     plan: Option<Plan>,
+    /// Whether its plan refused what the turn that goes on asked for; whether
+    /// that was the last word on it; and whether the person was told.
+    refused: bool,
+    at_limit: bool,
+    told: bool,
 }
 
-/// A plan's limit as an agent reports it.
+/// A plan's limit, and when its agent said so, in seconds since 1970.
 struct Plan {
-    /// Which limit, in the agent's words.
-    limit: String,
-    /// How much of it is used, from 0 to 1.
-    used: Option<f64>,
-    /// When it resets, in seconds since 1970.
-    resets: Option<u64>,
-    /// When the agent said so, in seconds since 1970.
+    limit: Limit,
     heard: u64,
 }
 
@@ -47,15 +46,30 @@ impl Plan {
     /// The limit in a few words, at `now` in seconds since 1970: how much
     /// of it is used, and how long until it resets.
     fn line(&self, now: u64) -> String {
+        let Limit {
+            name, used, resets, ..
+        } = &self.limit;
         let mut line = String::new();
-        if let Some(used) = self.used {
+        if let Some(used) = used {
             line.push_str(&format!("{:.0}% of ", used * 100.0));
         }
-        line.push_str(&format!("the {} limit", printable(&self.limit)));
-        if let Some(left) = self.resets.and_then(|resets| resets.checked_sub(now)) {
+        line.push_str(&format!("the {} limit", printable(name)));
+        if let Some(left) = resets.and_then(|resets| resets.checked_sub(now)) {
             line.push_str(&format!(", resets in {}", span(left)));
         }
         line
+    }
+
+    /// Whether it allows no more at `now`, as far as its agent said.
+    fn is_reached(&self, now: u64) -> bool {
+        let Limit {
+            used,
+            resets,
+            refused,
+            ..
+        } = &self.limit;
+        let reached = *refused || used.is_some_and(|used| used >= 1.0);
+        reached && resets.is_none_or(|resets| resets > now)
     }
 }
 
@@ -74,33 +88,45 @@ impl Use {
         all.iter_mut().find(|used| its(used))
     }
 
-    /// Keeps what a `usage_update` heard at `now` carries: how full the
-    /// context is, and the plan's limit. ⚠ The protocol has no place for a
-    /// plan's limit: Claude Code's adapter says, under a key of its own.
-    pub(super) fn heard(&mut self, update: &Value, now: u64) {
-        // What a v2 agent leaves out has not changed.
-        for (key, tokens) in [("used", &mut self.filled), ("size", &mut self.size)] {
-            if let Some(said) = update.get(key) {
-                *tokens = said.as_u64();
-            }
-        }
-        let limit = update
-            .get("_meta")
-            .and_then(|meta| meta.get("_claude/rateLimit"));
-        let Some((limit, name)) =
-            limit.and_then(|limit| Some((limit, text(limit, "rateLimitType")?)))
-        else {
-            return;
-        };
-        let window = limit.get("unifiedWindows").and_then(|all| all.get(name));
-        // Beside the limit's name where it tells of no others.
-        let said = |key| window.and_then(|window| window.get(key)).or(limit.get(key));
-        self.plan = Some(Plan {
-            limit: name.replace('_', " "),
-            used: said("utilization").and_then(Value::as_f64),
-            resets: said("resetsAt").and_then(Value::as_u64),
-            heard: now,
-        });
+    pub(super) fn context(&mut self, context: Context) {
+        self.context = context;
+    }
+
+    /// How many tokens its context has room for, of how many: none where its
+    /// agent does not say.
+    fn left(&self) -> Option<(u64, u64)> {
+        let (used, size) = (self.context.used?, self.context.size?);
+        (size > 0).then(|| (size.saturating_sub(used), size))
+    }
+
+    /// Keeps `limit`, of the plan it works on, as it said at `now`.
+    pub(super) fn limit(&mut self, limit: Limit, now: u64) {
+        self.refused = limit.refused;
+        let plan = Plan { limit, heard: now };
+        self.told &= plan.is_reached(now);
+        self.plan = Some(plan);
+    }
+
+    /// Whether its plan refused what the turn that is over asked for.
+    pub(super) fn refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
+    }
+
+    /// How far its plan is used where that allows no more at `now`, which the
+    /// turn that is over `failed` for or not: once, but for each that fails.
+    pub(super) fn reached(&mut self, now: u64, failed: bool) -> Option<String> {
+        self.at_limit = failed;
+        let plan = self.plan.as_ref().filter(|plan| plan.is_reached(now))?;
+        let told = std::mem::replace(&mut self.told, true);
+        (failed || !told).then(|| plan.line(now))
+    }
+
+    /// Counts `tokens` that were used while no turn went on.
+    pub(super) fn beside(&mut self, tokens: Tokens) {
+        self.tokens = self.tokens.saturating_add(tokens.total.unwrap_or_default());
+        self.input = self.input.saturating_add(tokens.input);
+        self.output = self.output.saturating_add(tokens.output);
+        self.cached = self.cached.saturating_add(tokens.cached);
     }
 
     /// Counts a turn that ended saying `usage` of what it used, or nothing.
@@ -108,21 +134,20 @@ impl Use {
     /// ⚠ The published protocol has no such field. A draft had it, and agents
     /// still send it to a client that did not ask for what took its place.
     fn count(&mut self, usage: Option<Tokens>) -> Option<[u64; 4]> {
-        let Some(Tokens {
-            total: Some(total),
-            input,
-            output,
-            cached,
-        }) = usage
+        let Some(
+            tokens @ Tokens {
+                total: Some(total),
+                input,
+                output,
+                cached,
+            },
+        ) = usage
         else {
             self.unsaid += 1;
             return None;
         };
         self.said += 1;
-        self.tokens = self.tokens.saturating_add(total);
-        self.input = self.input.saturating_add(input);
-        self.output = self.output.saturating_add(output);
-        self.cached = self.cached.saturating_add(cached);
+        self.beside(tokens);
         Some([total, input, output, cached])
     }
 }
@@ -136,6 +161,37 @@ impl Chat<'_> {
         Use::of(&mut self.used, &id, &title)
     }
 
+    /// Whether the agent `id` allows no more at `now`, as far as it said.
+    pub(super) fn is_at_limit(&self, id: &str, now: u64) -> bool {
+        let used = self.used.iter().find(|used| used.id == id);
+        let plan = |used: &Use| used.plan.as_ref().is_some_and(|plan| plan.is_reached(now));
+        used.is_some_and(|used| used.at_limit || plan(used))
+    }
+
+    /// What the agent `id` has told of its context is of a session it has no
+    /// more.
+    pub(super) fn begins_anew(&mut self, id: &str) {
+        for used in self.used.iter_mut().filter(|used| used.id == id) {
+            used.context = Context::default();
+        }
+    }
+
+    /// How much of its context the agent `id` has left for `text`, where it
+    /// has said. ⚠ How many tokens that takes is a guess, and told as one.
+    pub(super) fn room(&self, id: &str, text: &str) -> Option<String> {
+        let used = self.used.iter().find(|used| used.id == id)?;
+        let (left, size) = used.left()?;
+        let takes = text.chars().count() as u64 / CHARACTERS;
+        let tight = if takes >= left / 2 { "⚠ " } else { "" };
+        Some(format!(
+            "({tight}that is about {} tokens, and {} has {} of {} left)",
+            count(takes.max(1)),
+            used.title,
+            count(left),
+            count(size)
+        ))
+    }
+
     /// Counts the turn of the agent in `slot` that ended, at `now` in seconds
     /// since 1970, having used `usage` where the agent said. The line for it
     /// then: its tokens, the chat's so far, and the agent's plan's limit as
@@ -146,7 +202,14 @@ impl Chat<'_> {
         usage: Option<Tokens>,
         now: u64,
     ) -> Option<String> {
-        let [total, input, output, cached] = self.used_by(slot)?.count(usage)?;
+        let used = self.used_by(slot)?;
+        let left = used.left();
+        let Some([total, input, output, cached]) = used.count(usage) else {
+            // Its context alone is worth a line where it says no more.
+            let (left, size) = left?;
+            let (left, size) = (count(left), count(size));
+            return Some(format!("(context: {left} of {size} tokens left)"));
+        };
         let mut line = format!(
             "({} tokens: {} in, {} out",
             count(total),
@@ -164,6 +227,9 @@ impl Chat<'_> {
             "this chat"
         };
         line.push_str(&format!(" · {} {whole}", count(all)));
+        if let Some((left, _)) = left {
+            line.push_str(&format!(" · context: {} left", count(left)));
+        }
         if let Some(plan) = &self.used_by(slot)?.plan {
             line.push_str(&format!(" · plan: {}", plan.line(now)));
         }
@@ -188,6 +254,12 @@ impl Chat<'_> {
         for used in &self.used {
             let (name, what) = (used.title.clone(), "turn");
             let mut head = match (used.said, used.unsaid) {
+                (0, _) if used.tokens > 0 => format!(
+                    "{name}: {} tokens beside its {what}s: {} in, {} out",
+                    count(used.tokens),
+                    count(used.input),
+                    count(used.output)
+                ),
                 (0, 0) => format!("{name}: no {what} has ended yet"),
                 (0, unsaid) => format!(
                     "{name}: not counted: {} that said nothing",
@@ -205,25 +277,28 @@ impl Chat<'_> {
                 head.push_str(&format!(", {} cached", count(used.cached)));
             }
             lines.push((head, false));
-            if used.said > 0 && used.unsaid > 0 {
+            if used.tokens > 0 && used.unsaid > 0 {
                 let more = some(used.unsaid, what);
                 lines.push((format!("    not counted: {more} that said nothing"), false));
             }
-            if let (Some(filled), Some(size)) = (used.filled, used.size) {
+            if let (Some(filled), Some(size)) = (used.context.used, used.context.size) {
+                let left = count(size.saturating_sub(filled));
                 let (filled, size) = (count(filled), count(size));
-                lines.push((format!("    context: {filled} of {size} tokens"), false));
+                let line = format!("    context: {filled} of {size} tokens, {left} left");
+                lines.push((line, false));
             }
             if let Some(plan) = &used.plan {
-                let said = match now.saturating_sub(plan.heard) {
-                    0..60 => "just now".to_owned(),
-                    since => format!("{} ago", span(since)),
-                };
+                let said = ago(now.saturating_sub(plan.heard));
                 lines.push((format!("    plan: {}, said {said}", plan.line(now)), false));
             }
             all = all.saturating_add(used.tokens);
             unsaid += used.unsaid;
         }
-        if self.used.iter().any(|used| used.said > 0) {
+        if self
+            .used
+            .iter()
+            .any(|used| used.said > 0 || used.tokens > 0)
+        {
             let rest = if unsaid > 0 {
                 ", not counting what was not said"
             } else {
@@ -251,6 +326,14 @@ pub(crate) fn count(tokens: u64) -> String {
             let tenths = tokens.saturating_add(50_000) / 100_000;
             format!("{}.{}M", tenths / 10, tenths % 10)
         }
+    }
+}
+
+/// How long ago something was, `seconds` having gone by.
+pub(super) fn ago(seconds: u64) -> String {
+    match seconds {
+        0..60 => "just now".to_owned(),
+        seconds => format!("{} ago", span(seconds)),
     }
 }
 

@@ -1,7 +1,7 @@
 //! The chat as it happened, kept in a file as it goes: a line of JSON for
 //! each thing said or done.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -10,16 +10,29 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::brief::cut;
+use super::brief::cut_to;
 use super::files::{Files, read_path, read_paths};
 use super::handoff::Change;
+use super::notes::{Found, Notes};
+use super::review::heeds;
 use super::screen::{Screen, lines};
+use super::seats::not_again;
+use super::sessions::{Began, Sessions};
+use super::thread::Hidden;
 use super::{Chat, changes};
 use crate::acp::text;
 use crate::snapshots::How;
 
+/// What is said of a record whose last line has no end.
+const CUT_SHORT: &str = "(⚠ the last line of this chat's record was cut short as the chat ended: \
+                         what it was to keep is lost)";
+
 /// The most turns of a reopened chat drawn again.
 const REDRAWN: usize = 6;
+
+/// How a record is written, which its first row says. ⚠ Another number is for
+/// rows that this program would misread: what is only added to one keeps it.
+pub const WRITTEN_AS: u64 = 1;
 
 /// One thing that happened in the chat, as a hand-over tells it.
 pub(super) enum Entry {
@@ -45,6 +58,44 @@ pub(super) enum Entry {
     Told(Told),
 }
 
+impl Entry {
+    /// Who said it, as a list of messages has it.
+    pub(super) fn who(&self) -> String {
+        match self {
+            Self::Developer { to, .. } => format!("you to {to}"),
+            Self::Agent { by, .. } => by.clone(),
+            Self::Told(_) => "told".to_owned(),
+        }
+    }
+
+    pub(super) fn text(&self) -> &str {
+        match self {
+            Self::Developer { text, .. } | Self::Agent { text, .. } => text,
+            Self::Told(told) => &told.line,
+        }
+    }
+}
+
+/// Something said in a chat, as one who looks through its record finds it.
+pub struct Said {
+    /// Its number there, from one, as `/thread` has it.
+    pub number: usize,
+    pub who: String,
+    pub text: String,
+}
+
+/// All that was said in the chat whose record has these `rows`, in order.
+#[must_use]
+pub fn said(rows: &[Value]) -> Vec<Said> {
+    let entries = entries(rows).into_iter().zip(1..);
+    let said = entries.map(|(entry, number)| Said {
+        number,
+        who: entry.who(),
+        text: entry.text().to_owned(),
+    });
+    said.collect()
+}
+
 /// A line told of the files here.
 pub(super) struct Told {
     pub(super) line: String,
@@ -52,6 +103,8 @@ pub(super) struct Told {
     /// private by the time an agent is told.
     pub(super) names: BTreeSet<PathBuf>,
     pub(super) unnamed: String,
+    /// The number of the message it names a turn by, where it does.
+    pub(super) asked: Option<usize>,
 }
 
 /// The chat as it happened, for catching agents up and reopening it. ⚠ It
@@ -59,9 +112,20 @@ pub(super) struct Told {
 pub(super) struct Record {
     /// What a record reopened says of the files, until the chat takes it.
     pub(super) files: Files,
+    /// What was said and done. ⚠ Each has its number here, from one: that is
+    /// what a person, a note and an agent's copy of the chat name it by.
     pub(super) entries: Vec<Entry>,
+    /// What stands whoever works here, and what is kept from whom.
+    pub(super) notes: Notes,
+    pub(super) hidden: Hidden,
+    /// The sessions its agents can open again.
+    pub(super) sessions: Sessions,
+    /// The agents that review, by their ids: none of them can change a file.
+    pub(super) reviewers: BTreeSet<String>,
     /// Whether the chat was held before: what its agents used then is not kept.
     pub(super) reopened: bool,
+    /// What is wrong with the record, until the person is told, a line each.
+    pub(super) wrong: Vec<String>,
     pub(super) change: Option<Change>,
     recording: bool,
     file: Option<std::fs::File>,
@@ -77,7 +141,12 @@ impl Record {
         let mut record = Self {
             files: Files::default(),
             entries: Vec::new(),
+            notes: Notes::default(),
+            hidden: Hidden::default(),
+            sessions: Sessions::default(),
+            reviewers: BTreeSet::new(),
             reopened: false,
+            wrong: Vec::new(),
             change: None,
             recording: path.is_some(),
             file: None,
@@ -96,9 +165,11 @@ impl Record {
         };
         match opened {
             Ok(mut file) => {
+                let mut damaged = Vec::new();
                 if let Some(earlier) = &earlier {
                     let earlier = record_rows(earlier);
-                    record.entries = entries(&earlier.rows);
+                    record.recall(&earlier.rows);
+                    damaged = newly_damaged(&earlier);
                     record.change = Change::last(&earlier.rows);
                     record.files = Files::replay(&earlier.rows);
                     // End a torn row before appending, without turning it into a committed event.
@@ -107,24 +178,136 @@ impl Record {
                     {
                         return (record, Some(why.to_string()));
                     }
+                    if earlier.cut_short {
+                        record.wrong.push(CUT_SHORT.to_owned());
+                    }
                 }
                 record.file = Some(file);
                 record.path = Some(path.to_owned());
                 let opening = match earlier {
                     Some(_) => json!({ "reopened": now() }),
-                    None => json!({ "chat": 1, "cwd": cwd, "started": now() }),
+                    None => json!({ "chat": WRITTEN_AS, "cwd": cwd, "started": now() }),
                 };
                 record.write(&opening);
+                if !damaged.is_empty() {
+                    record.doubt(&damaged);
+                }
                 (record, None)
             }
-            Err(why) => (record, Some(format!("{why}"))),
+            Err(why) => {
+                // A read-only record still says which agents must review.
+                if let Some(earlier) = earlier {
+                    record.recall(&record_rows(&earlier).rows);
+                }
+                (record, Some(format!("{why}")))
+            }
         }
+    }
+
+    /// Keeps all that was said so far from every agent, the `lines` of the
+    /// record being damaged. ⚠ One of them may have said that a message is kept
+    /// from an agent, or that a decision no longer stands. It is written down,
+    /// so that what the person lets through again stays so.
+    fn doubt(&mut self, lines: &[usize]) {
+        let count = self.entries.len();
+        let all: Vec<usize> = (1..=count).collect();
+        self.keep(&json!({ "damaged": lines, "hide": all, "for": null }));
+        let which = match lines {
+            [one] => format!("line {one} of this chat's record is damaged"),
+            [first, ..] => format!(
+                "{} of this chat's record are damaged, line {first} the first",
+                changes::some(lines.len(), "line")
+            ),
+            [] => return,
+        };
+        self.wrong.push(match count {
+            0 => format!("(⚠ {which})"),
+            _ => format!(
+                "(⚠ {which}: it may have said that a message is kept from an agent. All that was \
+                 said before is kept from every agent now: /include 1-{count} lets them have it \
+                 again, and /note lists what is kept)"
+            ),
+        });
+    }
+
+    /// Has all that was written outlast the computer, where it is recorded.
+    pub(super) fn synced(&self) -> Result<()> {
+        if self.recording {
+            let file = self.file.as_ref();
+            file.context("this chat can no longer be recorded")?
+                .sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// The number of the message that began the `turn`th turn of the chat.
+    pub(super) fn asked_in(&self, turn: u64) -> Option<usize> {
+        let turn = usize::try_from(turn).ok()?;
+        let mut asked = self.entries.iter().zip(1..);
+        asked
+            .by_ref()
+            .filter(|(entry, _)| matches!(entry, Entry::Developer { .. }))
+            .nth(turn.checked_sub(1)?)
+            .map(|(_, number)| number)
     }
 
     /// Adds `entry`, written as `line`.
     pub(super) fn push(&mut self, entry: Entry, line: Value) {
-        self.entries.push(entry);
+        self.add(entry, &line);
         self.write(&line);
+    }
+
+    /// Adds `entry` to what is known here, with what its `line` keeps.
+    fn add(&mut self, entry: Entry, line: &Value) {
+        let number = self.entries.len() + 1;
+        let by = match &entry {
+            Entry::Agent { by, .. } => Some(by.as_str()),
+            _ => None,
+        };
+        self.notes.heed(line, number, by);
+        match heeds(line) {
+            Some((id, true)) => {
+                self.reviewers.insert(id.to_owned());
+            }
+            Some((id, false)) => {
+                self.reviewers.remove(id);
+            }
+            None => {}
+        }
+        self.entries.push(entry);
+    }
+
+    /// Writes `row`, which is none of the chat's messages, and heeds it.
+    pub(super) fn keep(&mut self, row: &Value) {
+        self.hidden.heed(row);
+        self.sessions.heed(row);
+        self.write(row);
+    }
+
+    /// Takes in the `rows` of a record, as when they were written.
+    fn recall(&mut self, rows: &[Value]) {
+        let mut said = entries(rows).into_iter();
+        for row in rows {
+            self.hidden.heed(row);
+            self.sessions.heed(row);
+            if speaks(row)
+                && let Some(entry) = said.next()
+            {
+                self.add(entry, row);
+            }
+        }
+        self.sessions.within(self.entries.len());
+    }
+
+    /// `row`, of a message that says `said`, with what the chat is to keep of
+    /// that; and what that is.
+    pub(super) fn with_kept(&self, row: Value, said: &str, person: bool) -> (Value, Found) {
+        let found = self.notes.found(said, person);
+        let row = with(row, "kept", some(&found.kept));
+        let row = with(row, "settled", some(&found.settled));
+        let row = with(row, "confirmed", some(&found.confirmed));
+        let row = with(row, "claimed", some(&found.claimed));
+        (row, found)
     }
 
     /// Whether it was to be written, and can be no more.
@@ -134,14 +317,8 @@ impl Record {
 
     /// Sending can proceed only once recovery can distinguish this step.
     pub(super) fn checkpoint(&mut self, line: &Value) -> Result<()> {
-        if self.recording {
-            self.write(line);
-            self.file
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("this chat can no longer be recorded"))?
-                .sync_all()?;
-        }
-        Ok(())
+        self.write(line);
+        self.synced()
     }
 
     pub(super) fn write(&mut self, line: &Value) {
@@ -162,8 +339,9 @@ impl Record {
 }
 
 impl Chat<'_> {
-    /// Draws the end of a reopened chat, from its record.
-    pub(super) fn redraw(&self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    /// Draws the end of a reopened chat, from its record, and whether its agent,
+    /// whose session `began` so, has seen that.
+    pub(super) fn redraw(&self, screen: &mut Screen<'_, '_>, began: &Began) -> Result<()> {
         let all = &self.record.entries;
         if all.is_empty() {
             return Ok(());
@@ -178,19 +356,39 @@ impl Chat<'_> {
         } else {
             format!("(reopened: {messages} before this; the last {REDRAWN} things said follow)")
         })?;
-        for entry in all.iter().skip(from) {
+        for (index, entry) in all.iter().enumerate().skip(from) {
+            let more = format!(" […cut; /thread {} shows it whole]", index + 1);
             match entry {
                 Entry::Developer { to, text } => {
-                    screen.note(&format!("> {} (to {to})", lines(&cut(text, 300))))?;
+                    let text = lines(&cut_to(text, 300, &more));
+                    screen.note(&format!("> {text} (to {to})"))?;
                 }
                 Entry::Agent { by, text, .. } => {
                     screen.note(&format!("[{by}]"))?;
-                    screen.told(&lines(&cut(text.trim_end(), 1_000)))?;
+                    screen.told(&lines(&cut_to(text.trim_end(), 1_000, &more)))?;
                 }
                 Entry::Told(told) => {
-                    screen.note(&format!("({})", cut(&told.line, 1_000)))?;
+                    screen.note(&format!("({})", cut_to(&told.line, 1_000, &more)))?;
                 }
             }
+        }
+        let seat = self.seat(self.current)?;
+        if *began == Began::Again {
+            let rest = match self.hand_over(seat) {
+                Some(_) => ": what it missed goes with your next message",
+                None => "",
+            };
+            let title = &seat.title;
+            return screen.note(&format!(
+                "({title} goes on in the session it had here{rest})"
+            ));
+        }
+        if let Some(why) = not_again(&seat.title, began) {
+            screen.note(&why)?;
+        }
+        // There is nothing it is to know where all of that is kept from it.
+        if self.hand_over(seat).is_none() {
+            return Ok(());
         }
         screen.note("(the agent has not seen these: they go with your next message, shown first)")
     }
@@ -199,13 +397,13 @@ impl Chat<'_> {
 /// The turns a record's rows hold, each signed as it was: the person's
 /// to the agent they went to, by its name, and each agent's.
 fn entries(rows: &[Value]) -> Vec<Entry> {
-    let named = |id: &str| {
-        rows.iter()
-            .find(|line| text(line, "agent") == Some(id))
-            .and_then(|line| text(line, "name"))
-            .unwrap_or(id)
-            .to_owned()
-    };
+    let mut names: HashMap<&str, &str> = HashMap::new();
+    for row in rows {
+        if let (Some(id), Some(name)) = (text(row, "agent"), text(row, "name")) {
+            names.entry(id).or_insert(name);
+        }
+    }
+    let named = |id: &str| names.get(id).copied().unwrap_or(id).to_owned();
     rows.iter()
         .filter(|line| speaks(line))
         .filter_map(|line| {
@@ -214,6 +412,7 @@ fn entries(rows: &[Value]) -> Vec<Entry> {
                     line: told.to_owned(),
                     names: read_paths(line.get("names")),
                     unnamed: text(line, "unnamed").unwrap_or(told).to_owned(),
+                    asked: asked(line),
                 }));
             }
             let said = text(line, "text")?.to_owned();
@@ -236,7 +435,7 @@ fn entries(rows: &[Value]) -> Vec<Entry> {
             });
             Some(Entry::Agent {
                 by: text(line, "signed").map_or_else(|| named(by), str::to_owned),
-                text: told(&said, text(line, "stopped").unwrap_or("end_turn")),
+                text: told(&said, stopped(line)),
                 silent: said.trim().is_empty(),
                 files: list("files")
                     .filter_map(Value::as_str)
@@ -246,6 +445,20 @@ fn entries(rows: &[Value]) -> Vec<Entry> {
             })
         })
         .collect()
+}
+
+/// The number of the message that `row`, of a line told, names a turn by.
+pub(super) fn asked(row: &Value) -> Option<usize> {
+    usize::try_from(row.get("asked")?.as_u64()?).ok()
+}
+
+/// How the turn that `line`, of a record, holds ended: null where its agent
+/// did not say. An older one has nothing there of one that finished.
+fn stopped(line: &Value) -> Option<&str> {
+    match line.get("stopped") {
+        Some(Value::Null) => None,
+        said => Some(said.and_then(Value::as_str).unwrap_or("end_turn")),
+    }
 }
 
 /// Whether a line of a record is an entry of the chat: something said in
@@ -267,9 +480,9 @@ pub struct Rows {
     /// Each row that ended and reads as JSON, in order. ⚠ A damaged one that
     /// still reads is among them: a chat reopened goes on with what there is.
     pub rows: Vec<Value>,
-    /// The first row that ended and is not as one is written, counted from
-    /// one: it does not read, or is no object with something in it.
-    pub damaged: Option<usize>,
+    /// The rows that ended and are not as one is written, counted from one:
+    /// each does not read, or is no object with something in it.
+    pub damaged: Vec<usize>,
     /// Whether the last row was cut short, as a crash leaves one. ⚠ It lacks
     /// its newline, and is none of the rows however whole it looks.
     pub cut_short: bool,
@@ -282,7 +495,7 @@ pub struct Rows {
 pub fn record_rows(holds: &[u8]) -> Rows {
     let mut read = Rows {
         rows: Vec::new(),
-        damaged: None,
+        damaged: Vec::new(),
         cut_short: false,
     };
     for (index, line) in holds.split_inclusive(|&byte| byte == b'\n').enumerate() {
@@ -297,7 +510,7 @@ pub fn record_rows(holds: &[u8]) -> Rows {
             .ok()
             .filter(|row| row.as_object().is_some_and(|fields| !fields.is_empty()));
         if whole.is_none() {
-            read.damaged.get_or_insert(index + 1);
+            read.damaged.push(index + 1);
         }
         // What is left of a damaged one, with a sign for each byte that is no text.
         let left = || serde_json::from_str(&String::from_utf8_lossy(row)).ok();
@@ -306,20 +519,30 @@ pub fn record_rows(holds: &[u8]) -> Rows {
     read
 }
 
+/// The damaged rows of `read` that no chat reopened has said are.
+fn newly_damaged(read: &Rows) -> Vec<usize> {
+    let told = read.rows.iter().filter_map(|row| row.get("damaged"));
+    let told = told.filter_map(Value::as_array).flatten();
+    let told: BTreeSet<u64> = told.filter_map(Value::as_u64).collect();
+    let new = read.damaged.iter().copied();
+    new.filter(|&row| !told.contains(&(row as u64))).collect()
+}
+
 /// Before deletion every committed row must be readable. A crash may leave
 /// a partial row at EOF or one marked with `!` by a subsequent reopen.
 pub(super) fn before_deletion(path: &Path) -> Result<Vec<Value>> {
     let held = std::fs::read(path).context("could not read the chat's record")?;
     let held = record_rows(&held);
-    if let Some(row) = held.damaged {
+    if let Some(row) = held.damaged.first() {
         bail!("row {row} of the chat's record is damaged");
     }
     Ok(held.rows)
 }
 
 /// What an agent said in a turn, as a hand-over tells it: with how the turn
-/// ended, when it did not end as the agent finishing.
-pub(super) fn told(said: &str, stopped: &str) -> String {
+/// ended, when it did not end as the agent finishing, or that it did not say.
+pub(super) fn told(said: &str, stopped: Option<&str>) -> String {
+    let stopped = stopped.unwrap_or("it did not say why");
     if stopped == "end_turn" {
         return said.to_owned();
     }
@@ -342,6 +565,11 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     options.open(path)
+}
+
+/// `all`, where there are any.
+fn some<T>(all: &[T]) -> Option<&[T]> {
+    (!all.is_empty()).then_some(all)
 }
 
 /// `row` with `key` set to `value`, when there is one.
@@ -402,7 +630,7 @@ mod tests {
     fn a_row_has_ended_once_its_newline_is_written() {
         let read = |holds: &str| {
             let read = record_rows(holds.as_bytes());
-            (read.rows, read.damaged, read.cut_short)
+            (read.rows, read.damaged.first().copied(), read.cut_short)
         };
         let (one, two) = (json!({ "chat": 1 }), json!({ "by": "fake" }));
         let both = || vec![one.clone(), two.clone()];
@@ -439,7 +667,7 @@ mod tests {
             ("null", Some(Value::Null)),
         ] {
             let read = record_rows(format!("{one}\n{{\"cut!\n{bad}\n{two}\nbroken\n").as_bytes());
-            assert_eq!(read.damaged, Some(3), "{bad:?}");
+            assert_eq!(read.damaged, [3, 5], "{bad:?}");
             let rows: Vec<Value> = [Some(one.clone()), left, Some(two.clone())]
                 .into_iter()
                 .flatten()
@@ -448,7 +676,7 @@ mod tests {
         }
         // A byte that is no text damages its row, which reads but for it.
         let read = record_rows(b"{\"text\":\"a\xf0b\"}\n");
-        assert_eq!(read.damaged, Some(1));
+        assert_eq!(read.damaged, [1]);
         assert_eq!(read.rows, [json!({ "text": "a\u{fffd}b" })]);
     }
 

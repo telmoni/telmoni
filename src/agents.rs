@@ -214,9 +214,22 @@ impl Roots {
     }
 }
 
+/// What this program has of the agents without the registry.
+fn offline() -> Offline {
+    serde_json::from_str(include_str!("../resources/acp-path.json"))
+        .expect("bundled ACP command data")
+}
+
+/// The programs that people know an agent by, each with the agent's id: what
+/// they type to start it, wherever this one was found.
+#[must_use]
+pub fn by_program() -> Vec<(String, String)> {
+    let aliases = offline().aliases.into_iter();
+    aliases.map(|alias| (alias.command, alias.id)).collect()
+}
+
 fn on_path(roots: &Roots) -> Vec<Agent> {
-    let offline: Offline = serde_json::from_str(include_str!("../resources/acp-path.json"))
-        .expect("bundled ACP command data");
+    let offline = offline();
     let cache = roots.path_cache();
     let commands = if cache.is_absolute() {
         std::fs::read(&cache)

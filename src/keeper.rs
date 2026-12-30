@@ -100,6 +100,37 @@ fn spawned(command: &mut Command) -> io::Result<Child> {
     }
 }
 
+/// Whether the process `id` still runs, one of this person's own.
+pub(crate) fn runs(id: u32) -> bool {
+    #[cfg(unix)]
+    return unix::runs(id);
+    #[cfg(not(unix))]
+    {
+        let _ = id;
+        false
+    }
+}
+
+/// A process that still runs below another, and what it was started as.
+#[derive(Debug)]
+pub(crate) struct Below {
+    pub(crate) id: u32,
+    pub(crate) parent: u32,
+    pub(crate) args: Vec<String>,
+}
+
+/// All that runs below the process `id`, each behind its parent. ⚠ Nothing is
+/// known of it but on Linux.
+pub(crate) fn below(id: u32) -> Vec<Below> {
+    #[cfg(target_os = "linux")]
+    return unix::below(id);
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = id;
+        Vec::new()
+    }
+}
+
 /// Has what `command` starts lead a process group of its own.
 #[cfg(unix)]
 pub(crate) fn own_group(command: &mut Command) {
@@ -322,6 +353,11 @@ mod unix {
             .map(Pid::from_raw)
     }
 
+    /// Whether `id` is of a process that this one may end.
+    pub(super) fn runs(id: u32) -> bool {
+        pid(id).is_some_and(|id| kill(id, None).is_ok())
+    }
+
     /// Ends what is left of `group`.
     pub(super) fn end_group(group: u32) {
         if let Some(group) = pid(group) {
@@ -372,25 +408,59 @@ mod unix {
     /// started: the agent's group alone where `/proc` cannot be read.
     #[cfg(target_os = "linux")]
     fn left(agent: Pid) -> Vec<Pid> {
-        let Ok(listed) = std::fs::read_dir("/proc") else {
+        let Some(all) = running() else {
             return of_group(agent);
         };
-        let all: Vec<(i32, i32)> = listed
-            .flatten()
-            .filter_map(|entry| {
-                let id = entry.file_name().to_str()?.parse().ok()?;
-                let stat = std::fs::read(entry.path().join("stat")).ok()?;
-                let (parent, running) = parent(&String::from_utf8_lossy(&stat))?;
-                running.then_some((id, parent))
-            })
-            .collect();
-        let mut found = vec![nix::unistd::getpid().as_raw()];
-        let mut at = 0;
-        while let Some(&one) = found.get(at) {
-            found.extend(all.iter().filter(|(_, of)| *of == one).map(|(id, _)| *id));
-            at += 1;
+        let found = under(&all, nix::unistd::getpid().as_raw());
+        found.into_iter().map(|(id, _)| Pid::from_raw(id)).collect()
+    }
+
+    /// Every process still running, and its parent.
+    #[cfg(target_os = "linux")]
+    fn running() -> Option<Vec<(i32, i32)>> {
+        let listed = std::fs::read_dir("/proc").ok()?.flatten();
+        let all = listed.filter_map(|entry| {
+            let id = entry.file_name().to_str()?.parse().ok()?;
+            let stat = std::fs::read(entry.path().join("stat")).ok()?;
+            let (parent, running) = parent(&String::from_utf8_lossy(&stat))?;
+            running.then_some((id, parent))
+        });
+        Some(all.collect())
+    }
+
+    /// Those of `all` that `top`, or one it started, started, each behind its
+    /// parent.
+    #[cfg(target_os = "linux")]
+    fn under(all: &[(i32, i32)], top: i32) -> Vec<(i32, i32)> {
+        let mut found = Vec::new();
+        let mut at = Some(top);
+        for next in 0.. {
+            let Some(one) = at else {
+                break;
+            };
+            found.extend(all.iter().filter(|(_, of)| *of == one));
+            at = found.get(next).map(|(id, _)| *id);
         }
-        found.into_iter().skip(1).map(Pid::from_raw).collect()
+        found
+    }
+
+    /// All that runs below the process `id`, as [`super::below`] has it.
+    #[cfg(target_os = "linux")]
+    pub(super) fn below(id: u32) -> Vec<Below> {
+        let all = running().unwrap_or_default();
+        let found = i32::try_from(id).map_or_else(|_| Vec::new(), |id| under(&all, id));
+        let one = |(id, parent): (i32, i32)| {
+            let args = std::fs::read(format!("/proc/{id}/cmdline")).ok()?;
+            let args = args.split(|&byte| byte == 0).filter(|arg| !arg.is_empty());
+            Some(Below {
+                id: id.unsigned_abs(),
+                parent: parent.unsigned_abs(),
+                args: args
+                    .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                    .collect(),
+            })
+        };
+        found.into_iter().filter_map(one).collect()
     }
 
     /// The parent a process's `stat` names, and whether it is still running.

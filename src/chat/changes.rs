@@ -11,8 +11,10 @@ use super::Chat;
 use super::call::on_one_line;
 use super::diff::diff;
 use super::files::{Last, Step, all_saved, inside, unseen};
-use super::record::{Entry, Told, with};
+use super::names::as_name;
+use super::record::{Entry, Told, asked, with};
 use super::screen::Screen;
+use crate::acp::event::FileChange;
 use crate::snapshots::{Change, How, Notes, Store};
 use crate::text::printable;
 
@@ -70,6 +72,21 @@ impl Chat<'_> {
     /// since they were last seen: outside a turn, or with nothing to say
     /// how. None where no snapshot can be taken.
     pub(super) fn look(&mut self, screen: &mut Screen<'_, '_>) -> Result<Option<String>> {
+        self.look_for_changes(screen, OUTSIDE)
+    }
+
+    pub(super) fn look_during_review(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+    ) -> Result<Option<String>> {
+        self.look_for_changes(screen, "Files changed during review, source unknown: ")
+    }
+
+    fn look_for_changes(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        description: &str,
+    ) -> Result<Option<String>> {
         let Some(now) = self.snapshot(screen)? else {
             return Ok(None);
         };
@@ -95,7 +112,8 @@ impl Chat<'_> {
             let changes = self.since(&before, &now);
             let older = changes.as_ref().map(|all| self.files.older(&begun, all));
             let row = with(row, "older", older.and_then(|older| all_saved(&older)));
-            let asked = quoted(&begun.asked);
+            let row = with(row, "asked", self.record.asked_in(begun.turn));
+            let (by, asked) = (as_name(&by), quoted(&begun.asked));
             let changed = self.listed(changes, (&before, &now));
             let line =
                 format!("{by}'s turn ({asked}) {how}; since it began, by it or outside it: ");
@@ -116,7 +134,7 @@ impl Chat<'_> {
                 "Files here changed in an agent's turn or outside one, with no snapshot of them \
                  taken then to say which: "
             }
-            _ => OUTSIDE,
+            _ => description,
         };
         let row = with(row, "notes", self.files.noted(Some(&now)));
         self.tell(screen, line.to_owned(), changed, row)?;
@@ -143,6 +161,7 @@ impl Chat<'_> {
             unnamed: format!("{line}{UNNAMED}"),
             line: line + &names.said,
             names: names.files.into_iter().collect(),
+            asked: asked(&row),
         };
         let mut row = with(row, "told", Some(&told.line));
         if !told.names.is_empty() {
@@ -680,7 +699,12 @@ fn drawn(store: &Store, change: &Change, (from, to): (&str, &str), unsure: &Unsu
     };
     let mut drawn = match sides {
         Ok((old, new)) => diff(
-            &json!({ "path": name, "oldText": old, "newText": new }),
+            &FileChange {
+                path: Some(name.to_owned()),
+                old_text: Some(old),
+                new_text: Some(new),
+                ..FileChange::default()
+            },
             false,
         ),
         Err(why) => vec![

@@ -3,42 +3,59 @@
 //! A line can name another agent or model, and the chat moves to it,
 //! sending it what it missed.
 
+mod beside;
 mod brief;
 mod call;
 mod changes;
+mod danger;
 mod diff;
 mod files;
+mod folder;
 mod handoff;
+mod limit;
+mod mentions;
 mod message;
 mod names;
+mod notes;
 mod options;
-mod output;
 mod permission;
 mod questions;
 mod record;
+mod review;
 mod screen;
 mod seats;
+mod sessions;
+mod shared;
+mod shell;
+mod shorten;
+mod thread;
 mod turn;
 mod undo;
 mod usage;
 
+pub use handoff::EDITED;
 pub use names::Name;
-pub use record::{Rows, from_person, now, record_rows};
+pub use record::{Rows, Said, WRITTEN_AS, from_person, now, record_rows, said};
 pub use seats::Other;
+pub use shared::{erase, unshare};
 pub use undo::finish;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, bail};
 use files::Files;
+use folder::Folder;
 use handoff::{NOT_SENT, Recipient};
+use mentions::Led;
 use names::{Command, HELP, addressed, command, quits};
 use options::{Listed, Wanted};
+use permission::Ask;
 use questions::{Asked, Astray, Leaving, Line, Pending};
 use record::Record;
 use screen::{Screen, plain};
@@ -47,8 +64,8 @@ use serde_json::Value;
 use turn::Turn;
 use usage::Use;
 
-use crate::acp::event::{Tokens, ToolCall, Usage};
-use crate::acp::{AgentEvent, Incoming, Process, Protocol, RpcError, text};
+use crate::acp::event::{Content, Source, Usage};
+use crate::acp::{AgentEvent, Happened, Incoming, Left, Offered, Process, RpcError, text};
 use crate::text::printable;
 
 /// What a chat waits on: its agents, each by the slot it was started in,
@@ -57,7 +74,9 @@ use crate::text::printable;
 pub enum Event {
     Agent(usize, Incoming),
     /// A line of a pipe's, without its newline. Nobody reads what it
-    /// answers, so it answers whatever is asked when its turn comes.
+    /// answers, so it answers whatever is asked when its turn comes. ⚠ Not
+    /// for whoever answers what it was shown, an editor as little as a
+    /// person: by the time the line is taken the question may be another.
     Line(String),
     /// A line typed at a terminal, without its newline, and when. ⚠ It
     /// answers only a question that was there to be read.
@@ -91,15 +110,19 @@ pub struct Terminal<'a> {
 
 /// Where a chat is held and what it can reach beyond its first agent.
 pub struct Place<'a> {
+    /// The chat's id, by which each event says whose it is.
+    pub thread: &'a str,
     /// The folder every agent works in.
     pub cwd: &'a Path,
     /// The first agent's id.
     pub first: &'a str,
-    /// The highest version of ACP offered to each.
-    pub offered: Protocol,
+    /// The versions of ACP offered to an agent, by its id.
+    pub offered: &'a dyn Fn(&str) -> Offered,
     /// The person's other agents found on this machine, by id and name: the
     /// ones a line can name.
     pub agents: Vec<(String, String)>,
+    /// What else a line can call one of them, each with the agent's id.
+    pub called: Vec<(String, String)>,
     /// Asks the other agents what they can do, when their models are needed,
     /// and waits for none of them once it is told that is enough.
     pub others: &'a (dyn Fn(&AtomicBool) -> Vec<Other> + Sync),
@@ -107,6 +130,14 @@ pub struct Place<'a> {
     pub start: &'a dyn Fn(&str, usize) -> Result<Process>,
     /// The file the chat's record is written to; none keeps it in memory.
     pub record: Option<PathBuf>,
+    /// Exact ACP mode ids the person trusts each agent to enforce for reviews.
+    pub reviews: Option<&'a BTreeMap<String, String>>,
+    /// The folder in which each chat says what it is at in `cwd`, where only one
+    /// agent of one chat is at work then: none keeps nobody out.
+    pub folders: Option<PathBuf>,
+    /// The folder of the copies that agents can read of their chats: none
+    /// writes them none.
+    pub shared: Option<PathBuf>,
     /// The folder the chat's snapshots of the files in `cwd` are kept in,
     /// and what Git needs of the environment to honour the person's ignore
     /// rules; none takes no snapshot.
@@ -156,9 +187,10 @@ pub fn run(
     run_with_events(first, events, out, beside, terminal, place, &mut |_, _| {})
 }
 
-/// Like [`run`], reporting each agent's events in order, by its slot.
-/// ⚠ These can contain private material, including thoughts that never go
-/// to the terminal, the chat record or the next agent.
+/// Like [`run`], telling `report` of all that each agent does, in order, and
+/// whose it is: the chat is drawn from the same. ⚠ An event can contain
+/// private material, thoughts among it, that never goes to the terminal, the
+/// chat's record or the next agent.
 pub fn run_with_events(
     first: Process,
     events: &Receiver<Event>,
@@ -166,7 +198,7 @@ pub fn run_with_events(
     beside: &mut dyn Write,
     terminal: Option<Terminal<'_>>,
     place: Place<'_>,
-    report: &mut dyn FnMut(usize, AgentEvent<'_>),
+    report: &mut dyn FnMut(&Source, &AgentEvent),
 ) -> Result<()> {
     let (mut record, unrecorded) = Record::open(place.record.as_deref(), place.cwd);
     let files = std::mem::take(&mut record.files).kept_in(place.files.clone(), place.cwd);
@@ -193,16 +225,22 @@ pub fn run_with_events(
         bound: None,
         astray: None,
         before: None,
+        folder: Folder::new(place.folders.clone(), place.cwd, place.thread),
+        thread: Arc::from(place.thread),
         place,
     };
-    let mut screen = Screen::new(out, beside, terminal);
+    let mut screen = Screen::new(out, beside, chat.place.cwd, terminal);
     // A line can be typed, and so name something, while the first agent starts.
     if let Some(names) = screen.names() {
         names(chat.names());
     }
     // What an undo that was cut short took away is back though none opens.
+    if chat.files.cut.is_some() && !chat.holds(&mut screen, None, &folder::OPENING)? {
+        return Ok(());
+    }
     chat.files.tidied();
-    let seat = chat.open(first, 0, chat.place.first.to_owned())?;
+    let (seat, began) = chat.seated(Some(first), 0, chat.place.first)?;
+    chat.current = seat.slot;
     let heading = format!("{} {}", seat.title, seat.version);
     chat.seats.push(seat);
     chat.opened = true;
@@ -212,7 +250,17 @@ pub fn run_with_events(
     if let Some(why) = unrecorded {
         screen.note(&format!("(this chat is not recorded: {why})"))?;
     }
-    chat.redraw(&mut screen)?;
+    chat.redraw(&mut screen, &began)?;
+    let seat = chat.seat(chat.current)?;
+    if chat.reviews(&seat.id) {
+        screen.note(&format!(
+            "({} still reviews here. Its provider mode will be checked before sending.)",
+            seat.title
+        ))?;
+    }
+    for line in std::mem::take(&mut chat.record.wrong) {
+        screen.note(&line)?;
+    }
     // A reopened chat says what changed in the files while it was closed.
     if chat.files.seen() {
         chat.recover(&mut screen)?;
@@ -232,6 +280,11 @@ pub fn run_with_events(
         .and_then(|()| screen.settle())
         .and_then(|()| chat.unsend(&mut screen))
         .and_then(|()| screen.end_line());
+    // Nobody is there to hear how what is left would end.
+    let slots: Vec<usize> = chat.seats.iter().map(|seat| seat.slot).collect();
+    for slot in slots {
+        chat.gone(slot)?;
+    }
     held.and(left)
 }
 
@@ -263,6 +316,7 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn
             names(chat.names());
         }
         if turn.is_none() {
+            chat.rests();
             chat.hear_deferred(screen, false)?;
             chat.renew(screen)?;
             match chat.next_line() {
@@ -276,11 +330,8 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn
                 None if !chat.deferred.is_empty() => {}
                 None => {
                     if !prompted {
-                        screen.hint(if chat.pending.is_some() {
-                            "yes or no? "
-                        } else {
-                            "> "
-                        })?;
+                        let asked = chat.pending.as_ref().map(|pending| &pending.asked);
+                        screen.hint(asked.map_or("> ", Asked::waits_for))?;
                     }
                     prompted = true;
                     if std::mem::take(&mut going) {
@@ -301,14 +352,13 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn
             Event::InputClosed => {
                 chat.input_closed = true;
                 if let Some(turn) = turn.as_mut() {
-                    turn.refuse_all(chat.agent(turn.slot)?, screen)?;
+                    chat.refuse_all(screen, turn)?;
                 }
                 continue;
             }
             Event::Interrupt => match turn.as_mut() {
                 Some(turn) if !turn.cancelling => {
-                    chat.cancel(screen, turn)?;
-                    screen.note("(stopping this turn; interrupt again to end the chat)")?;
+                    chat.stops(screen, turn)?;
                     continue;
                 }
                 // ⚠ Pressed to stop the turn: it ended as the key went down.
@@ -338,7 +388,7 @@ struct Chat<'a> {
     /// What came while something else was waited for, in order.
     deferred: VecDeque<Event>,
     events: &'a Receiver<Event>,
-    report: &'a mut dyn FnMut(usize, AgentEvent<'_>),
+    report: &'a mut dyn FnMut(&Source, &AgentEvent),
     /// Lines typed while an agent was busy, taken in order when none is.
     held: VecDeque<Line>,
     input_closed: bool,
@@ -371,6 +421,10 @@ struct Chat<'a> {
     /// The agent that worked before the chat moved, until the one it moved
     /// to has finished a turn: a first turn that fails goes back to it.
     before: Option<usize>,
+    /// The folder its agents work in, held for the one that does.
+    folder: Folder,
+    /// The chat's id.
+    thread: Arc<str>,
     place: Place<'a>,
 }
 
@@ -411,6 +465,7 @@ impl Chat<'_> {
                 {
                     let (_, _, wanted) = self.unheard.remove(at);
                     self.answered(screen, slot, &wanted, &result)?;
+                    self.check_review(screen, turn.as_mut().filter(|t| t.slot == slot))?;
                 }
             }
             Incoming::Closed => self.closed(screen, turn, slot)?,
@@ -427,16 +482,15 @@ impl Chat<'_> {
         slot: usize,
         params: &Value,
     ) -> Result<bool> {
-        let current = self.current;
+        let mut turn = turn.filter(|turn| turn.slot == slot);
         let Ok(seat) = self.seat_mut(slot) else {
             return Ok(true);
         };
-        let Some(update) = seat.session.heard(params) else {
-            return Ok(true);
-        };
-        let update = &*update;
-        let kind = text(update, "sessionUpdate").unwrap_or_default();
-        match kind {
+        let own = seat.session.is_its(params);
+        let update = &params["update"];
+        let kind = text(update, "sessionUpdate").filter(|_| own);
+        let mut only_drawn = false;
+        match kind.unwrap_or_default() {
             "config_option_update" => {
                 self.options_said(screen, slot, update.get("configOptions"))?;
             }
@@ -447,68 +501,199 @@ impl Chat<'_> {
                 seat.commands_by = None;
                 seat.commands = Seat::commands_from(update);
             }
-            "usage_update" => {
-                if let Some(used) = self.used_by(slot) {
-                    used.heard(update, now());
-                }
-                (self.report)(slot, AgentEvent::Usage(Usage::Context(update)));
-            }
-            "token_usage" => {
-                if let Some(turn) = turn.filter(|turn| turn.slot == slot)
-                    && let Some(tokens) = Tokens::of_call(&update["usage"])
-                {
-                    turn.used(tokens);
-                    (self.report)(slot, AgentEvent::Usage(Usage::Tokens(tokens)));
-                }
-            }
-            "state_update" => {
-                if let Some(begins) = seat.session.state(update)
-                    && let Some(turn) = turn.filter(|turn| turn.slot == slot)
-                {
+            "state_update" => match (seat.session.state(update), &mut turn) {
+                (Some(begins), Some(turn)) => {
                     turn.state(begins, update);
-                }
-            }
-            // What an agent not working now says has nobody to read it.
-            _ if slot != current => return Ok(true),
-            _ => {
-                let late = seat.over.goes_on(update);
-                // A tool of a turn that has ended was drawn with it, and so
-                // was a message that is now told whole.
-                if late && matches!(kind, "tool_call_update" | "agent_message") {
-                    return Ok(true);
-                }
-                // ⚠ What is left of an earlier message is drawn, since it was
-                // said, and is no part of the answer being recorded.
-                let turn = turn.filter(|turn| turn.slot == slot);
-                let event = AgentEvent::update(update);
-                let draws = turn.as_ref().is_none_or(|turn| !turn.undrawn);
-                let proposed = match turn {
-                    Some(turn) if !late => turn.heard(event, update, self.place.cwd),
-                    _ => None,
-                };
-                if let Some(event) = event {
-                    (self.report)(slot, event);
-                    if let AgentEvent::ToolCall(call) = event
-                        && !call.failed()
-                    {
-                        // What a call said it changes only as it asked is
-                        // what it changed, once it says that it is done.
-                        let made = proposed.as_ref().map_or(call, |fields| ToolCall {
-                            announced: false,
-                            fields,
-                        });
-                        for change in made.changes() {
-                            (self.report)(slot, AgentEvent::FileChange(change));
-                        }
-                    }
-                    if draws {
-                        screen.update(slot, event)?;
+                    // ⚠ Told to stop while it rested, an agent had nothing to
+                    // stop, and need not say so: it is told again as it goes
+                    // to work on what was stopped.
+                    if begins && turn.cancelling {
+                        seat.stop();
                     }
                 }
-                return Ok(true);
-            }
+                // The same where the turn is over by now: once.
+                (Some(true), None) if std::mem::take(&mut seat.stop_owed) => {
+                    seat.stop();
+                    let title = seat.title.clone();
+                    screen.beside_turn(&format!(
+                        "({title} went to work on the message that was stopped: it is told to \
+                         stop again)"
+                    ))?;
+                }
+                _ => {}
+            },
+            _ => only_drawn = true,
         }
-        Ok(false)
+        if matches!(kind, Some("config_option_update" | "current_mode_update")) {
+            self.check_review(screen, turn.as_deref_mut())?;
+        }
+        let happened = self.seat_mut(slot)?.session.heard(params);
+        if only_drawn
+            && own
+            && let Some(turn) = &mut turn
+        {
+            turn.updated(update);
+        }
+        // ⚠ What comes to go on while its agent is in no turn has no end of a
+        // turn to be said at. Anything it tells then can be word of that: it
+        // can go to work by itself, and a command of its can end unsaid.
+        let told =
+            |one: &Happened| matches!(one.event, AgentEvent::Background(_) | AgentEvent::Agent(_));
+        let (beside, told) = (turn.is_none(), happened.iter().any(told));
+        for happened in happened {
+            self.happened(screen, turn.as_deref_mut(), slot, happened)?;
+        }
+        if beside {
+            self.comes_to_go_on(screen, slot, told)?;
+        }
+        Ok(only_drawn)
+    }
+
+    /// Takes what `happened` with the agent in `slot`: what is part of `turn`,
+    /// its own, is kept of that; whoever is told of events is; and what a
+    /// person is to see is drawn.
+    fn happened(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: Option<&mut Turn>,
+        slot: usize,
+        happened: Happened,
+    ) -> Result<()> {
+        let Happened {
+            session,
+            turn: number,
+            event,
+        } = happened;
+        let working = slot == self.current;
+        let seat = self.seat(slot)?;
+        // Another agent that its agent started talks to that one, not to the
+        // person.
+        let own = session == *seat.session.id();
+        let title = seat.title.clone();
+        let source = self.source(slot, session, number)?;
+        // ⚠ What is left of an earlier turn, or of work beside this one, is no
+        // part of the answer being recorded.
+        let now = match &turn {
+            Some(turn) => number == Some(turn.number),
+            None => number.is_none(),
+        };
+        let draws = turn.as_ref().is_none_or(|turn| !turn.undrawn);
+        // One begun between turns and told whole in this is part of its answer.
+        let whole = matches!(&event, AgentEvent::Text(said)
+            if number.is_none() && matches!(said.content, Content::Whole(_)));
+        let mut unused = None;
+        match (turn, &event) {
+            // Whatever that is of, it is used as this goes on.
+            (Some(turn), AgentEvent::Usage(Usage::Tokens(tokens))) => turn.uses(*tokens),
+            (None, AgentEvent::Usage(Usage::Tokens(tokens))) => unused = Some(*tokens),
+            (turn, AgentEvent::PermissionRequest(request)) => {
+                // ⚠ Told as the person is asked by now, with the answers that
+                // has: nobody is told of one that nobody is asked.
+                let asks = turn.map(|turn| turn.asks.iter_mut());
+                let its = |ask: &&mut Ask| ask.is(&source, &request.id);
+                let Some(ask) = asks.and_then(|mut asks| asks.find(its)) else {
+                    return Ok(());
+                };
+                ask.hear(request, self.place.cwd);
+                let asked = AgentEvent::PermissionRequest(ask.request.clone());
+                self.report(&source, &asked);
+                return Ok(());
+            }
+            (Some(turn), event) if now || whole => turn.heard(&source, event, own),
+            // ⚠ What it says with no turn going on is drawn, and no answer
+            // holds it: it is kept apart, as said after its turn. Not what
+            // nobody was shown: one not working now has nobody to read it.
+            (None, AgentEvent::Text(message)) if own && working && number.is_none() => {
+                let seat = self.seat_mut(slot)?;
+                if seat.had_turn {
+                    seat.said_late.hear(message, false);
+                }
+            }
+            _ => {}
+        }
+        if let Some(tokens) = unused
+            && let Some(used) = self.used_by(slot)
+        {
+            used.beside(tokens);
+        }
+        match &event {
+            AgentEvent::Usage(Usage::Context(context)) if own => {
+                let context = context.clone();
+                if let Some(used) = self.used_by(slot) {
+                    used.context(context);
+                }
+            }
+            AgentEvent::Usage(Usage::Limit(limit)) => {
+                let limit = limit.clone();
+                if let Some(used) = self.used_by(slot) {
+                    used.limit(limit, record::now());
+                }
+            }
+            _ => {}
+        }
+        if let AgentEvent::ToolCall(told) = &event
+            && let Some(command) = told.call.command()
+        {
+            self.seat_mut(slot)?.beside.ran(command);
+        }
+        self.report(&source, &event);
+        if !draws {
+            return Ok(());
+        }
+        match &event {
+            // What an agent not working now says has nobody to read it.
+            AgentEvent::Text(message) if own && working => {
+                screen.says(&source, message, &title, now)
+            }
+            AgentEvent::ToolCall(told) => screen.call(&source, told, &title, now && working),
+            AgentEvent::Agent(started) => screen.started(&source, started, &title, now && working),
+            _ => Ok(()),
+        }
+    }
+
+    /// The agent in `slot` is gone, or nobody hears it any more: nothing of it
+    /// goes on.
+    fn gone(&mut self, slot: usize) -> Result<()> {
+        self.keeps_late(slot)?;
+        let given_up = self.seat_mut(slot)?.session.settle(Left::Gone);
+        self.reports(slot, given_up)
+    }
+
+    /// Tells whoever is told of events of `event`.
+    fn report(&mut self, source: &Source, event: &AgentEvent) {
+        (self.report)(source, event);
+    }
+
+    /// Tells only that of what `happened` with the agent in `slot`: what no
+    /// agent has said itself is not drawn.
+    fn reports(&mut self, slot: usize, happened: Vec<Happened>) -> Result<()> {
+        for Happened {
+            session,
+            turn,
+            event,
+        } in happened
+        {
+            let source = self.source(slot, session, turn)?;
+            self.report(&source, &event);
+        }
+        Ok(())
+    }
+
+    /// Whose an event of the agent in `slot` is, in `session` and as part of
+    /// `turn`.
+    fn source(&self, slot: usize, session: Arc<str>, turn: Option<usize>) -> Result<Source> {
+        Ok(Source {
+            thread: Arc::clone(&self.thread),
+            agent: Arc::from(self.seat(slot)?.id.as_str()),
+            session,
+            turn,
+        })
+    }
+
+    /// Whose the events of `turn` itself are.
+    fn source_of(&self, turn: &Turn) -> Result<Source> {
+        let session = Arc::clone(self.seat(turn.slot)?.session.id());
+        self.source(turn.slot, session, Some(turn.number))
     }
 
     /// The agent in `slot` has stopped. One that joined and has finished no
@@ -525,6 +710,8 @@ impl Chat<'_> {
         };
         let (id, title) = (seat.id.clone(), seat.title.clone());
         screen.end_line()?;
+        self.gone(slot)?;
+        screen.unwatches(&id);
         let working = slot == self.current;
         if working && self.before.is_none_or(|before| self.seat(before).is_err()) {
             return Err(Stopped { id }.into());
@@ -560,7 +747,9 @@ impl Chat<'_> {
         let awaited = self.pending.take_if(|pending| match &pending.asked {
             Asked::Send(Recipient::Open(to), _) => *to == slot,
             Asked::Send(Recipient::Retry(target), _) => target.id == gone.id,
-            Asked::Here(_) | Asked::PutBack(_) => false,
+            // ⚠ It was asked of that agent: a yes is none for the next one.
+            Asked::Here(to, _) | Asked::AsItIs(to, _, _) => *to == slot,
+            Asked::Review(..) | Asked::Instead(..) | Asked::PutBack(_) => false,
         });
         if let Some(pending) = &awaited {
             self.gone = Some(pending.shown);
@@ -581,7 +770,23 @@ impl Chat<'_> {
         }
         match self.deferred.pop_front() {
             Some(event) => Ok(event),
-            None => self.events.recv().map_err(|_| anyhow!(INPUT_LOST)),
+            None => loop {
+                // ⚠ No agent says when a command of its is over that it no
+                // longer watches, and no chat when it lets go of the folder
+                // that work begun with no message is to have.
+                let looks = !in_turn && (self.folder.is_held() || self.folder.is_wanted());
+                let next = if looks {
+                    self.events.recv_timeout(folder::LOOK)
+                } else {
+                    let next = self.events.recv();
+                    next.map_err(|_| RecvTimeoutError::Disconnected)
+                };
+                match next {
+                    Ok(event) => return Ok(event),
+                    Err(RecvTimeoutError::Timeout) => self.rests(),
+                    Err(RecvTimeoutError::Disconnected) => bail!(INPUT_LOST),
+                }
+            },
         }
     }
 
@@ -637,7 +842,8 @@ impl Chat<'_> {
         {
             return Ok(None);
         }
-        let line = line.text.as_str();
+        let typed = line;
+        let line = typed.text.as_str();
         if let Some((command, rest)) = command(line) {
             match (command, rest) {
                 (Command::Model, "") => self.list_models(screen)?,
@@ -656,10 +862,19 @@ impl Chat<'_> {
                     None => screen.aside("(no handoff recorded in this chat)")?,
                 },
                 (Command::Retry, "") => self.retry(screen)?,
+                (Command::Thread, rest) => self.thread(screen, rest)?,
+                (Command::Note, rest) => self.note(screen, rest)?,
+                (Command::Pin, rest) => self.pin(screen, rest)?,
+                (Command::Unpin, rest) => self.unpin(screen, rest)?,
+                (Command::Exclude, rest) => self.exclude(screen, rest, true)?,
+                (Command::Include, rest) => self.exclude(screen, rest, false)?,
                 (Command::Help, "") => {
                     screen.listed(&HELP.lines().map(plain).collect::<Vec<_>>())?
                 }
                 (Command::Usage, "") => self.usage(screen, now())?,
+                (Command::Stop, "") => self.stop_beside(screen, None)?,
+                (Command::Keep, "") => self.keep_beside(screen, None)?,
+                (Command::Reviewer, rest) => return self.review(screen, rest),
                 (Command::Redo, "") => self.redo(screen)?,
                 // A bare /quit or /exit was taken before any pending question.
                 (
@@ -667,6 +882,8 @@ impl Chat<'_> {
                     | Command::Retry
                     | Command::Help
                     | Command::Usage
+                    | Command::Stop
+                    | Command::Keep
                     | Command::Redo
                     | Command::Quit
                     | Command::Exit,
@@ -693,15 +910,40 @@ impl Chat<'_> {
                 self.strays(format!("`{}`", printable(name)), false);
                 return Ok(None);
             };
-            let turn = self.go(screen, &target, message)?;
+            let said = format!("/{name}");
+            let Some((target, message)) = self.one_alone(screen, target, &said, message)? else {
+                return Ok(None);
+            };
+            self.tell_mentions(screen, message, None)?;
+            let turn = self.go_to(screen, target, message, typed.at.is_some(), None)?;
             if turn.is_some() {
                 self.may_have_asked();
             }
             return Ok(turn);
         }
+        match self.led(screen, &typed)? {
+            Some(Led::To(target, name, message)) => {
+                if !message.is_empty() {
+                    self.tell_mentions(screen, message, Some((&target, name)))?;
+                }
+                let turn = self.go_to(screen, target, message, typed.at.is_some(), None)?;
+                if turn.is_some() {
+                    self.may_have_asked();
+                }
+                return Ok(turn);
+            }
+            Some(Led::Nowhere) => return Ok(None),
+            Some(Led::Here) | None => {}
+        }
+        self.says(screen, line)
+    }
+
+    /// Sends `text`, as it is, to the agent working now.
+    fn says(&mut self, screen: &mut Screen<'_, '_>, text: &str) -> Result<Option<Turn>> {
+        self.tell_mentions(screen, text, None)?;
         // The first message since the chat moved hands work over too.
         let hands_over = self.before.is_some();
-        let turn = self.send(screen, line, None, false)?;
+        let turn = self.send(screen, text, None, false, None)?;
         if hands_over && turn.is_some() {
             self.may_have_asked();
         }

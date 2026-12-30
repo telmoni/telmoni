@@ -1,72 +1,22 @@
-//! A tool call as far as its agent has described it: what the chat draws it
-//! by, and what a person who is asked to allow it is shown.
+//! A tool call as a person sees it: what the chat draws it by, and what one
+//! who is asked to allow it is shown.
 
 use std::path::Path;
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use super::diff::{diff, repeats};
-use crate::acp::text;
+use crate::acp::event::{Block, Call, FileChange, Kind, Part};
 use crate::text::{exact, quoted};
 
-/// What an agent says of a call, its state and what it printed aside.
-const FIELDS: [&str; 7] = [
-    "toolCallId",
-    "title",
-    "name",
-    "kind",
-    "locations",
-    "content",
-    "rawInput",
-];
-
-/// A tool call, each field as its agent last gave it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Call(Map<String, Value>);
-
 impl Call {
-    /// Takes what `update` says of it: what that leaves out, or gives as
-    /// null, stays as it was.
-    pub(super) fn hear(&mut self, update: &Value) {
-        for field in FIELDS {
-            if let Some(said) = update.get(field).filter(|said| !said.is_null()) {
-                self.0.insert(field.to_owned(), said.clone());
-            }
-        }
-    }
-
-    /// Lets go of all but what kind of call it is, once it is over: what an
-    /// agent read and wrote may be long.
-    pub(super) fn over(&mut self) {
-        self.0.retain(|field, _| field == "kind");
-    }
-
-    fn text(&self, field: &str) -> &str {
-        self.0
-            .get(field)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-    }
-
-    pub(super) fn id(&self) -> &str {
-        self.text("toolCallId")
-    }
-
-    pub(super) fn title(&self) -> &str {
-        self.text("title")
-    }
-
-    pub(super) fn kind(&self) -> &str {
-        self.text("kind")
-    }
-
     /// Whether it is said to run a command: by its kind or, where that says
     /// nothing of it, by its input. ⚠ What a tool that edits calls a command
     /// is none: it is what that does with a file.
     pub(super) fn runs(&self) -> bool {
-        match self.kind() {
-            "execute" => true,
-            "" | "other" => self.command().is_some(),
+        match self.kind {
+            Kind::Execute => true,
+            Kind::Other => self.command().is_some(),
             _ => false,
         }
     }
@@ -75,37 +25,24 @@ impl Call {
     /// its title only standing in for one, or without a word of its input:
     /// none then.
     pub(super) fn written(&self) -> Option<bool> {
-        let input = self.0.get("rawInput").and_then(Value::as_object);
+        let input = self.input.as_ref().and_then(Value::as_object);
         input.map(|input| !input.is_empty())
-    }
-
-    fn list(&self, field: &str) -> impl Iterator<Item = &Value> + Clone {
-        self.0
-            .get(field)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-    }
-
-    /// The changes to files it says it makes.
-    pub(super) fn changes(&self) -> impl Iterator<Item = &Value> + Clone {
-        self.list("content")
-            .filter(|part| text(part, "type") == Some("diff"))
     }
 
     /// The files it says are new that are there already, seen from `cwd`. ⚠
     /// By the protocol such a change is all the file holds then: what it
     /// holds now is lost, and its agent has not said so.
     pub(super) fn replaces(&self, cwd: &Path) -> Vec<String> {
-        let new = self
-            .changes()
-            .filter(|change| text(change, "oldText").is_none());
+        let new = self.changes().filter(|change| change.old_text.is_none());
         let there = |path: &&str| {
             let found = cwd.join(path).metadata();
             found.is_ok_and(|found| found.is_file() && found.len() > 0)
         };
         let mut files: Vec<String> = Vec::new();
-        for path in new.filter_map(|change| text(change, "path")).filter(there) {
+        for path in new
+            .filter_map(|change| change.path.as_deref())
+            .filter(there)
+        {
             let path = on_one_line(path);
             if !files.contains(&path) {
                 files.push(path);
@@ -121,7 +58,7 @@ impl Call {
 
     /// [`Self::command`], and the name it has in the call's input.
     fn commanded(&self) -> Option<(&str, String)> {
-        let input = self.0.get("rawInput")?.as_object()?;
+        let input = self.input.as_ref()?.as_object()?;
         input
             .iter()
             .filter(|(name, _)| names_a_command(name))
@@ -129,12 +66,12 @@ impl Call {
     }
 
     /// What its input holds, each by the name it has there, its own id aside.
-    fn input(&self) -> Vec<(&str, &Value)> {
-        match self.0.get("rawInput") {
+    fn fields(&self) -> Vec<(&str, &Value)> {
+        match &self.input {
             Some(Value::Object(fields)) => fields
                 .iter()
                 .map(|(name, value)| (name.as_str(), value))
-                .filter(|(name, value)| !(names_the_call(name) && **value == *self.id()))
+                .filter(|(name, value)| !(names_the_call(name) && **value == *self.id))
                 .collect(),
             Some(input) => vec![("input", input)],
             None => Vec::new(),
@@ -150,7 +87,7 @@ impl Call {
     /// this cannot show is said to be there: a yes is to all of it.
     pub(super) fn described(&self, by: &str, above: bool) -> Vec<String> {
         let command = self.commanded();
-        let title = self.title().trim();
+        let title = self.title.trim();
         let mut lines = Vec::new();
         if let Some((_, command)) = &command {
             lines.push(format!("$ {}", under("    ", command)));
@@ -165,21 +102,21 @@ impl Call {
             };
             lines.push(format!("{by} asks {}{said}", self.asked_for()));
         }
-        let tool = self.text("name");
-        if !tool.is_empty() && tool != title {
-            lines.push(format!("tool: {}", under("      ", tool)));
+        if !self.tool.is_empty() && self.tool != title {
+            lines.push(format!("tool: {}", under("      ", &self.tool)));
         }
         let named = lines.len();
         // What a change shows, and a text of several lines, is not shown
         // again where the input repeats it; any other is shown there alone.
-        let changes = self.changes();
-        let of_changes =
-            changes.flat_map(|change| ["path", "oldText", "newText"].map(|key| text(change, key)));
-        let texts = self.list("content").filter_map(|part| said(part));
+        let of_changes = self.changes().flat_map(|change| {
+            let of = [&change.path, &change.old_text, &change.new_text];
+            of.map(Option::as_deref)
+        });
+        let texts = self.content.iter().filter_map(Part::text);
         let long = texts.filter(|text| text.trim_end().contains('\n'));
         let mut shown: Vec<&str> = of_changes.flatten().chain(long).collect();
         let command = command.as_ref().map(|(name, _)| *name);
-        let mut fields = self.input();
+        let mut fields = self.fields();
         let repeated = |value: &Value| {
             let said = value.as_str();
             said.is_some_and(|said| self.changes().any(|change| repeats(change, said)))
@@ -188,7 +125,8 @@ impl Call {
             Some(*name) != command && !says_nothing(value, &shown) && !repeated(value)
         });
         let below = |text: &str| fields.iter().any(|(_, value)| **value == *text);
-        for path in self.list("locations").filter_map(|at| text(at, "path")) {
+        for at in &self.locations {
+            let path = at.path.as_str();
             if !shown.contains(&path) && !below(path) {
                 lines.push(on_one_line(path));
                 shown.push(path);
@@ -197,27 +135,23 @@ impl Call {
         if above && self.changes().next().is_some() {
             lines.push("(what it changes is just above)".to_owned());
         }
-        for part in self.list("content") {
-            let block = part.get("content").unwrap_or(&Value::Null);
-            let kind = |of| text(of, "type").unwrap_or("of no kind it named");
-            match (kind(part), kind(block)) {
-                ("diff", _) if above => {}
-                ("diff", _) => lines.extend(whole(part)),
+        let hidden =
+            |kind: &str| format!("(and content this chat cannot show: {})", on_one_line(kind));
+        for part in &self.content {
+            match part {
+                Part::Change(_) if above => {}
+                Part::Change(change) => lines.extend(whole(change)),
                 // Where its command prints, which is nothing it would do.
-                ("terminal", _) if command.is_some() => {}
-                ("content", "text") => {
-                    let said = said(part).unwrap_or_default();
+                Part::Terminal(_) if command.is_some() => {}
+                Part::Terminal(_) => lines.push(hidden("terminal")),
+                Part::Block(Block::Text(said)) => {
                     if !below(said) {
                         let whole = exact(&said.replace("\r\n", "\n"));
                         lines.extend(whole.trim_end().lines().map(|line| format!("| {line}")));
                     }
                 }
-                (kind, of) => {
-                    let kind = if kind == "content" { of } else { kind };
-                    lines.push(format!(
-                        "(and content this chat cannot show: {})",
-                        on_one_line(kind)
-                    ));
+                Part::Block(Block::Other { kind, .. }) | Part::Other(kind) => {
+                    lines.push(hidden(kind));
                 }
             }
         }
@@ -234,16 +168,16 @@ impl Call {
 
     /// What it asks for, by its kind.
     fn asked_for(&self) -> &'static str {
-        match self.kind() {
-            "read" => "to read",
-            "edit" => "to change files",
-            "delete" => "to delete",
-            "move" => "to move or rename files",
-            "search" => "to search",
-            "execute" => "to run something",
-            "fetch" => "to fetch from outside",
-            "switch_mode" => "to change its mode",
-            _ => "permission",
+        match self.kind {
+            Kind::Read => "to read",
+            Kind::Edit => "to change files",
+            Kind::Delete => "to delete",
+            Kind::Move => "to move or rename files",
+            Kind::Search => "to search",
+            Kind::Execute => "to run something",
+            Kind::Fetch => "to fetch from outside",
+            Kind::SwitchMode => "to change its mode",
+            Kind::Think | Kind::Other => "permission",
         }
     }
 }
@@ -260,27 +194,20 @@ fn names_the_call(name: &str) -> bool {
 }
 
 /// Whether `name` is one of `known`, however its words are parted.
-fn is_one_of(name: &str, known: &[&str]) -> bool {
+pub(super) fn is_one_of(name: &str, known: &[&str]) -> bool {
     let name: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
     known.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// `change`, to a file, as one who is asked to allow it is shown it.
-pub(super) fn whole(change: &Value) -> Vec<String> {
+pub(super) fn whole(change: &FileChange) -> Vec<String> {
     let mut lines = diff(change, true);
     // Its path alone would not say what becomes of the file.
-    let was = text(change, "oldText").unwrap_or_default();
-    if was.is_empty() && text(change, "newText") == Some("") {
+    let was = change.old_text.as_deref().unwrap_or_default();
+    if was.is_empty() && change.new_text.as_deref() == Some("") {
         lines.push("  (empty)".to_owned());
     }
     lines
-}
-
-/// The text of `part`, of a call's content, when it is one.
-fn said(part: &Value) -> Option<&str> {
-    let block = part.get("content")?;
-    let is = |of, kind| text(of, "type") == Some(kind);
-    (is(part, "content") && is(block, "text")).then(|| text(block, "text"))?
 }
 
 /// `text` whole, on one line: a name with a line of its own would read as

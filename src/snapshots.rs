@@ -15,7 +15,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
-use git::{BARE, GIT, covered, joined, names, reading, repository, run, told, unsure};
+use git::{GIT, covered, joined, names, outside, reading, repository, run, told, unsure};
 use restore::{above, gone, opens, own};
 
 use crate::keeper::own_group;
@@ -167,14 +167,8 @@ impl Store {
             None,
         );
         let inside = match inside {
-            Err(why) => {
-                // Git's own words for it, in the one language it is run in here.
-                let said = format!("{why:#}");
-                if !said.contains("not a git repository") && !said.contains(BARE) {
-                    return Err(why);
-                }
-                Vec::new()
-            }
+            Err(why) if outside(&why) => Vec::new(),
+            Err(why) => return Err(why),
             Ok(inside) => inside,
         };
         if inside.trim_ascii() != b"true" {

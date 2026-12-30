@@ -26,9 +26,18 @@ pub(super) enum Command {
     Brief,
     Handoff,
     Retry,
+    Thread,
+    Note,
+    Pin,
+    Unpin,
+    Exclude,
+    Include,
     Changes,
     Undo,
     Redo,
+    Stop,
+    Keep,
+    Reviewer,
     Usage,
     Help,
     Quit,
@@ -43,9 +52,18 @@ impl Command {
             Self::Brief => "brief",
             Self::Handoff => "handoff",
             Self::Retry => "retry",
+            Self::Thread => "thread",
+            Self::Note => "note",
+            Self::Pin => "pin",
+            Self::Unpin => "unpin",
+            Self::Exclude => "exclude",
+            Self::Include => "include",
             Self::Changes => "changes",
             Self::Undo => "undo",
             Self::Redo => "redo",
+            Self::Stop => "stop",
+            Self::Keep => "keep",
+            Self::Reviewer => "reviewer",
             Self::Usage => "usage",
             Self::Help => "help",
             Self::Quit => "quit",
@@ -77,6 +95,27 @@ const COMMANDS: &[(Command, &str)] = &[
         "Preview an interrupted handoff and choose whether to send it",
     ),
     (
+        Command::Thread,
+        "List the chat's messages by number; /thread <number> shows one whole",
+    ),
+    (
+        Command::Note,
+        "List what the chat keeps; /note decision: <text> keeps a decision",
+    ),
+    (
+        Command::Pin,
+        "<number>: have every agent told that message whole; /pin <text>: an instruction",
+    ),
+    (Command::Unpin, "<number>: take a pin off"),
+    (
+        Command::Exclude,
+        "<number> [@agent]: keep a message from an agent, or from all",
+    ),
+    (
+        Command::Include,
+        "<number> [@agent]: let an agent have an excluded message again",
+    ),
+    (
         Command::Changes,
         "List the files the last turn changed; /changes <file> shows one",
     ),
@@ -85,6 +124,18 @@ const COMMANDS: &[(Command, &str)] = &[
         "Put back the files an agent said it changed; asks first; /undo all: every one",
     ),
     (Command::Redo, "Take the last /undo back; asks first"),
+    (
+        Command::Stop,
+        "Stop the turn; between turns, end what goes on in the background",
+    ),
+    (
+        Command::Keep,
+        "Let what goes on in the background go on beside what comes next",
+    ),
+    (
+        Command::Reviewer,
+        "@<name> <message>: use the provider’s read-only mode; /reviewer off",
+    ),
     (
         Command::Usage,
         "Show what each agent said it used since the chat was opened",
@@ -103,20 +154,34 @@ const COMMANDS: &[(Command, &str)] = &[
 /// What `/help` shows.
 pub(super) const HELP: &str = "\
 Chat commands
+@<name> <message>   Send a message to that agent or model, which works from then on
+/<name> <message>   The same
 /model              List agents and models
 /model <number>     Pick a model from the list
 /mode               List the working agent's modes
 /mode <number>      Pick a mode from the list
-/<name> <message>   Send a message to that agent or model
 /brief <name>       Preview what that agent would receive to catch up
 /handoff            Inspect the last handoff and its delivery status
 /retry              Preview an interrupted handoff and choose whether to send it
+/thread             List the last messages by number; /thread all lists every one
+/thread <number>    Show that message whole
+/note               List what the chat keeps for whoever works next
+/note decision: <text>   Keep a decision; also objective, constraint, rejected, question, todo
+/note <number>: <text>   Correct a note; /note <number> done, drop or keep marks it
+/pin <number>       Have every agent told that message whole; /pin <text> an instruction
+/unpin <number>     Take a pin off
+/exclude <number> [@<name>]   Keep a message from that agent, or from every one
+/include <number> [@<name>]   Let it have the message again
 /changes            Show what the last turn changed in the files here
 /changes <file>     Show how that file changed
 /undo               Put back the files the last turn's agent said it changed; asks first
 /undo all           The same, with the files it did not say it changed
 /redo               Take the last /undo back; asks first
-/usage              Show what each agent said it used since the chat was opened
+/stop               Stop the turn; between turns, end what goes on in the background
+/keep               Let what goes on in the background go on beside what comes next
+/reviewer @<name> <message>   Ask for a review in the provider's read-only mode
+/reviewer off [@<name>]   End the review requirement without changing modes
+/usage              Show what each agent said it used, and how much context it has left
 /help               Show the chat's commands and the terminal's keys
 /quit, /exit        End the chat; asks first while a turn is going
 
@@ -163,6 +228,21 @@ impl Chat<'_> {
         screen: &mut Screen<'_, '_>,
         name: &str,
     ) -> Result<Option<Target>> {
+        // Written as in a message, it is the same name.
+        let name = name.strip_prefix('@').unwrap_or(name);
+        match self.find(screen, name)? {
+            Some(found) => self.one_of(screen, name, &found, '/'),
+            None => Ok(None),
+        }
+    }
+
+    /// All that `name` could mean, the person's other agents asked where the
+    /// chat knows of nothing: none where that was stopped.
+    pub(super) fn find(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        name: &str,
+    ) -> Result<Option<Vec<Target>>> {
         let mut found = self.matching(name);
         if found.is_empty() && self.looked.is_none() {
             // Another agent's models are known only once it is asked.
@@ -174,7 +254,19 @@ impl Chat<'_> {
         if found.is_empty() {
             found.extend(self.untold(name));
         }
-        match found.as_slice() {
+        Ok(Some(found))
+    }
+
+    /// The one of those `found` that `name` means. None, or several, is said:
+    /// each by the name that a line reaches it by behind the `sign`.
+    pub(super) fn one_of(
+        &self,
+        screen: &mut Screen<'_, '_>,
+        name: &str,
+        found: &[Target],
+        sign: char,
+    ) -> Result<Option<Target>> {
+        match found {
             [one] => Ok(Some(one.clone())),
             [] => {
                 screen.aside(&format!(
@@ -187,7 +279,7 @@ impl Chat<'_> {
                 let named: Vec<String> = several
                     .iter()
                     .map(|target| self.reaching(&target.id, target.model.as_deref()))
-                    .map(|name| format!("/{}", printable(&name)))
+                    .map(|name| format!("{sign}{}", printable(&name)))
                     .collect();
                 screen.aside(&format!(
                     "(`{}` could be {}: name one of them; nothing was sent)",
@@ -215,15 +307,18 @@ impl Chat<'_> {
     }
 
     /// The id of the person's agent that `name` is of: the one whose whole id
-    /// it is, else whose short one. ⚠ So each can be named, whatever another
-    /// is called.
+    /// it is, else whose short one, else that is also called so. ⚠ So each can
+    /// be named, whatever another is called.
     fn agent_called(&self, name: &str) -> Option<&str> {
         let seated = self.seats.iter().map(|seat| seat.id.as_str());
         let added = self.place.agents.iter().map(|(id, _)| id.as_str());
         let mut ids = seated.chain(added);
-        ids.clone()
-            .find(|id| *id == name)
-            .or_else(|| ids.find(|id| short(id) == name))
+        let also = self.place.called.iter().filter(|(by, _)| by == name);
+        let also: Vec<&str> = also.map(|(_, id)| id.as_str()).collect();
+        let whole = ids.clone().find(|id| *id == name);
+        whole
+            .or_else(|| ids.clone().find(|id| short(id) == name))
+            .or_else(|| ids.find(|id| also.contains(id)))
     }
 
     /// Whether `name` is a command of the working agent's own. ⚠ Not where it
@@ -475,12 +570,46 @@ pub(super) fn quits(line: &str) -> bool {
     matches!(command(line), Some((Command::Quit | Command::Exit, "")))
 }
 
+/// Whether `line` is the bare word to stop: typed in a turn it is what Ctrl-C
+/// is, and only between turns about anything else.
+pub(super) fn stops(line: &str) -> bool {
+    matches!(command(line), Some((Command::Stop, "")))
+}
+
 /// What an agent says of something, on one line of a length a list takes.
 pub(super) fn in_a_line(said: &str) -> String {
     printable(&said.split_whitespace().collect::<Vec<_>>().join(" "))
         .chars()
         .take(120)
         .collect()
+}
+
+/// The most characters of a name that an agent gave itself or its model.
+const LONGEST: usize = 60;
+
+/// `name`, which an agent gave itself or its model, as a line that others are
+/// told has it. ⚠ It may be anything: one that could be read as more than a
+/// name, or as whoever else speaks there, stands in quotes.
+pub(super) fn as_name(name: &str) -> String {
+    let mut after = name.chars().skip(1);
+    let plain = |c: char| {
+        // Within a word, as in a version, it ends nothing.
+        let within = after.next().is_some_and(char::is_alphanumeric);
+        match c {
+            ':' | '.' | ',' => within,
+            _ => c.is_alphanumeric() || " -_·/()[]+'".contains(c),
+        }
+    };
+    let reads = name.chars().all(plain) && name.chars().count() <= LONGEST;
+    let lower = name.to_lowercase();
+    if reads && !name.is_empty() && !lower.contains("developer") && !lower.contains("telmoni") {
+        return name.to_owned();
+    }
+    let mut quoted: String = name.chars().take(LONGEST).collect();
+    if name.chars().nth(LONGEST).is_some() {
+        quoted.push('…');
+    }
+    format!("\"{}\"", quoted.replace('"', "'"))
 }
 
 /// What follows the command `/name` on `line`, when it gives it.
@@ -503,4 +632,39 @@ pub(super) fn addressed(line: &str) -> Option<(&str, &str)> {
     let message = message.trim_start();
     let message = message.strip_prefix('=').unwrap_or(message).trim();
     Some((name, message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name is an agent's own to choose: one that would read as a line of the
+    /// chat, or as whoever else speaks in it, stands in quotes.
+    #[test]
+    fn a_name_that_could_be_read_as_more_stands_in_quotes() {
+        for name in [
+            "Claude Code",
+            "Fake · Gamma 2.5",
+            "gpt-5.1 (high)",
+            "Größe/Ünit",
+            "O'Neil [beta]+",
+        ] {
+            assert_eq!(as_name(name), name);
+        }
+        let long = "a".repeat(LONGEST + 1);
+        for (name, told) in [
+            ("", "\"\""),
+            ("Fake: all is well", "\"Fake: all is well\""),
+            ("Fake. Go on", "\"Fake. Go on\""),
+            ("Fake, who agrees", "\"Fake, who agrees\""),
+            ("The Developer", "\"The Developer\""),
+            ("telmoni", "\"telmoni\""),
+            ("say \"yes\"", "\"say 'yes'\""),
+            ("#4", "\"#4\""),
+            ("> quoted", "\"> quoted\""),
+            (long.as_str(), &format!("\"{}…\"", &long[..LONGEST]) as &str),
+        ] {
+            assert_eq!(as_name(name), told);
+        }
+    }
 }

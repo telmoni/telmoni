@@ -40,6 +40,8 @@ pub struct Process {
     exited: Receiver<()>,
     /// What ends it; none once it has been let go.
     hold: Option<Hold>,
+    /// The process that was started: its keeper, where it has one.
+    id: u32,
     next_id: u64,
 }
 
@@ -76,6 +78,7 @@ impl Process {
         start.current_dir(cwd);
         let named = format!("starting {}", Path::new(start.get_program()).display());
         let (mut child, hold) = keeper::start(start, keeper).context(named)?;
+        let id = child.id();
         let mut stdin = child.stdin.take().context("the agent has no input")?;
         let stdout = child.stdout.take().context("the agent has no output")?;
         let sink = Arc::new(sink);
@@ -138,8 +141,15 @@ impl Process {
             close,
             exited,
             hold: Some(hold),
+            id,
             next_id: 0,
         })
+    }
+
+    /// The id of the process that is there while anything of the agent is: its
+    /// keeper, or itself where it has none.
+    pub(crate) fn id(&self) -> u32 {
+        self.id
     }
 
     /// Sends a request and returns the id its response will carry.
@@ -228,7 +238,11 @@ fn parse(line: &str) -> Option<Incoming> {
         .or_else(|_| serde_json::from_str(&mended(line)))
         .ok()?;
     let id = message.get("id").filter(|id| !id.is_null());
-    let method = message.get("method").and_then(Value::as_str);
+    let method = match message.get("method") {
+        None | Some(Value::Null) => None,
+        // ⚠ It is no answer either: its id is one of the agent's own.
+        Some(method) => Some(method.as_str()?),
+    };
     let params = || message.get("params").cloned().unwrap_or(Value::Null);
     match (method, id) {
         (Some(method), Some(id)) => Some(Incoming::Request {
@@ -361,6 +375,14 @@ mod tests {
             "{}",
             r#"{"id":null}"#,
             r#"{"id":"x","result":1}"#,
+            // What has a method is no answer, whatever that is.
+            r#"{"id":3,"method":5}"#,
+            r#"{"id":3,"method":["session/update"],"result":{"stopReason":"end_turn"}}"#,
+            // A message is one object.
+            "3",
+            "null",
+            r#""text""#,
+            r#"[{"id":3,"result":{"stopReason":"end_turn"}}]"#,
         ] {
             assert_eq!(parse(line), None, "{line}");
         }

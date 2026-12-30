@@ -1,7 +1,7 @@
 //! The agents in a chat, each with a session of its own: how one is started,
 //! asked for something, and moved to.
 
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -10,17 +10,20 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
+use super::beside::Beside;
 use super::handoff::NOT_SENT;
+use super::message::Messages;
 use super::names::{Target, after_command, quits};
 use super::options::{Modes, Wanted};
 use super::permission::turn_down;
 use super::questions::{Astray, Leaving};
 use super::screen::Screen;
+use super::sessions::Began;
 use super::turn::Turn;
 use super::{Chat, Event, INPUT_LOST, UPDATE};
 use crate::acp::{
-    GLANCE, Incoming, NO_SESSIONS, NOT_FOUND, Offer, Process, Protocol, RpcError, Said, Session,
-    SignIn, initialize, refused, text, unanswered,
+    GLANCE, Incoming, NO_SESSIONS, NOT_FOUND, Offer, Process, Protocol, Reopens, RpcError, Said,
+    Session, SignIn, initialize, refused, text, unanswered,
 };
 use crate::text::printable;
 
@@ -61,70 +64,57 @@ pub(super) struct Seat {
     /// Until when its word of those is waited for: none once it has come.
     pub(super) commands_by: Option<Instant>,
     pub(super) standing: Standing,
-    /// What its turns that have ended were made of.
-    pub(super) over: Parts,
+    /// What it ran, to tell what of that goes on beside its turns.
+    pub(super) beside: Beside,
+    /// How its agent opens a session again, where it can.
+    pub(super) reopens: Option<Reopens>,
     /// Whether its agent has said that there is no such session.
-    lost: bool,
-}
-
-/// The messages and tool calls of an agent's turns, by the ids it gave them.
-#[derive(Default)]
-pub(super) struct Parts {
-    /// Each by its kind too: a thought may have the id a message has.
-    pub(super) messages: HashSet<(String, String)>,
-    pub(super) calls: HashSet<String>,
-}
-
-impl Parts {
-    /// Keeps what `update` is a part of.
-    pub(super) fn keep(&mut self, update: &Value) {
-        self.messages.extend(message(update));
-        if let Some(id) = text(update, "toolCallId") {
-            self.calls.insert(id.to_owned());
-        }
-    }
-
-    /// Whether `update` goes on with one of them. ⚠ The word that a call
-    /// has begun is of a new one, under whatever id.
-    pub(super) fn goes_on(&mut self, update: &Value) -> bool {
-        match (text(update, "toolCallId"), message(update)) {
-            (Some(id), _) if text(update, "sessionUpdate") == Some("tool_call") => {
-                self.calls.remove(id);
-                false
-            }
-            (Some(id), _) => self.calls.contains(id),
-            (None, Some(message)) => self.messages.contains(&message),
-            (None, None) => false,
-        }
-    }
-}
-
-/// The message `update` is of: its kind, and its id.
-fn message(update: &Value) -> Option<(String, String)> {
-    let kind = text(update, "sessionUpdate")?.trim_end_matches("_chunk");
-    Some((kind.to_owned(), text(update, "messageId")?.to_owned()))
+    pub(super) lost: bool,
+    /// Whether a turn of its was stopped as its session rested, with no word
+    /// that the work on that message had begun: it may yet.
+    pub(super) stop_owed: bool,
+    /// Whether a message has gone to its session.
+    pub(super) had_turn: bool,
+    /// What it said since its last turn ended, which the record is yet to
+    /// hold.
+    pub(super) said_late: Messages,
 }
 
 /// How an agent's session stands to the chat.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Standing {
     /// How much of the record it has been told of, or wrote.
     pub(super) seen: Seen,
+    /// What it may know as well: it was sent that in a turn that came to
+    /// nothing, and nothing says what the session kept of it.
+    pub(super) may: Seen,
     /// Whether the person has seen and passed what it is sent to catch up.
     pub(super) trusted: bool,
 }
 
-/// The entries of the record a session knows: all of the first `through`,
-/// and those after them that are its `own`.
-#[derive(Clone, Default)]
+impl Standing {
+    /// Whether it knows the entry `index`, or may.
+    pub(super) fn has(&self, index: usize) -> bool {
+        self.seen.knows(index) || self.may.knows(index)
+    }
+}
+
+/// The entries of the record a session knows: all of the first `through`, but
+/// for those it was told `without`, and those after them that are its `own`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Seen {
     pub(super) through: usize,
     pub(super) own: Vec<usize>,
+    /// What was kept from its agent as it was caught up: that is sent once it
+    /// may have it.
+    pub(super) without: Vec<usize>,
 }
 
 impl Seen {
-    pub(super) fn caught_up(&mut self, through: usize) {
+    /// Keeps that it was told of the first `through`, `without` some of them.
+    pub(super) fn caught_up(&mut self, through: usize, without: Vec<usize>) {
         self.through = self.through.max(through);
+        self.without = without;
         self.own.retain(|&entry| entry >= self.through);
     }
 
@@ -137,6 +127,28 @@ impl Seen {
         }
     }
 
+    /// Whether it knows the entry `index`.
+    pub(super) fn knows(&self, index: usize) -> bool {
+        let told = index < self.through && !self.without.contains(&index);
+        told || self.own.contains(&index)
+    }
+
+    /// Adds all that `other` knows.
+    pub(super) fn add(&mut self, other: &Self) {
+        let through = self.through.max(other.through);
+        let without = self.without.iter().chain(&other.without).copied();
+        let without = without.filter(|&at| !self.knows(at) && !other.knows(at));
+        let own = self.own.iter().chain(&other.own).copied();
+        let own = own.filter(|&at| at >= through);
+        // Each once.
+        let [own, without]: [BTreeSet<usize>; 2] = [own.collect(), without.collect()];
+        *self = Self {
+            through,
+            own: own.into_iter().collect(),
+            without: without.into_iter().collect(),
+        };
+    }
+
     /// Whether the session was never told how the chat began.
     pub(super) fn nothing(&self) -> bool {
         self.through == 0
@@ -144,6 +156,12 @@ impl Seen {
 }
 
 impl Seat {
+    /// Tells its agent to stop what it is at in its session.
+    pub(super) fn stop(&mut self) {
+        let session = json!({ "sessionId": **self.session.id() });
+        self.agent.notify("session/cancel", session);
+    }
+
     /// The commands `source` offers. ⚠ v2 gives each a type: of any other
     /// than a command, a line typed as one would not be.
     pub(super) fn commands_from(source: &Value) -> Vec<(String, String)> {
@@ -175,7 +193,6 @@ impl Seat {
             (Vec::new(), Some(Instant::now() + COMMANDS))
         };
         self.standing = Standing::default();
-        self.over = Parts::default();
         self.lost = false;
         Ok(())
     }
@@ -212,7 +229,7 @@ impl Seat {
     fn row(&self) -> Value {
         json!({
             "agent": self.id, "name": self.title, "version": self.version,
-            "session": self.session.id(),
+            "session": **self.session.id(),
         })
     }
 }
@@ -281,7 +298,7 @@ impl Other {
 
 /// The agent a request waited on stopped before answering it.
 #[derive(Debug)]
-struct Gone;
+pub(super) struct Gone;
 
 impl std::fmt::Display for Gone {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -293,9 +310,11 @@ impl std::error::Error for Gone {}
 
 /// The wait for an answer was given up: it may yet come.
 #[derive(Debug)]
-struct Unheard {
+pub(super) struct Unheard {
     request: u64,
     why: String,
+    /// Whether the agent took too long: else the person did not wait.
+    pub(super) late: bool,
 }
 
 impl std::fmt::Display for Unheard {
@@ -424,6 +443,7 @@ impl Chat<'_> {
         screen: &mut Screen<'_, '_>,
         target: &Target,
         message: &str,
+        again: Option<usize>,
     ) -> Result<Option<Turn>> {
         let unsent = if message.is_empty() { "" } else { NOT_SENT };
         let Some(slot) = self.reach(screen, target, unsent)? else {
@@ -438,7 +458,7 @@ impl Chat<'_> {
             // By its id: it may have been named otherwise.
             let seat = self.seat(slot)?;
             let model = target.model.as_ref().and(seat.model()).map(str::to_owned);
-            return self.send(screen, message, model.as_deref(), moved);
+            return self.send(screen, message, model.as_deref(), moved, again);
         }
         if moved {
             let now = self.working();
@@ -548,11 +568,17 @@ impl Chat<'_> {
         let slot = self.next_slot;
         self.next_slot += 1;
         screen.aside(&format!("(starting {})", target.name))?;
-        let started = (self.place.start)(&target.id, slot)
-            .and_then(|agent| self.open(agent, slot, target.id.clone()));
-        match started {
-            Ok(seat) => {
+        match self.seated(None, slot, &target.id) {
+            Ok((seat, began)) => {
+                let (slot, title) = (seat.slot, seat.title.clone());
                 self.seats.push(seat);
+                let said = match began {
+                    Began::Again => Some(format!("({title} goes on in the session it had here)")),
+                    ref other => not_again(&title, other),
+                };
+                if let Some(line) = said {
+                    screen.aside(&line)?;
+                }
                 Ok(Some(slot))
             }
             Err(why) => {
@@ -564,9 +590,56 @@ impl Chat<'_> {
         }
     }
 
-    /// Opens a session with `agent`, started in `slot`, and says who it is.
-    pub(super) fn open(&mut self, mut agent: Process, slot: usize, id: String) -> Result<Seat> {
-        let offered = self.place.offered;
+    /// Ends the agent in `slot` with all it started, and starts it once more in
+    /// its place, on the model it was on: in the session it had here, where it
+    /// can open that again. Where it cannot be started it has left the chat, as
+    /// one that stopped by itself has.
+    pub(super) fn restart(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<()> {
+        let old = self.seat_mut(slot)?;
+        old.agent.stop();
+        let (id, title) = (old.id.clone(), old.title.clone());
+        let model = old.model().map(str::to_owned);
+        let new = self.next_slot;
+        self.next_slot += 1;
+        let (seat, began) = match self.seated(None, new, &id) {
+            Ok(seated) => seated,
+            Err(why) => {
+                let why = printable(&format!("{why:#}"));
+                screen.aside(&format!("({title} could not be started again: {why})"))?;
+                return self.closed(screen, &mut None, slot);
+            }
+        };
+        self.gone(slot)?;
+        screen.unwatches(&id);
+        self.unheard.retain(|(of, _, _)| *of != slot);
+        let new = seat.slot;
+        for at in [Some(&mut self.current), self.before.as_mut()] {
+            if let Some(at) = at.filter(|at| **at == slot) {
+                *at = new;
+            }
+        }
+        *self.seat_mut(slot)? = seat;
+        screen.aside(&match began {
+            Began::Again => format!("({title} goes on in the session it had here)"),
+            other => not_again(&title, &other)
+                .unwrap_or_else(|| format!("({title} starts afresh: {CATCHES_UP})")),
+        })?;
+        let its = self.seat(new)?.model().map(str::to_owned);
+        if let Some(model) = model.as_ref().filter(|model| its.as_ref() != Some(model)) {
+            self.on_model(screen, new, model)?;
+        }
+        Ok(())
+    }
+
+    /// Opens a session with `agent`, started in `slot`, and says who it is and
+    /// how it came to that: the one it had here where it can, else a new one.
+    pub(super) fn open(
+        &mut self,
+        mut agent: Process,
+        slot: usize,
+        id: String,
+    ) -> Result<(Seat, Began)> {
+        let offered = (self.place.offered)(&id);
         let started = initialize(offered, |params| {
             self.answer(&mut agent, slot, "initialize", params)
         })?;
@@ -574,10 +647,24 @@ impl Chat<'_> {
             bail!(NO_SESSIONS);
         }
         let protocol = started.protocol;
-        let opened = self
-            .answer(&mut agent, slot, NEW_SESSION, new_session(self.place.cwd))?
-            .map_err(|why| refused(NEW_SESSION, &why))?;
-        self.replaced(slot, protocol, &opened);
+        let (began, again) = self.again(&mut agent, slot, &id, &started)?;
+        let (opened, standing) = match again {
+            Some(again) => again,
+            None => {
+                let opened = self
+                    .answer(&mut agent, slot, NEW_SESSION, new_session(self.place.cwd))?
+                    .map_err(|why| refused(NEW_SESSION, &why))?;
+                self.replaced(slot, protocol, &opened);
+                // Sending a reopened chat's past is shown first, as any
+                // hand-over is.
+                let trusted = slot == 0 && self.record.entries.is_empty();
+                let standing = Standing {
+                    trusted,
+                    ..Standing::default()
+                };
+                (opened, standing)
+            }
+        };
         let name = |key| text(&started.info, key);
         let mut seat = Seat {
             slot,
@@ -592,20 +679,26 @@ impl Chat<'_> {
             commands: Vec::new(),
             commands_by: None,
             standing: Standing::default(),
-            over: Parts::default(),
+            beside: Beside::default(),
+            reopens: started.capabilities.reopens(),
             lost: false,
+            stop_owed: false,
+            had_turn: false,
+            said_late: Messages::default(),
         };
         seat.begin(&opened)?;
-        // Sending a reopened chat's past is shown first, as any hand-over is.
-        seat.standing.trusted = slot == 0 && self.record.entries.is_empty();
-        self.record.write(&seat.row());
-        Ok(seat)
+        seat.standing = standing;
+        if began != Began::Again {
+            self.begins_anew(&seat.id);
+        }
+        self.record.keep(&seat.row());
+        Ok((seat, began))
     }
 
     /// Drops what the agent in `slot` said of its commands and options in the
     /// session it has `opened` before it answered so, where that answer holds
     /// both, whole.
-    fn replaced(&mut self, slot: usize, protocol: Protocol, opened: &Value) {
+    pub(super) fn replaced(&mut self, slot: usize, protocol: Protocol, opened: &Value) {
         if !protocol.opens_whole() {
             return;
         }
@@ -623,7 +716,7 @@ impl Chat<'_> {
     /// Keeps that the session of the agent in `slot` is gone, where `result`,
     /// its answer to what was sent there, says so. ⚠ Only for what names
     /// nothing else that could be missing.
-    pub(super) fn heed(&mut self, slot: usize, result: &Result<Value, RpcError>) {
+    pub(super) fn heed<T>(&mut self, slot: usize, result: &Result<T, RpcError>) {
         let gone = result.as_ref().is_err_and(|why| why.code == NOT_FOUND);
         if gone && let Ok(seat) = self.seat_mut(slot) {
             seat.lost = true;
@@ -644,6 +737,9 @@ impl Chat<'_> {
             seat.lost = false;
             let (slot, title) = (seat.slot, seat.title.clone());
             screen.note(&format!("({title} lost its session: opening another)"))?;
+            // Nothing of the one it lost goes on that anybody can hear of.
+            self.gone(slot)?;
+            screen.unwatches(&self.seat(slot)?.id.clone());
             let opened = match self.answer_in(slot, NEW_SESSION, new_session(self.place.cwd)) {
                 Ok(Ok(opened)) => {
                     let protocol = self.seat(slot)?.protocol;
@@ -662,10 +758,12 @@ impl Chat<'_> {
                 screen.note(&format!("({title} could open none: {why})"))?;
                 continue;
             }
+            let id = self.seat(slot)?.id.clone();
+            self.begins_anew(&id);
             // What was asked of the other one and is yet to be answered.
             self.unheard.retain(|(of, _, _)| *of != slot);
             let row = self.seat(slot)?.row();
-            self.record.write(&row);
+            self.record.keep(&row);
             if slot == self.current {
                 let now = self.here();
                 screen.note(&format!("(now {now}; {CATCHES_UP})"))?;
@@ -677,7 +775,7 @@ impl Chat<'_> {
     /// Sends a request to `agent`, in `slot`, and waits for its answer. What
     /// an agent asks meanwhile is turned down, and what else comes kept for
     /// after, in order.
-    fn answer(
+    pub(super) fn answer(
         &mut self,
         agent: &mut Process,
         slot: usize,
@@ -685,7 +783,11 @@ impl Chat<'_> {
         params: Value,
     ) -> Result<Result<Value, RpcError>> {
         let request = agent.request(method, params);
-        let unheard = |why: String| Unheard { request, why };
+        let unheard = |why: String| Unheard {
+            request,
+            why,
+            late: false,
+        };
         let deadline = Instant::now() + START_LIMIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
@@ -693,7 +795,9 @@ impl Chat<'_> {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => {
                     let why = unanswered(method, START_LIMIT);
-                    return Err(unheard(format!("{why:#}")).into());
+                    let mut unheard = unheard(format!("{why:#}"));
+                    unheard.late = true;
+                    return Err(unheard.into());
                 }
                 Err(RecvTimeoutError::Disconnected) => bail!(INPUT_LOST),
             };
@@ -751,25 +855,41 @@ impl Chat<'_> {
         method: &str,
         params: Value,
         wanted: Wanted,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let asked = self.answer_in(slot, method, params);
         // What was said before the answer comes before it.
         self.hear_deferred(screen, true)?;
+        let accepted = matches!(asked, Ok(Ok(_)));
         match asked {
             Ok(result) => self.answered(screen, slot, &wanted, &result),
             Err(why) if why.is::<Gone>() => self.closed(screen, &mut None, slot),
             Err(why) => {
-                let Unheard { request, why } = why.downcast()?;
+                let Unheard { request, why, .. } = why.downcast()?;
                 let result = Err(RpcError::unanswered(&why));
                 self.answered(screen, slot, &wanted, &result)?;
                 self.unheard.push((slot, request, wanted));
                 Ok(())
             }
-        }
+        }?;
+        Ok(accepted)
+    }
+}
+
+/// What a person is told where the agent `title` has a new session, as the one
+/// it had could not be opened, for `why`.
+pub(super) fn not_again(title: &str, began: &Began) -> Option<String> {
+    match began {
+        Began::New | Began::Again => None,
+        Began::Instead(why) => Some(format!(
+            "({title} could not open the session it had here: {why}. It has a new one)"
+        )),
+        Began::Without => Some(format!(
+            "({title} has a new session: what is kept from it is in the one it had here)"
+        )),
     }
 }
 
 /// The parameters that open a session in `cwd`.
-fn new_session(cwd: &Path) -> Value {
+pub(super) fn new_session(cwd: &Path) -> Value {
     json!({ "cwd": cwd, "mcpServers": [] })
 }

@@ -6,13 +6,18 @@ use crate::acp::shared::version::{Initialized, client};
 use crate::acp::{Capabilities, Protocol, text};
 
 /// What an agent is offered. Telmoni provides no filesystem, terminal or
-/// authentication services.
+/// authentication services. ⚠ An agent may send plans that it updates and
+/// removes, and what each model call used, only to a client that says it reads
+/// them. The second is a draft of the protocol's: one that does not know it
+/// leaves it.
 pub(crate) fn params() -> Value {
     json!({
         "protocolVersion": 1,
         "clientCapabilities": {
             "fs": { "readTextFile": false, "writeTextFile": false },
             "terminal": false,
+            "plan": {},
+            "session": { "tokenUsage": {} },
         },
         "clientInfo": client(),
     })

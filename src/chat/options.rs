@@ -23,13 +23,27 @@ pub(super) struct Modes {
     /// session's own, changed as its mode.
     option: Option<String>,
     pub(super) offer: Offer,
+    // An empty reply to a config change is insufficient for a review.
+    confirmed: bool,
 }
 
 impl Modes {
+    pub(super) fn offers(&self, id: &str) -> bool {
+        self.offer.choices.iter().any(|choice| choice.id == id)
+    }
+
+    pub(super) fn confirms(&self, id: &str) -> bool {
+        self.confirmed && self.offer.current == id && self.offers(id)
+    }
+
     /// The modes a session `opened` says it has.
     pub(super) fn said(protocol: Protocol, opened: &Value) -> Option<Self> {
         let (option, offer) = protocol.modes(opened)?;
-        Some(Self { option, offer })
+        Some(Self {
+            option,
+            offer,
+            confirmed: true,
+        })
     }
 }
 
@@ -37,7 +51,11 @@ impl Modes {
 /// it was on then.
 pub(super) enum Wanted {
     Model(String, String),
-    Mode(String, String),
+    Mode {
+        id: String,
+        was: String,
+        review: bool,
+    },
 }
 
 /// The models, or the modes, listed of the agent in `slot`. ⚠ A number picks
@@ -103,7 +121,9 @@ impl Chat<'_> {
         self.heed(slot, result);
         match wanted {
             Wanted::Model(model, was) => self.model_answered(screen, slot, (model, was), result),
-            Wanted::Mode(mode, was) => self.mode_answered(screen, slot, (mode, was), result),
+            Wanted::Mode { id, was, review } => {
+                self.mode_answered(screen, slot, (id, was), *review, result)
+            }
         }
     }
 
@@ -239,7 +259,7 @@ impl Chat<'_> {
             self.astray = None;
             return Ok(None);
         }
-        self.go(screen, &target, "")
+        self.go(screen, &target, "", None)
     }
 
     /// Takes `options`, an agent's session options as it now says they are,
@@ -328,6 +348,7 @@ impl Chat<'_> {
         let now = offer.current.clone();
         let held = Modes {
             option: Some(option),
+            confirmed: true,
             offer,
         };
         let before = seat.modes.replace(held).map(|modes| modes.offer.current);
@@ -368,7 +389,11 @@ impl Chat<'_> {
     pub(super) fn pick_mode(&mut self, screen: &mut Screen<'_, '_>, pick: &str) -> Result<()> {
         let seat = self.seat(self.current)?;
         let (slot, title) = (seat.slot, seat.title.clone());
-        let Some(Modes { option, offer }) = &seat.modes else {
+        if self.reviews(&seat.id) {
+            return screen
+                .aside("(this agent reviews here. Use /reviewer off before changing its mode.)");
+        }
+        let Some(Modes { offer, .. }) = &seat.modes else {
             screen.aside("(this agent offers no choice of mode)")?;
             self.strays(format!("mode `{}`", printable(pick)), true);
             return Ok(());
@@ -409,22 +434,44 @@ impl Chat<'_> {
             self.strays(format!("{title} in {name}"), true);
             return Ok(());
         }
-        // Through the session option that holds its modes, where one does.
-        let (method, params) = match option {
-            Some(option) => (SET_OPTION, seat.session.choosing(option, &mode)),
-            None => (
-                SET_MODE,
-                json!({ "sessionId": seat.session.id(), "modeId": mode }),
-            ),
-        };
-        let wanted = Wanted::Mode(mode.clone(), offer.current.clone());
-        self.change(screen, slot, method, params, wanted)?;
-        if self.seat(slot).is_ok_and(|seat| seat.mode() == Some(&mode)) {
+        if self.set_mode(screen, slot, &mode, false)? {
             self.astray = None;
         } else {
             self.strays(format!("{title} in {name}"), true);
         }
         Ok(())
+    }
+
+    /// Selects an exact ACP mode id. Only an offered id can be selected.
+    pub(super) fn set_mode(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        slot: usize,
+        mode: &str,
+        review: bool,
+    ) -> Result<bool> {
+        let seat = self.seat_mut(slot)?;
+        let Some(modes) = seat.modes.as_mut().filter(|m| m.offers(mode)) else {
+            return Ok(false);
+        };
+        // A notification during the request is authoritative even when it
+        // repeats the previous mode and the response itself is empty.
+        modes.confirmed = false;
+        let Modes { option, offer, .. } = modes;
+        let (method, params) = match option {
+            Some(option) => (SET_OPTION, seat.session.choosing(option, mode)),
+            None => (
+                SET_MODE,
+                json!({ "sessionId": **seat.session.id(), "modeId": mode }),
+            ),
+        };
+        let wanted = Wanted::Mode {
+            id: mode.to_owned(),
+            was: offer.current.clone(),
+            review,
+        };
+        Ok(self.change(screen, slot, method, params, wanted)?
+            && self.seat(slot).is_ok_and(|seat| seat.mode() == Some(mode)))
     }
 
     /// Takes the mode an agent says its session is now in: one it moved to
@@ -438,9 +485,13 @@ impl Chat<'_> {
         let (Some(mode), Ok(seat)) = (mode, self.seat_mut(slot)) else {
             return Ok(());
         };
-        let Some(Modes { offer, .. }) = seat.modes.as_mut() else {
+        let Some(Modes {
+            offer, confirmed, ..
+        }) = seat.modes.as_mut()
+        else {
             return Ok(());
         };
+        *confirmed = true;
         if offer.current == mode {
             return Ok(());
         }
@@ -468,6 +519,7 @@ impl Chat<'_> {
         screen: &mut Screen<'_, '_>,
         slot: usize,
         (picked, was): (&str, &str),
+        review: bool,
         result: &Result<Value, RpcError>,
     ) -> Result<()> {
         let answer = match result {
@@ -476,16 +528,26 @@ impl Chat<'_> {
         };
         let said = answer.get("configOptions");
         self.options_said(screen, slot, said)?;
-        let Some(Modes { offer, .. }) = self.seat_mut(slot)?.modes.as_mut() else {
+        let Some(Modes {
+            offer,
+            option,
+            confirmed,
+        }) = self.seat_mut(slot)?.modes.as_mut()
+        else {
             return Ok(());
         };
-        if offer.current == picked {
+        if *confirmed && offer.current == picked {
             return Ok(());
         }
-        if said.is_some() {
+        if *confirmed || said.is_some() || offer.current != was {
             return screen.note(&not_taken("mode", offer, picked, was));
         }
-        // It agreed and said no more: the mode is the one asked for.
+        // Legacy set_mode acknowledges the change with an empty object.
+        // A config option must be reported back before a review can use it.
+        *confirmed = option.is_none() && answer.is_object();
+        if review && !*confirmed {
+            return Ok(());
+        }
         picked.clone_into(&mut offer.current);
         self.mode_noted(screen, slot)
     }

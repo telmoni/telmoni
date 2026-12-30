@@ -167,3 +167,14 @@ pub(crate) fn unanswered(method: &str, limit: Duration) -> anyhow::Error {
 pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key).and_then(Value::as_str)
 }
+
+/// What `read` makes of each of `all`, a list. ⚠ None where that is none, or
+/// where nothing in it can be read: that is no word that there is nothing.
+pub(crate) fn each<T, R: IntoIterator<Item = T>>(
+    all: &Value,
+    read: impl Fn(&Value) -> R,
+) -> Option<Vec<T>> {
+    let all = all.as_array()?;
+    let known: Vec<T> = all.iter().flat_map(read).collect();
+    (all.is_empty() || !known.is_empty()).then_some(known)
+}

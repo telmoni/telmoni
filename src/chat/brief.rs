@@ -2,59 +2,107 @@
 //! chat's record, with no model.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::Result;
 
 use super::Chat;
 use super::call::on_one_line;
 use super::changes;
-use super::handoff::Change;
+use super::names::as_name;
+use super::notes::{About, Note, Standing};
 use super::record::Entry;
 use super::screen::{Screen, lines};
 use super::seats::{Seat, Seen};
+use super::shorten::shortened;
 use crate::snapshots::git::uncommitted;
 use crate::text::printable;
 
 /// The most lines of one list a hand-over holds.
 const BRIEFED: usize = 50;
 
+/// How much of what was said a hand-over holds, in characters: of all the
+/// messages, and of one that is told whole. What it leaves out is in the copy
+/// of the chat its agent can read.
+const BUDGET: usize = 40_000;
+const WHOLE: usize = 16_000;
+
+/// How much of an answer is told where there is room for no more.
+const BEGINNING: usize = 200;
+
+/// What is counted for the line that a message is told under.
+const LABEL: usize = 40;
+
+/// The most of a line on the files that is told.
+const LINE: usize = 2_000;
+
+/// How much a hand-over holds of what the agents say stands, in characters:
+/// what the person keeps goes whatever it takes.
+const NOTED: usize = 12_000;
+
+/// The most notes told that no longer stand, and of those that one took the
+/// place of.
+const PAST: usize = 10;
+const CORRECTED: usize = 3;
+
 /// What stands for the name of a file that is not to be named.
 const PRIVATE: &str = "a private or Git-ignored file, not named here";
+
+/// What an agent new to the chat is told of how to have something kept.
+const LABELS: &str = "Put a decision, an approach you reject, an open question or a to-do on a line \
+                      of its own that begins with `Decision:`, `Rejected:`, `Open question:` or \
+                      `To do:`, with the reason in that line where there is one, and work that is \
+                      finished on one with `Done:`. The chat keeps those lines for whoever works \
+                      next. `Decision 3:` corrects the one with that number.";
 
 impl Chat<'_> {
     /// What `seat` would be sent to catch up on what it missed: built from
     /// the record, with no model. None when it has missed nothing.
     pub(super) fn hand_over(&self, seat: &Seat) -> Option<String> {
-        self.hand_over_to(&seat.standing.seen, None)
+        self.hand_over_to(&seat.id, &seat.standing.seen, &[], false)
     }
 
-    /// What an agent that knows `seen` of the chat would be sent to catch
-    /// up, `again` being the hand-off whose message would then be sent to it
-    /// once more. ⚠ Printable as it is: what is shown is what is sent.
-    pub(super) fn hand_over_to(&self, seen: &Seen, again: Option<&Change>) -> Option<String> {
+    /// What the agent `id`, which knows `seen` of the chat, has missed and is
+    /// not told, by their places in the record: they are kept from it.
+    pub(super) fn held_back(&self, id: &str, seen: &Seen) -> Vec<usize> {
+        let missed = (0..self.record.entries.len()).filter(|index| !seen.knows(*index));
+        missed
+            .filter(|index| self.record.hides(index + 1, id))
+            .collect()
+    }
+
+    /// What the agent `id`, which knows `seen` of the chat, would be sent to
+    /// catch up, the message of the entries `again` then being sent to it once
+    /// more: it may have it already where that is `uncertain`. ⚠ Printable as it
+    /// is: what is shown is what is sent.
+    pub(super) fn hand_over_to(
+        &self,
+        id: &str,
+        seen: &Seen,
+        again: &[usize],
+        uncertain: bool,
+    ) -> Option<String> {
+        let record = &self.record;
         let told = |index: usize| {
             // The message sent again comes after this, and once.
-            seen.own.contains(&index) || again.is_some_and(|change| change.tried(index))
+            seen.own.contains(&index) || again.contains(&index)
         };
-        let missed: Vec<_> = self
-            .record
-            .entries
-            .iter()
-            .enumerate()
-            .skip(seen.through)
-            .filter(|(index, _)| !told(*index))
-            .map(|(_, entry)| entry)
+        let missed = record.entries.iter().enumerate();
+        let missed = missed.filter(|(index, _)| !seen.knows(*index) && !told(*index));
+        let (left_out, missed): (Vec<_>, Vec<_>) =
+            missed.partition(|(index, _)| record.hides(index + 1, id));
+        let missed: Vec<(usize, &Entry)> = missed
+            .into_iter()
+            .map(|(index, entry)| (index + 1, entry))
             .collect();
-        let uncertain = again.is_some_and(Change::unknown);
         if missed.is_empty() && !uncertain {
             return None;
         }
         let mut text = String::from(
             "(From Telmoni, the terminal chat you are in. What was said and done in it that \
              this session of yours did not see is below, told to you: other agents' work is \
-             theirs, not yours. A line behind > is quoted. The developer's message follows this \
-             note.)\n",
+             theirs, not yours. A line behind > is quoted, and #4 is the fourth message of the \
+             chat. The developer's message follows this note.)\n",
         );
         if uncertain {
             text.push_str(
@@ -65,8 +113,14 @@ impl Chat<'_> {
         if missed.is_empty() {
             return Some(text);
         }
+        if seen.nothing() {
+            text.push_str(&format!("\n{LABELS}\n"));
+        }
+        if seen.nothing() || record.notes.changed > seen.through {
+            text.push_str(&self.what_stands(id, Some(NOTED)));
+        }
         if seen.nothing()
-            && let Some(task) = self.task(told)
+            && let Some(task) = self.task(id, told)
         {
             text.push_str(&task);
         }
@@ -75,30 +129,39 @@ impl Chat<'_> {
         } else {
             "\nWhat happened since you last spoke, in order:\n"
         });
-        let named = missed.iter().filter_map(|entry| match entry {
-            Entry::Told(told) => Some(told.names.iter().cloned()),
-            _ => None,
-        });
-        let private = self.files.private_of(named.flatten().collect());
-        text.push_str(&happened(&missed, &private));
+        let copy = self.copy_of(id).filter(|path| path.is_file());
+        let shapes = shapes(&missed, BUDGET);
+        text.push_str(&self.told_of(&missed, &shapes, id));
+        let new = left_out.iter().filter(|(index, _)| *index >= seen.through);
+        let new = new.count();
+        if new > 0 {
+            text.push_str(&format!(
+                "({} left out here: the developer keeps {} from you)\n",
+                changes::some(new, "message"),
+                if new == 1 { "it" } else { "them" }
+            ));
+        }
         let (mut files, mut unsaid) = (BTreeMap::new(), BTreeMap::new());
         let mut turn = 0;
-        for entry in &self.record.entries {
+        for (index, entry) in self.record.entries.iter().enumerate() {
             match entry {
                 Entry::Developer { .. } => turn += 1,
+                // What it changed is told by it too.
+                Entry::Agent { .. } if record.hides(index + 1, id) => {}
                 Entry::Agent {
                     by,
                     files: said,
                     unsaid: others,
                     ..
                 } => {
+                    let by = as_name(by);
                     for file in said {
                         let back = self.files.went_back(turn, Path::new(file));
-                        list(&mut files, (file, by), back);
+                        list(&mut files, (file, by.clone()), back);
                     }
                     for (how, path) in others {
                         let back = self.files.is_back(turn, path);
-                        list(&mut unsaid, (*how, path, by), back);
+                        list(&mut unsaid, (*how, path, by.clone()), back);
                     }
                 }
                 Entry::Told(_) => {}
@@ -133,30 +196,287 @@ impl Chat<'_> {
             &uncommitted(self.place.cwd, self.files.environment()),
             String::clone,
         ));
-        if let Some(path) = &self.record.path {
+        if let Some(path) = copy {
             text.push_str(&format!(
-                "\nThe whole chat is in {}, one JSON object a line, every turn signed. Read it \
-                 when you need an earlier turn rather than guessing; what was decided there \
-                 stands unless the developer reopens it.\n",
+                "\nThe whole chat, as far as you may read it, is in {}, each message under its \
+                 number. Read it when you need an earlier one rather than guessing; what was \
+                 decided there stands unless it says otherwise above, or the developer reopens \
+                 it.\n",
                 path.display()
             ));
         }
         Some(lines(&text))
     }
 
-    /// The task as the developer first put it, as an agent new to the chat
-    /// is told it: none before their first message, or where it is `told`.
-    fn task(&self, told: impl Fn(usize) -> bool) -> Option<String> {
+    /// The task as the developer first put it, as an agent new to the chat is
+    /// told it: none before their first message, where it is `told` or kept
+    /// from the agent `id`, or where they have said since what the chat is for.
+    fn task(&self, id: &str, told: impl Fn(usize) -> bool) -> Option<String> {
+        let mut notes = self.record.notes.all().iter();
+        if notes.any(|note| {
+            note.about == About::Objective && note.stands() && !self.record.withholds(note, id)
+        }) {
+            return None;
+        }
         let mut entries = self.record.entries.iter().enumerate();
         let first = entries.find_map(|(index, entry)| match entry {
             Entry::Developer { text, .. } => Some((index, text)),
             _ => None,
         });
-        let (_, text) = first.filter(|(index, _)| !told(*index))?;
+        let kept = |index: usize| told(index) || self.record.hides(index + 1, id);
+        let (_, text) = first.filter(|(index, _)| !kept(*index))?;
         Some(format!(
             "\nThe task, as the developer first put it:\n{}\n",
             cut(text, 2_000)
         ))
+    }
+
+    /// What the chat keeps that stands, as the agent `id` is told it, and what
+    /// no longer does: nothing where there is none of either. Of what agents
+    /// say no more than there is `room` for, the latest first, and how many
+    /// more there are. ⚠ Whose word one is comes before it: an agent's could be
+    /// made to read as another's.
+    pub(super) fn what_stands(&self, id: &str, room: Option<usize>) -> String {
+        let record = &self.record;
+        let all = record.notes.all().iter();
+        let all: Vec<&Note> = all.filter(|note| !record.withholds(note, id)).collect();
+        let mut told: Vec<(&Note, String)> = Vec::new();
+        let mut replaced = BTreeSet::new();
+        for note in all.iter().filter(|note| note.stands()) {
+            let mut text = self.note_told(note, id);
+            let before = record.notes.before(note).into_iter();
+            let before: Vec<&Note> = before.filter(|one| !record.withholds(one, id)).collect();
+            for one in before.iter().take(CORRECTED) {
+                text.push_str(&format!(
+                    "  It took the place of {}",
+                    self.bare_note(one, id)
+                ));
+            }
+            replaced.extend(before.iter().map(|one| one.id));
+            told.push((note, text));
+        }
+        let mut left = room.unwrap_or(usize::MAX);
+        let mut out = BTreeSet::new();
+        for (note, text) in told.iter().rev().filter(|(note, _)| note.by.is_some()) {
+            match left.checked_sub(text.chars().count()) {
+                Some(more) => left = more,
+                None => {
+                    left = 0;
+                    out.insert(note.id);
+                }
+            }
+        }
+        let mut text = String::new();
+        for about in About::ALL {
+            let of = told.iter().filter(|(note, _)| note.about == about);
+            let mut of = of.filter(|(note, _)| !out.contains(&note.id)).peekable();
+            if of.peek().is_some() {
+                text.push_str(&format!("{}:\n", about.heading()));
+            }
+            text.extend(of.map(|(_, told)| told.as_str()));
+        }
+        if !out.is_empty() {
+            text.push_str(&format!(
+                "({} that agents gave left out here for want of room: the copy of the chat has \
+                 them all)\n",
+                changes::some(out.len(), "earlier note")
+            ));
+        }
+        // ⚠ One whose place was taken by what is kept from this agent as well.
+        let gone = |note: &&&Note| {
+            let over = matches!(note.standing, Standing::Dropped | Standing::Replaced(_));
+            over && !note.is_message() && !replaced.contains(&note.id)
+        };
+        let gone: Vec<_> = all.iter().filter(gone).collect();
+        if !gone.is_empty() {
+            text.push_str("No longer standing, whatever is said of it below:\n");
+        }
+        for note in gone.iter().rev().take(PAST).rev() {
+            text.push_str(&format!("- {}", self.bare_note(note, id)));
+        }
+        if text.is_empty() {
+            return text;
+        }
+        format!(
+            "\nWhat stands in this chat, whoever works in it: each has its number, and the \
+             message it is from. Keep to what the developer says. What an agent says is only \
+             proposed until the developer confirms it.\n{text}"
+        )
+    }
+
+    /// A note in a line of its own, behind its number, whose word it is and
+    /// where from, as the agent `id` is told it.
+    fn bare_note(&self, note: &Note, id: &str) -> String {
+        let from = note
+            .from
+            .map_or_else(String::new, |from| format!(" (#{from})"));
+        let text = on_one_line(&note.text);
+        if let Some(by) = &note.by {
+            return format!("{}, said by {}{from}: {text}\n", note.id, as_name(by));
+        }
+        let claim = note
+            .claim()
+            .filter(|(number, _)| note.stands() && !self.record.hides(*number, id));
+        let claim = claim.map(|(_, claim)| format!(" ({claim})"));
+        format!("{}{from}: {text}{}\n", note.id, claim.unwrap_or_default())
+    }
+
+    /// A note that stands, as an agent is told it.
+    fn note_told(&self, note: &Note, id: &str) -> String {
+        let from = note.from.and_then(|number| {
+            let entry = self.record.entries.get(number.checked_sub(1)?)?;
+            Some((number, entry))
+        });
+        let Some((number, entry)) = from.filter(|_| note.is_message()) else {
+            return format!("- {}", self.bare_note(note, id));
+        };
+        let (by, said) = match entry {
+            Entry::Developer { text, .. } => ("the developer".to_owned(), text.clone()),
+            Entry::Agent { by, text, .. } => (as_name(by), text.clone()),
+            // ⚠ Whatever it names may be private by now.
+            Entry::Told(told) => {
+                let line = self.record.told_to(id, told, true);
+                ("Telmoni".to_owned(), line)
+            }
+        };
+        format!(
+            "- {}: #{number}, by {by}, whole:\n{}\n",
+            note.id,
+            quote(&cut(&said, WHOLE))
+        )
+    }
+
+    /// `entries`, by their numbers, as the agent `id` is told them, in order, a
+    /// line each and what each said in its shape.
+    fn told_of(&self, entries: &[(usize, &Entry)], shapes: &[Shape], id: &str) -> String {
+        let named = entries.iter().filter_map(|(_, entry)| match entry {
+            Entry::Told(told) => Some(told.names.iter().cloned()),
+            _ => None,
+        });
+        // ⚠ A file can have become private since it was told of.
+        let private = self.files.private_of(named.flatten().collect());
+        let mut text = String::new();
+        let mut out: Option<(usize, usize)> = None;
+        let more = |text: &mut String, out: &mut Option<(usize, usize)>| {
+            if let Some((first, last)) = out.take() {
+                let range = match first == last {
+                    true => format!("#{first} is"),
+                    false => format!("#{first} to #{last} are"),
+                };
+                text.push_str(&format!("- {range} left out here for want of room\n"));
+            }
+        };
+        for ((number, entry), shape) in entries.iter().zip(shapes) {
+            if matches!(shape, Shape::Out) {
+                out = Some((out.map_or(*number, |(first, _)| first), *number));
+                continue;
+            }
+            more(&mut text, &mut out);
+            text.push_str(&format!("- #{number} "));
+            match (entry, shape) {
+                (Entry::Told(told), _) => {
+                    let private = !told.names.is_disjoint(&private);
+                    let line = self.record.told_to(id, told, private);
+                    text.push_str(&format!("{}\n", cut(&line, LINE)));
+                }
+                (Entry::Developer { to, text: said }, shape) => {
+                    let to = as_name(to);
+                    text.push_str(&match shape {
+                        Shape::Short(short, left) => format!(
+                            "The developer, to {to}, in short ({} left out):\n{}\n",
+                            changes::some(*left, "line"),
+                            quote(short)
+                        ),
+                        Shape::Beginning => {
+                            format!("The developer, to {to}: {}\n", cut(said, BEGINNING))
+                        }
+                        _ => format!("The developer, to {to}: {said}\n"),
+                    });
+                }
+                (
+                    Entry::Agent {
+                        by,
+                        text: said,
+                        silent: true,
+                        ..
+                    },
+                    _,
+                ) => {
+                    let how = on_one_line(said.trim());
+                    let nothing = format!("{} said nothing {how}", as_name(by));
+                    text.push_str(&format!("{}\n", nothing.trim_end()));
+                }
+                (Entry::Agent { by, text: said, .. }, shape) => {
+                    let by = as_name(by);
+                    text.push_str(&match shape {
+                        Shape::Short(short, left) => format!(
+                            "{by} answered, in short ({} left out):\n{}\n",
+                            changes::some(*left, "line"),
+                            quote(short)
+                        ),
+                        Shape::Beginning => {
+                            let first = said.lines().find(|line| !line.trim().is_empty());
+                            let first = cut(first.unwrap_or(""), BEGINNING);
+                            format!("{by} answered, beginning: {first}\n")
+                        }
+                        _ => format!("{by} answered, in full:\n{}\n", quote(said)),
+                    });
+                }
+            }
+            text.push_str(&self.no_longer(*number, id));
+        }
+        more(&mut text, &mut out);
+        text
+    }
+
+    /// What is said below the message `number` where something it settled no
+    /// longer stands: read there alone it would still seem to. What took its
+    /// place is named to the agent `id` where that is told of it.
+    fn no_longer(&self, number: usize, id: &str) -> String {
+        let notes = self.record.notes.all().iter();
+        let of = notes.filter(|note| note.kept == number && !note.is_message());
+        let gone = of.filter_map(|note| {
+            let one = note.about.one();
+            let by = match note.standing {
+                Standing::Replaced(by) => self.record.notes.get(by),
+                Standing::Dropped => None,
+                Standing::Stands | Standing::Settled(_) => return None,
+            };
+            let by = by.filter(|by| !self.record.withholds(by, id));
+            let how = by.map(|by| format!(": {} took its place", by.id));
+            Some(format!(
+                "  (⚠ Its {one} {} no longer stands{}.)\n",
+                note.id,
+                how.unwrap_or_default()
+            ))
+        });
+        gone.collect()
+    }
+
+    /// The chat as the agent `id` may read it, whole: all but what is kept
+    /// from it, each message under its number.
+    pub(super) fn as_read_by(&self, id: &str) -> String {
+        let all = self.record.entries.iter().enumerate();
+        let all = all.map(|(index, entry)| (index + 1, entry));
+        let may: Vec<(usize, &Entry)> = all
+            .filter(|(number, _)| !self.record.hides(*number, id))
+            .collect();
+        let whole: Vec<Shape> = may.iter().map(|_| Shape::Whole).collect();
+        let left = self.record.entries.len() - may.len();
+        let mut text = String::from(
+            "The chat you are in, written by Telmoni for you to read: every message under its \
+             number. A line behind > is quoted. Telmoni writes this anew as the chat goes on.\n",
+        );
+        if left > 0 {
+            text.push_str(&format!(
+                "The developer keeps {} from you: the numbers left out here.\n",
+                changes::some(left, "message")
+            ));
+        }
+        text.push_str(&self.what_stands(id, None));
+        text.push_str("\nWhat has happened in the chat, in order:\n");
+        text.push_str(&self.told_of(&may, &whole, id));
+        lines(&text)
     }
 
     /// Shows what the agent `rest` names would be sent if the chat moved to
@@ -165,21 +485,29 @@ impl Chat<'_> {
         // What changed in the files outside a turn is part of what is sent.
         self.look(screen)?;
         let name = rest.trim();
-        let (slot, called) = if name.is_empty() {
-            (Some(self.current), String::new())
+        let (slot, id, called) = if name.is_empty() {
+            (Some(self.current), String::new(), String::new())
         } else {
             match self.resolve(screen, name)? {
-                Some(target) => (self.slot_of(&target.id), target.name),
+                Some(target) => (self.slot_of(&target.id), target.id, target.name),
                 None => return Ok(()),
             }
         };
-        let unseen = Seen::default();
-        let (seen, title) = match slot.and_then(|slot| self.seat(slot).ok()) {
-            Some(seat) => (&seat.standing.seen, seat.title.clone()),
-            // Not started yet: it would be told of everything.
-            None => (&unseen, called),
+        let (id, seen, title) = match slot.and_then(|slot| self.seat(slot).ok()) {
+            Some(seat) => {
+                let seen = seat.standing.seen.clone();
+                (seat.id.clone(), seen, seat.title.clone())
+            }
+            // Not started yet: it would be told of all that the session it
+            // had here lacks, or of everything.
+            None => {
+                let kept = self.record.sessions.of(&id);
+                let seen = kept.map_or_else(Seen::default, |kept| kept.standing.seen.clone());
+                (id, seen, called)
+            }
         };
-        match self.hand_over_to(seen, None) {
+        self.share(&id);
+        match self.hand_over_to(&id, &seen, &[], false) {
             Some(hand_over) => {
                 screen.shown(&format!("{} would be sent:", printable(&title)), &hand_over)
             }
@@ -188,13 +516,20 @@ impl Chat<'_> {
     }
 }
 
-/// At most `limit` characters of `text`, saying when more was left out.
-pub(super) fn cut(text: &str, limit: usize) -> String {
+/// At most `limit` characters of `text`, and then `more`, where that is not all
+/// of it.
+pub(super) fn cut_to(text: &str, limit: usize, more: &str) -> String {
     let mut kept: String = text.chars().take(limit).collect();
     if text.chars().nth(limit).is_some() {
-        kept.push_str(" […cut; the whole of it is in the chat's record]");
+        kept.push_str(more);
     }
     kept
+}
+
+/// The same for an agent. ⚠ Where all of it is, the end of a hand-over says:
+/// the chat's record is nothing it is told of.
+fn cut(text: &str, limit: usize) -> String {
+    cut_to(text, limit, " […cut]")
 }
 
 /// `text`, an agent's, with each of its lines marked as said by one: ⚠ a line
@@ -204,54 +539,63 @@ fn quote(text: &str) -> String {
     lines.join("\n")
 }
 
-/// `entries` in order as an agent is told them, a line each, and the last
-/// answer among them in full: a turn that failed with nothing said is none.
-/// None names a file that is `private` by now.
-fn happened(entries: &[&Entry], private: &BTreeSet<PathBuf>) -> String {
-    let last = entries
-        .iter()
-        .rposition(|entry| matches!(entry, Entry::Agent { silent: false, .. }));
-    let mut text = String::new();
-    for (at, entry) in entries.iter().enumerate() {
-        match entry {
-            Entry::Developer { to, text: said } => {
-                text.push_str(&format!("- The developer, to {to}: {}\n", cut(said, 600)));
+/// How much of a message is told.
+enum Shape {
+    Whole,
+    /// Its weightiest lines, and how many more there are.
+    Short(String, usize),
+    /// How it begins, where there is no room for more.
+    Beginning,
+    /// Not even that.
+    Out,
+}
+
+/// How much is told of each of `entries`, by their numbers, that all of them
+/// take no more than a `budget` of characters. The last answer comes first,
+/// then what the person said, then what became of the files, then the other
+/// answers: the later, the sooner. What they say was settled is kept where one
+/// is told in short.
+fn shapes(entries: &[(usize, &Entry)], budget: usize) -> Vec<Shape> {
+    let answers = |entry: &Entry| matches!(entry, Entry::Agent { silent: false, .. });
+    let last = entries.iter().rposition(|(_, entry)| answers(entry));
+    let of = |wanted: fn(&Entry) -> bool| {
+        let all = entries.iter().enumerate().rev();
+        all.filter(move |(_, (_, entry))| wanted(entry))
+            .map(|(at, _)| at)
+    };
+    let said = of(|entry| matches!(entry, Entry::Developer { .. }));
+    let told = of(|entry| matches!(entry, Entry::Told(_)));
+    let answers = of(|entry| matches!(entry, Entry::Agent { .. }));
+    let order = last.into_iter().chain(said).chain(told);
+    let order = order.chain(answers.filter(|at| Some(*at) != last));
+
+    let mut shapes: Vec<Shape> = entries.iter().map(|_| Shape::Out).collect();
+    let mut left = budget;
+    for at in order {
+        let Some(room) = left.checked_sub(LABEL) else {
+            break;
+        };
+        let (text, whole) = match entries[at].1 {
+            Entry::Told(told) => (None, told.line.chars().count().min(LINE)),
+            Entry::Developer { text, .. } | Entry::Agent { text, .. } => {
+                (Some(text), text.chars().count())
             }
-            Entry::Agent {
-                by,
-                text: said,
-                silent: true,
-                ..
-            } => {
-                let nothing = format!("- {by} said nothing {}", on_one_line(said.trim()));
-                text.push_str(&format!("{}\n", nothing.trim_end()));
+        };
+        let (shape, takes) = if whole <= WHOLE.min(room) {
+            (Shape::Whole, whole)
+        } else {
+            let short = text.and_then(|text| shortened(text));
+            let short = short.map(|(short, out)| (short.chars().count(), short, out));
+            match short.filter(|(long, _, _)| *long <= room) {
+                Some((long, short, out)) => (Shape::Short(short, out), long),
+                None if text.is_some() && room >= BEGINNING => (Shape::Beginning, BEGINNING),
+                None => continue,
             }
-            Entry::Agent { by, text: said, .. } if Some(at) == last => {
-                text.push_str(&format!(
-                    "- {by} answered, in full:\n{}\n",
-                    quote(&cut(said, 8_000))
-                ));
-            }
-            Entry::Agent { by, text: said, .. } => {
-                let first = said
-                    .lines()
-                    .find(|line| !line.trim().is_empty())
-                    .unwrap_or("");
-                text.push_str(&format!(
-                    "- {by} answered, beginning: {}\n",
-                    cut(first, 200)
-                ));
-            }
-            Entry::Told(told) => {
-                let line = match told.names.is_disjoint(private) {
-                    true => &told.line,
-                    false => &told.unnamed,
-                };
-                text.push_str(&format!("- {}\n", cut(line, 2_000)));
-            }
-        }
+        };
+        shapes[at] = shape;
+        left = room - takes;
     }
-    text
+    shapes
 }
 
 /// Puts `change`, a file and who changed it, in `files` once, with where it
@@ -376,6 +720,64 @@ mod tests {
         let listed = some_of("Files:", &files, |(file, _)| format!("- {}", file.0));
         assert!(listed.ends_with(&format!("(and {} more)\n", many - BRIEFED)));
         assert!(COMPARED.get() < 500 * many, "{}", COMPARED.get());
+    }
+
+    /// ⚠ All that is told takes room, a short message under its number and a
+    /// line on the files too: what there is none for is not told, the earliest
+    /// first, but for the last answer.
+    #[test]
+    fn what_is_told_takes_no_more_than_there_is_room_for() {
+        let developer = |text: &str| Entry::Developer {
+            to: "Fake".to_owned(),
+            text: text.to_owned(),
+        };
+        let agent = |text: &str| Entry::Agent {
+            by: "Fake".to_owned(),
+            text: text.to_owned(),
+            silent: false,
+            files: Vec::new(),
+            unsaid: Vec::new(),
+        };
+        let line = |text: String| {
+            Entry::Told(super::super::record::Told {
+                line: text,
+                names: BTreeSet::new(),
+                unnamed: String::new(),
+                asked: None,
+            })
+        };
+        let told = |entries: &[Entry], budget: usize| -> String {
+            let numbered: Vec<(usize, &Entry)> = (1..).zip(entries).collect();
+            let shape = |shape: &Shape| match shape {
+                Shape::Whole => 'w',
+                Shape::Short(..) => 's',
+                Shape::Beginning => 'b',
+                Shape::Out => '.',
+            };
+            shapes(&numbered, budget).iter().map(shape).collect()
+        };
+        let short: Vec<Entry> = (0..6).map(|_| developer("0123456789")).collect();
+        // Each takes its line as well as what it says.
+        assert_eq!(told(&short, 3 * (LABEL + 10)), "...www");
+        assert_eq!(told(&short, 3 * (LABEL + 10) - 1), "....ww");
+        assert_eq!(told(&short, 0), "......");
+        let mixed = [
+            agent("0123456789"),
+            developer("0123456789"),
+            line("0123456789".to_owned()),
+            agent("0123456789"),
+        ];
+        // The last answer, then what the person said, then the files.
+        for (room, shown) in [(1, "...w"), (2, ".w.w"), (3, ".www"), (4, "wwww")] {
+            assert_eq!(told(&mixed, room * (LABEL + 10)), shown);
+        }
+        // No line on the files takes more than is told of it.
+        let long = [line("a".repeat(2 * LINE)), developer("0123456789")];
+        assert_eq!(told(&long, 2 * LABEL + LINE + 10), "ww");
+        // An answer there is no room for is told by how it begins.
+        let answer = [agent(&"a".repeat(WHOLE + 1))];
+        assert_eq!(told(&answer, LABEL + BEGINNING), "b");
+        assert_eq!(told(&answer, LABEL + BEGINNING - 1), ".");
     }
 
     /// Files are listed in the order they first came, whatever their names,

@@ -444,8 +444,12 @@ fn a_chat_nobody_reads_any_more_keeps_the_turn_it_ends_in() {
     steps.extend([
         expect(r#""text":"hello""#),
         chunk("first\n"),
-        // Says more only once nobody reads it.
-        shell(&format!("read -r line <'{}'", gone.display())),
+        // Says more only once nobody reads it: ⚠ a program that another test
+        // starts as the reader goes has its end of the pipe too, for a moment.
+        shell(&format!(
+            "read -r line <'{}'; /bin/sleep 0.3",
+            gone.display()
+        )),
         chunk("second\n"),
         Step::UntilInputCloses,
     ]);
@@ -531,9 +535,8 @@ fn chat_reads_past_a_byte_that_is_not_text() {
 
 /// Reads `from` until what has been read ends with `text`, and fails where
 /// that has not come in `PATIENCE`.
-fn read_until(from: &std::process::ChildStdout, text: &str) -> String {
+fn read_until(from: &impl std::os::fd::AsFd, text: &str) -> String {
     use std::io::Read;
-    use std::os::fd::AsFd;
     let same = from.as_fd().try_clone_to_owned().unwrap();
     let wanted = text.to_owned();
     let (sender, bytes) = std::sync::mpsc::channel();
@@ -1067,6 +1070,133 @@ fn acp_v2_is_offered_only_where_it_is_turned_on() {
     }
 }
 
+// One agent can be held to one version, whatever is offered to the others: the
+// listing and the chat offer it that alone, and say so where it will not have
+// it. What was set goes with the agent, and is kept nowhere else.
+#[test]
+fn one_agent_can_be_held_to_one_version_of_the_protocol() {
+    use serde_json::{Value, json};
+    use support::{kept, opening, opening_as};
+    let sandbox = Sandbox::new();
+    let sent = ["to-first", "to-second"].map(|name| sandbox.root.join(name));
+    let path = added_agent(&sandbox, &answering(&sent[0], opening(), &["one"]));
+    let other = opening_as("Other", Value::Null);
+    another_agent(
+        &sandbox,
+        &path,
+        "other",
+        &answering(&sent[1], other, &["two"]),
+    );
+    let config = sandbox.telmoni_dir().join("config.json");
+    let settings =
+        || -> Value { serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap() };
+    let before = settings();
+    let set = |id: &str, version: &str| sandbox.run(&["agent", "protocol", id, version], &[]);
+    // What each agent was offered, and all that came back: both agents speak v1.
+    let offers = |args: &[&str], input: &[u8], v2: &str| {
+        for file in &sent {
+            let _ = std::fs::remove_file(file);
+        }
+        let env = [("PATH", path.as_str()), ("TELMONI_ACP_V2", v2)];
+        let out = typed_to(sandbox.command(args, &env), input);
+        let offered = sent.each_ref().map(|file| {
+            let all: Vec<Value> = if file.exists() {
+                kept(file)
+            } else {
+                Vec::new()
+            };
+            let first = all.iter().filter(|said| said["method"] == "initialize");
+            let versions = first.map(|said| said["params"]["protocolVersion"].as_u64().unwrap());
+            versions.collect::<Vec<_>>()
+        });
+        (offered, out)
+    };
+    let listing = ["agent", "list", "--json"];
+    let chat = &b"first\n/other second\nyes\n"[..];
+
+    let out = set("other", "v1");
+    assert_eq!(
+        stdout(&out),
+        "✓ other uses ACP v1 and no other\n",
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(settings()["agent_protocols"], json!({ "other": "v1" }));
+    for (args, input) in [(&listing[..], &b""[..]), (&["chat"], chat)] {
+        let (offered, out) = offers(args, input, "1");
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(offered, [vec![2], vec![1]], "{args:?}");
+    }
+    let listed = stdout(&offers(&["agent", "list"], b"", "1").1);
+    let versions: Vec<_> = listed
+        .lines()
+        .filter(|line| line.contains("ACP v"))
+        .collect();
+    assert_eq!(versions.len(), 2, "{listed}");
+    assert!(versions[0].contains("ACP v1 · agent inputs"), "{listed}");
+    assert!(
+        versions[1].contains("ACP v1, set by you · agent inputs"),
+        "{listed}"
+    );
+
+    // Held to v2, it is offered that though v2 is turned on for none.
+    let out = set("other", "v2");
+    assert_eq!(
+        stdout(&out),
+        "✓ other uses ACP v2 and no other\n",
+        "{}",
+        stderr(&out)
+    );
+    let (offered, out) = offers(&listing, b"", "");
+    assert_eq!(offered, [vec![1], vec![2]]);
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let why = "the agent does not speak ACP v2, the only version you set for it: \
+               telmoni agent protocol changes that";
+    let of = |at: usize, key: &str| listed["agents"][at][key].clone();
+    assert_eq!(
+        (of(0, "protocolVersion"), of(0, "onlyProtocolVersion")),
+        (json!(1), Value::Null)
+    );
+    assert_eq!(
+        (of(1, "protocolVersion"), of(1, "onlyProtocolVersion")),
+        (Value::Null, json!(2))
+    );
+    assert_eq!(
+        (of(0, "problem"), of(1, "problem")),
+        (Value::Null, json!(why))
+    );
+    let (offered, out) = offers(&["chat"], b"first\n/other second\nyes\n", "");
+    assert_eq!(offered, [vec![1], vec![2]]);
+    let said = format!("(Other could not be started: {why}; still Fake)").to_lowercase();
+    let shown = (stdout(&out) + &stderr(&out)).to_lowercase();
+    assert!(shown.contains(&said), "{shown}");
+    let (_, out) = offers(&["chat", "--agent", "other"], b"first\n", "");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains(why), "{}", stderr(&out));
+
+    let out = set("other", "auto");
+    let auto = "✓ other uses the version of ACP it and Telmoni agree on\n";
+    assert_eq!(stdout(&out), auto, "{}", stderr(&out));
+    assert_eq!(settings(), before);
+    assert_eq!(offers(&listing, b"", "1").0, [vec![2], vec![2]]);
+
+    // Only for one of the person's agents, and as long as it is one.
+    assert!(set("other", "v1").status.success());
+    assert!(
+        sandbox
+            .run(&["agent", "remove", "other"], &[])
+            .status
+            .success()
+    );
+    assert_eq!(settings()["agent_protocols"], Value::Null);
+    let out = set("other", "v2");
+    assert_eq!(out.status.code(), Some(1));
+    let none = "`other` is not one of your agents: telmoni agent list shows them";
+    assert!(stderr(&out).contains(none), "{}", stderr(&out));
+    assert_eq!(settings()["agent_protocols"], Value::Null);
+    assert_eq!(set("opencode", "v3").status.code(), Some(2));
+}
+
 // `agent list` asks each agent what it can do, in the configuration
 // directory and not the working one: its sign-in, with the step that fixes
 // a signed-out one, and its models and modes; `--json` says the same for a
@@ -1256,7 +1386,8 @@ fn a_chat_is_kept_reopened_and_forgotten() {
     assert!(
         asked.ends_with(
             "\nYour message:\n  | again\n\
-             ? Send it to Fake? yes sends it with your message; no sends nothing\n"
+             ? Send it to Fake? yes sends it with your message; edit lets you change it first; \
+             no sends nothing\n"
         ),
         "{asked}"
     );
@@ -1275,9 +1406,22 @@ fn a_chat_is_kept_reopened_and_forgotten() {
         );
     }
     assert!(outside.exists());
+    // Nor is anything left of it where its agent could read it.
+    let copy = sandbox
+        .telmoni_dir()
+        .join(format!("shared/opencode/{chat}.md"));
+    assert!(std::fs::read_to_string(&copy).unwrap().contains("hi there"));
+    // A hand-over given to be edited, and what was only begun to be written as
+    // the program was cut short, hold what was said too.
+    let beside = ["handover.md", "handover.new"].map(|ending| record.with_extension(ending));
+    let left = [&copy.with_extension("new"), &beside[0], &beside[1]];
+    for left in left {
+        std::fs::write(left, "hi there").unwrap();
+    }
     let forgot = sandbox.run(&["forget", &chat], &[]);
     assert!(forgot.status.success(), "{}", stderr(&forgot));
-    assert!(!record.exists());
+    assert!(!record.exists() && !copy.exists());
+    assert!(left.iter().all(|left| !left.exists()), "{left:?}");
     let none = sandbox.run(&["resume"], &[]);
     assert_eq!(
         stdout(&none),
@@ -1744,6 +1888,100 @@ fn reopening_before_any_turn_keeps_the_chosen_writer() {
         "{}",
         stdout(&reopened)
     );
+}
+
+/// A chat kept as the program of that day wrote it, in the folder that the
+/// sandbox works in. ⚠ Nobody writes one by hand, or changes it: it stands for
+/// the chats that people have.
+const KEPT_BEFORE: &str = include_str!("records/2026-12-30.jsonl");
+
+/// Puts the record `kept` where the program looks for its chats, as the chat
+/// `name`; returns its path.
+fn plant_chat(sandbox: &Sandbox, name: &str, kept: &str) -> PathBuf {
+    let chats = sandbox.telmoni_dir().join("chats");
+    std::fs::create_dir_all(&chats).unwrap();
+    let record = chats.join(name).with_extension("jsonl");
+    let work = sandbox.work().canonicalize().unwrap();
+    let kept = kept.replace("/project", work.to_str().unwrap());
+    std::fs::write(&record, kept).unwrap();
+    record
+}
+
+// A chat that an earlier version kept is listed and opened again, and
+// an agent is told all of it. What was kept is added to and not changed.
+#[test]
+fn a_chat_an_earlier_version_kept_is_opened_again() {
+    use support::{opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let record = plant_chat(&sandbox, "1798625825-1", KEPT_BEFORE);
+    let before = std::fs::read_to_string(&record).unwrap();
+    let sent = sandbox.root.join("to-one");
+    let one = answering(&sent, opening_as("One", serde_json::Value::Null), &["yes"]);
+    let path = added_agent(&sandbox, &hello_agent());
+    another_agent(&sandbox, &path, "one", &one);
+
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    assert!(
+        listed.contains("1798625825-1  ") && listed.contains("  4 messages  One, Two  plan an ex"),
+        "{listed}"
+    );
+
+    let opened = typed(
+        &sandbox,
+        &["resume", "1798625825-1", "--agent", "one"],
+        &path,
+        b"/undo\nno\ngo on\nyes\n",
+    );
+    assert!(opened.status.success(), "{}", stderr(&opened));
+    let sent = prompts(&sent);
+    assert_eq!(sent.len(), 1, "{}", stderr(&opened));
+    let [told, message] = &sent[0][..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(message, "go on");
+    for said in [
+        "- #1 The developer, to One: plan an export\n- #2 One answered, in full:\n> The columns, in \
+         order:\n> \n> 1. id\n",
+        "- #3 The developer, to Two: implement it\n- #4 Two answered, in full:\n> Added the export",
+        "- #7 The developer undid Two's turn (\"cosmetic change\") in the files",
+        "- #10 Two answered, in full:\n> Two heard: what now\n",
+    ] {
+        assert!(told.contains(said), "{said}\n{told}");
+    }
+    let after = std::fs::read_to_string(&record).unwrap();
+    assert!(after.starts_with(&before) && after.len() > before.len());
+}
+
+// One that a later version keeps in a way this one does not know is neither
+// opened nor deleted, and says why: this one would misread it.
+#[test]
+fn a_chat_a_later_version_kept_is_left_alone() {
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let later = KEPT_BEFORE.replacen("\"chat\":1", "\"chat\":2", 1);
+    let record = plant_chat(&sandbox, "1798625825-1", &later);
+    let before = std::fs::read(&record).unwrap();
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    assert!(
+        listed.contains("  kept by a newer telmoni, which can reopen it\n"),
+        "{listed}"
+    );
+    for (args, why) in [
+        (
+            ["resume", "1798625825-1"],
+            "telmoni: `1798625825-1` was kept by a newer telmoni, which can reopen it: this one \
+             cannot read all of it, and would lose the rest\n",
+        ),
+        (
+            ["forget", "1798625825-1"],
+            "telmoni: `1798625825-1` was kept by a newer telmoni, which can reopen it: that one \
+             can say whether it holds what is nowhere else\n",
+        ),
+    ] {
+        let out = typed(&sandbox, &args, &path, b"hello\n");
+        assert_eq!((out.status.code(), &*stderr(&out)), (Some(1), why));
+    }
+    assert_eq!(std::fs::read(&record).unwrap(), before);
 }
 
 // A chat its agent never opened is none to come back to: nothing of it is
@@ -2892,6 +3130,16 @@ fn a_chat_killed_in_the_middle_of_an_undo_can_be_forgotten() {
             std::fs::write(at(aside), "mine too\n").unwrap();
         }
 
+        // Nothing is put back beside an agent at work there.
+        let other = std::fs::File::open(sandbox.work()).unwrap();
+        other.try_lock().unwrap();
+        let refused = sandbox.run(&["forget", &chat], &[]);
+        other.unlock().unwrap();
+        assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+        let why = "is tidied up first: an agent of another chat is at work in ";
+        assert!(stderr(&refused).contains(why), "{}", stderr(&refused));
+        assert!(at(aside).exists());
+
         let forgot = sandbox.run(&["forget", &chat], &[]);
         assert!(forgot.status.success(), "{}", stderr(&forgot));
         let kept = "(what stood where a file was put back, and no snapshot is known to hold, is \
@@ -3149,29 +3397,36 @@ fn each_message_reaches_its_agent_once_behind_what_was_shown() {
         &sandbox,
         &["chat"],
         &path,
-        b"plan it\n/other review\nyes\n/opencode go on\n/other and now\n",
+        b"plan it\n/other review\nyes\n/opencode go on\nyes\n/other and now\nyes\n",
     );
     assert!(out.status.success(), "{}", stderr(&out));
 
+    let asked = stderr(&out);
     let shown = quoted_under(
-        &stderr(&out),
+        &asked,
         "Before your message, Other would be sent this to catch it up:",
     );
     assert!(
-        shown.contains("- The developer, to Fake: plan it\n"),
+        shown.contains("- #1 The developer, to Fake: plan it\n"),
         "{shown}"
     );
     let sent = prompts(&second);
     assert_eq!(sent.len(), 2, "{sent:?}");
     assert_eq!(sent[0], [shown.as_str(), "review"]);
-    // From then on it is sent only what it missed, and no question asked.
+    // From then on it is sent only what it missed, shown for a yes as before.
     assert_eq!(sent[1].len(), 2, "{sent:?}");
     assert_eq!(sent[1][1], "and now");
     let missed = &sent[1][0];
+    let (_, later) = asked.rsplit_once("Before your message, Other").unwrap();
+    let shown = quoted_under(
+        &format!("Other{later}"),
+        "Other would be sent this to catch it up:",
+    );
+    assert_eq!(*missed, shown);
     assert!(
-        missed
-            .contains("- The developer, to Fake: go on\n- Fake answered, in full:\n> carried on\n")
-            && !missed.contains("plan it")
+        missed.contains(
+            "- #5 The developer, to Fake: go on\n- #6 Fake answered, in full:\n> carried on\n"
+        ) && !missed.contains("plan it")
             && !missed.contains("it holds"),
         "{missed}"
     );
@@ -3183,10 +3438,36 @@ fn each_message_reaches_its_agent_once_behind_what_was_shown() {
     let missed = &sent[1][0];
     assert!(
         missed.contains(
-            "- The developer, to Other: review\n- Other answered, in full:\n> it holds\n"
+            "- #3 The developer, to Other: review\n- #4 Other answered, in full:\n> it holds\n"
         ) && !missed.contains("a plan"),
         "{missed}"
     );
+}
+
+// `@` reaches an agent by the name of the program that people start it with,
+// as `/` does: Antigravity's is `agy`, and its ID is another.
+#[test]
+fn an_agent_is_reached_by_the_name_of_its_program() {
+    use support::{opening, opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let sent = sandbox.root.join("sent");
+    let path = added_agent(
+        &sandbox,
+        &answering(&sandbox.root.join("first"), opening(), &[]),
+    );
+    let program = sandbox.root.join("bin/agy");
+    let opening = opening_as("Antigravity", serde_json::Value::Null);
+    support::plant_agent(&program, &answering(&sent, opening, &["seen", "again"]));
+    let added = sandbox.run(&["agent", "add", "antigravity-acp"], &[("PATH", &path)]);
+    assert!(added.status.success(), "{}", stderr(&added));
+    let out = typed(&sandbox, &["chat"], &path, b"@agy look\n/agy and there\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stderr(&out),
+        "(@agy is the agent Antigravity)\n(starting Antigravity)\n"
+    );
+    assert_eq!(stdout(&out), "Fake 1.0\n(now Antigravity)\nseen\nagain\n");
+    assert_eq!(prompts(&sent), [["look"], ["and there"]]);
 }
 
 // A message whose delivery was cut short is sent again only by a yes, with
@@ -3229,8 +3510,9 @@ fn a_message_tried_again_is_no_part_of_what_the_agent_is_told() {
         assert_eq!(tried[1], "again");
         let told = &tried[0];
         assert!(
-            told.contains("- The developer, to Fake: seed\n- Fake answered, in full:\n> reply\n")
-                && !told.contains("again\n"),
+            told.contains(
+                "- #1 The developer, to Fake: seed\n- #2 Fake answered, in full:\n> reply\n"
+            ) && !told.contains("again\n"),
             "{told}"
         );
     }
@@ -3260,8 +3542,8 @@ fn what_went_with_a_message_an_agent_turned_down_goes_again() {
             "/other review\nyes\n/other try again\nyes\n",
             // It never had the message, so that is told as what it missed.
             Some(
-                "- The developer, to Other: review\n\
-                 - Other said nothing (its turn ended: error: invalid params)\n",
+                "- #3 The developer, to Other: review\n\
+                 - #4 Other said nothing (its turn ended: error: invalid params)\n",
             ),
         ),
         // One that refused has read what went with it: no question again, and
@@ -3303,7 +3585,7 @@ fn what_went_with_a_message_an_agent_turned_down_goes_again() {
             assert_eq!(told.len(), 2, "{sent:?}");
             assert_eq!(told[1], message);
             assert!(
-                told[0].contains("- Fake answered, in full:\n> first line\n> second line\n"),
+                told[0].contains("- #2 Fake answered, in full:\n> first line\n> second line\n"),
                 "{}",
                 told[0]
             );
@@ -3534,15 +3816,21 @@ fn only_what_is_said_in_a_turn_is_its_answer() {
     let out = typed(&sandbox, &["chat"], &path, b"first\nsecond\n/brief other\n");
     assert!(out.status.success(), "{}", stderr(&out));
     let (drawn, asked) = (stdout(&out), stderr(&out));
+    // So is the end of a call that its turn left unfinished, once what is
+    // being said has been.
     assert!(
-        drawn.starts_with("Fake 1.0\n· Edit late\none, and its tail\n[late]\ntwo\nother would be"),
+        drawn.starts_with(
+            "Fake 1.0\n· Edit late\none, and its tail\n[late]\ntwo\n\
+             (Fake finished this in the background)\n· Edit late\n± /late\n  + x\n\
+             other would be"
+        ),
         "{drawn}"
     );
     assert!(!asked.contains("Their own business"), "{asked}");
     assert!(
         drawn.contains(
-            "  | - Fake answered, beginning: one, and its tail\n  | - The developer, to Fake: \
-             second\n  | - Fake answered, in full:\n  | > two\n"
+            "  | - #2 Fake answered, in full:\n  | > one, and its tail\n  | - #3 The developer, to \
+             Fake: second\n  | - #4 Fake answered, in full:\n  | > two\n"
         ) && !drawn.contains("Files the agents changed"),
         "{drawn}"
     );
@@ -3904,12 +4192,13 @@ fn a_chat_whose_questions_would_go_unseen_is_not_held() {
     assert_eq!(ended.and_then(|status| status.code()), Some(0));
 }
 
-// Two chats at once in one folder, each agent at work while the other's is.
-// Each takes back what its own agent changed: ⚠ the other's work, and a file
-// the other has changed since, stay as they are and are named. Forgetting one
+// Two chats in one folder: the second's agent is sent nothing while the
+// first's works, and who that is is said. Each takes back what its own agent
+// changed: ⚠ the other's work, and a file changed since by the other or by a
+// program that heeds nobody, stay as they are and are named. Forgetting one
 // leaves the other all it had.
 #[test]
-fn two_chats_at_once_in_one_folder_leave_each_others_work_alone() {
+fn two_chats_in_one_folder_take_turns_and_leave_each_others_work_alone() {
     use std::io::Write;
     use std::process::Stdio;
     use support::{Step, done, edit, expect, opening, opening_as, shell};
@@ -3946,11 +4235,13 @@ fn two_chats_at_once_in_one_folder_leave_each_others_work_alone() {
         "first is done\n",
     ));
     let path = added_agent(&sandbox, &first);
-    let mut second = opening_as("Other", serde_json::Value::Null);
+    let to_second = sandbox.root.join("to-second");
+    let mut second = vec![Step::Keep(to_second.clone())];
+    second.extend(opening_as("Other", serde_json::Value::Null));
     second.extend(turn(
         [
             edit("second.txt", None, "second\n"),
-            edit("both.txt", Some("two\n"), "three\n"),
+            edit("both.txt", Some("by hand\n"), "three\n"),
         ],
         None,
         "second is done\n",
@@ -3972,25 +4263,38 @@ fn two_chats_at_once_in_one_folder_leave_each_others_work_alone() {
     let (one, mut keys_of_one) = chat("opencode");
     // Opening each returns once the agent has opened its other end.
     std::fs::read(&edited).unwrap();
+    let first_chat = sandbox.held();
     let (two, mut keys_of_two) = chat("other");
-    read_until(two.stdout.as_ref().unwrap(), "second is done\n");
+    let waits = read_until(two.stderr.as_ref().unwrap(), "Ctrl-C stops waiting)\n");
+    let who = format!("(Fake is at work in this folder, in chat {first_chat}, begun ");
+    assert!(waits.contains(&who), "{waits}");
+    // What works here outside Telmoni waits for nobody.
+    std::fs::write(work.join("by-hand.txt"), "by hand\n").unwrap();
+    std::fs::write(work.join("both.txt"), "by hand\n").unwrap();
+    assert!(support::prompts(&to_second).is_empty());
     std::fs::write(&go_on, "\n").unwrap();
     read_until(one.stdout.as_ref().unwrap(), "first is done\n");
+    read_until(two.stdout.as_ref().unwrap(), "second is done\n");
 
     let holds = |name: &str| std::fs::read_to_string(work.join(name)).ok();
-    let holds = || ["first.txt", "second.txt", "both.txt"].map(holds);
+    let holds = || ["first.txt", "second.txt", "both.txt", "by-hand.txt"].map(holds);
     let text = |text: &str| Some(text.to_owned());
+    let hand = || text("by hand\n");
     assert_eq!(
         holds(),
-        [text("first\n"), text("second\n"), text("three\n")]
+        [text("first\n"), text("second\n"), text("three\n"), hand()]
     );
     keys_of_one.write_all(b"/undo\nyes\n").unwrap();
     drop(keys_of_one);
     let one = output_of(one);
     assert!(one.status.success(), "{}", stderr(&one));
     let said = stdout(&one) + &stderr(&one);
-    assert_eq!(holds(), [None, text("second\n"), text("three\n")], "{said}");
-    for left in ["second.txt", "both.txt"] {
+    assert_eq!(
+        holds(),
+        [None, text("second\n"), text("three\n"), hand()],
+        "{said}"
+    );
+    for left in ["second.txt", "both.txt", "by-hand.txt"] {
         assert!(said.contains(left), "{left}: {said}");
     }
     keys_of_two.write_all(b"/undo\nyes\n").unwrap();
@@ -3998,7 +4302,7 @@ fn two_chats_at_once_in_one_folder_leave_each_others_work_alone() {
     let two = output_of(two);
     assert!(two.status.success(), "{}", stderr(&two));
     let said = stdout(&two) + &stderr(&two);
-    assert_eq!(holds(), [None, None, text("two\n")], "{said}");
+    assert_eq!(holds(), [None, None, hand(), hand()], "{said}");
 
     let chats = sandbox.telmoni_dir().join("chats");
     let kept = || {
@@ -4020,7 +4324,714 @@ fn two_chats_at_once_in_one_folder_leave_each_others_work_alone() {
         .filter(|name| !name.starts_with(&forgotten))
         .collect();
     assert_eq!(kept(), others);
-    assert_eq!(holds(), [None, None, text("two\n")]);
+    assert_eq!(holds(), [None, None, hand(), hand()]);
+}
+
+// ⚠ A chat killed while its agent works holds its folder no longer, and leaves
+// no agent at work there: the next waits for that one to end, and says what
+// may be half done.
+#[test]
+fn a_chat_killed_at_work_in_a_folder_keeps_nobody_out_of_it() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use support::{Step, chunk, done, expect, opening, opening_as, shell};
+    let sandbox = Sandbox::new();
+    let at_work = sandbox.root.join("at-work");
+    support::fifo(&at_work);
+    let mut first = opening();
+    first.extend([
+        expect(r#""method":"session/prompt""#),
+        shell(&format!(
+            "printf half >half.txt; echo >'{}'",
+            at_work.display()
+        )),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &first);
+    let to_second = sandbox.root.join("to-second");
+    let mut second = vec![Step::Keep(to_second.clone())];
+    second.extend(opening_as("Other", serde_json::Value::Null));
+    second.extend([
+        expect(r#""method":"session/prompt""#),
+        chunk("second is done\n"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    another_agent(&sandbox, &path, "other", &second);
+    let chat = |agent: &str| {
+        let mut chat = sandbox
+            .command(&["chat", "--agent", agent], &[("PATH", &path)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut keys = chat.stdin.take().unwrap();
+        keys.write_all(b"work\n").unwrap();
+        (chat, keys)
+    };
+    let (mut one, _keys_of_one) = chat("opencode");
+    std::fs::read(&at_work).unwrap();
+    let (two, keys_of_two) = chat("other");
+    read_until(two.stderr.as_ref().unwrap(), "Ctrl-C stops waiting)\n");
+    one.kill().unwrap();
+    one.wait().unwrap();
+    drop(keys_of_two);
+    let two = output_of(two);
+    assert!(two.status.success(), "{}", stderr(&two));
+    let told = "Another chat was cut short while Fake was at work in this folder: what it did \
+                there may be half done";
+    assert!(stdout(&two).contains(told), "{}", stdout(&two));
+    assert!(stdout(&two).ends_with("second is done\n"));
+    let prompts = support::prompts(&to_second);
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0][0].contains(told), "{prompts:?}");
+}
+
+// One chat's messages, typed ahead, do not keep another waiting until the last
+// of them is answered: the two take turns.
+#[test]
+fn a_chat_that_waits_works_before_the_next_message_of_the_other() {
+    use std::io::Write;
+    use std::process::Stdio;
+    use support::{Step, done, expect, opening, opening_as, shell};
+    let sandbox = Sandbox::new();
+    let work = sandbox.work();
+    let (at_work, go_on) = (sandbox.root.join("at-work"), sandbox.root.join("go-on"));
+    support::fifo(&at_work);
+    support::fifo(&go_on);
+    let turn = |does: &str, id: u64| {
+        [
+            expect(r#""method":"session/prompt""#),
+            shell(does),
+            done(id, "end_turn"),
+        ]
+    };
+    let mut first = opening();
+    first.extend(turn(
+        &format!(
+            "echo one >>log.txt; echo >'{}'; read -r line <'{}'",
+            at_work.display(),
+            go_on.display()
+        ),
+        3,
+    ));
+    first.extend(turn("echo one again >>log.txt", 4));
+    first.push(Step::UntilInputCloses);
+    let path = added_agent(&sandbox, &first);
+    let mut second = opening_as("Other", serde_json::Value::Null);
+    second.extend(turn("echo two >>log.txt", 3));
+    second.push(Step::UntilInputCloses);
+    another_agent(&sandbox, &path, "other", &second);
+    let chat = |agent: &str, typed: &str| {
+        let mut chat = sandbox
+            .command(&["chat", "--agent", agent], &[("PATH", &path)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut keys = chat.stdin.take().unwrap();
+        keys.write_all(typed.as_bytes()).unwrap();
+        chat
+    };
+    let one = chat("opencode", "work\nwork again\n");
+    std::fs::read(&at_work).unwrap();
+    let two = chat("other", "work\n");
+    read_until(two.stderr.as_ref().unwrap(), "Ctrl-C stops waiting)\n");
+    std::fs::write(&go_on, "\n").unwrap();
+    for chat in [one, two] {
+        let ended = output_of(chat);
+        assert!(ended.status.success(), "{}", stderr(&ended));
+    }
+    let log = std::fs::read_to_string(work.join("log.txt")).unwrap();
+    assert_eq!(log, "one\ntwo\none again\n");
+}
+
+fn provider_modes(current: &str) -> serde_json::Value {
+    serde_json::json!([{"id":"policy","category":"mode","type":"select","currentValue":current,
+        "options":[{"value":"usual","name":"Work"},{"value":"locked","name":"Inspect"}]}])
+}
+
+fn configure_review(sandbox: &Sandbox, id: &str, mode: &str) {
+    let out = sandbox.run(&["agent", "review-mode", id, mode], &[]);
+    assert!(out.status.success(), "{}", stderr(&out));
+}
+
+// The stand-in accepts writes by default and refuses them only after the
+// exact session mode change. Reopening must select the mode again.
+#[test]
+fn a_review_requires_the_providers_mode_on_every_session() {
+    use serde_json::json;
+    use support::{Step, chunk, done, expect, expect_all, opening, opening_as, prompts, shell};
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let work = sandbox.work();
+    std::fs::write(work.join("a.txt"), "one\n").unwrap();
+    std::fs::write(work.join("b.txt"), "two\n").unwrap();
+    let path = added_agent(
+        &sandbox,
+        &answering(&sandbox.root.join("to-first"), opening(), &["a plan"]),
+    );
+    let sent = sandbox.root.join("sent");
+    let provider = |review: bool| {
+        let mut other = vec![Step::Keep(sent.clone())];
+        other.extend(opening_as("Other", provider_modes("usual")));
+        other.push(shell("mode=usual"));
+        if review {
+            other.extend([
+                expect_all(&[r#""method":"session/set_config_option""#,r#""configId":"policy""#,r#""value":"locked""#]),
+                shell("mode=locked"),
+                Step::Send(json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":provider_modes("locked")}})),
+            ]);
+        }
+        other.extend([
+            expect(r#""method":"session/prompt""#),
+            shell("if [ \"$mode\" = usual ]; then\n echo changed >a.txt; /bin/rm b.txt; /bin/mkdir made; /usr/bin/git add a.txt\n ( echo changed >c.txt ) & wait\nfi"),
+            chunk("looked at it"),
+            done(if review {4} else {3}, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        other
+    };
+    another_agent(&sandbox, &path, "other", &provider(true));
+    configure_review(&sandbox, "other", "locked");
+    let kept = sandbox.root.join("to-third");
+    let third = opening_as("Third", provider_modes("locked"));
+    another_agent(
+        &sandbox,
+        &path,
+        "third",
+        &answering(&kept, third, &["fine"]),
+    );
+    let holds = || {
+        let held = |name: &str| std::fs::read_to_string(work.join(name)).ok();
+        (
+            held("a.txt"),
+            held("b.txt"),
+            held("c.txt"),
+            work.join("made").exists(),
+            work.join(".git/index").exists(),
+        )
+    };
+    let before = holds();
+    let said = b"plan it\n/reviewer @third private\n@third review it\nyes\n/reviewer @other look at it\nyes\n";
+    let out = typed(&sandbox, &["chat"], &path, said);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(holds(), before);
+    assert_eq!(prompts(&kept).len(), 1);
+    assert_eq!(prompts(&kept)[0].last().unwrap(), "review it");
+    assert!(
+        stderr(&out).contains("no provider review mode configured for third"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains("normal permissions"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(stdout(&out).contains("looked at it"), "{}", stderr(&out));
+    let chat = sandbox.held();
+    let out = typed(&sandbox, &["resume", &chat], &path, b"and again\nyes\n");
+    assert!(stdout(&out).contains("looked at it"), "{}", stderr(&out));
+    assert_eq!(holds(), before);
+    configure_review(&sandbox, "other", "--clear");
+    let out = typed(&sandbox, &["resume", &chat], &path, b"private\n");
+    assert!(
+        stderr(&out).contains("no provider review mode configured"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(holds(), before);
+    support::plant_agent(&sandbox.root.join("other"), &provider(false));
+    let out = typed(
+        &sandbox,
+        &["resume", &chat],
+        &path,
+        b"/reviewer off\nchange it\nyes\n",
+    );
+    assert!(stdout(&out).contains("looked at it"), "{}", stderr(&out));
+    let changed = Some("changed\n".to_owned());
+    assert_eq!(holds(), (changed.clone(), None, changed, true, true));
+    let asked: Vec<_> = prompts(&sent)
+        .iter()
+        .map(|sent| sent.last().unwrap().clone())
+        .collect();
+    assert_eq!(asked, ["look at it", "and again", "change it"]);
+    let read = std::fs::read_to_string(sent).unwrap();
+    assert_eq!(read.matches("session/set_config_option").count(), 2);
+    assert!(!read.contains("private\\n"));
+}
+
+#[test]
+fn review_modes_are_specific_to_the_agent_that_was_configured() {
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let saved = || std::fs::read_to_string(sandbox.telmoni_dir().join("config.json")).unwrap();
+    for args in [
+        &["unknown", "locked"],
+        &["opencode", ""],
+        &["opencode", "bad\nid"],
+    ] {
+        let out = sandbox.run(&["agent", "review-mode", args[0], args[1]], &[]);
+        assert!(!out.status.success());
+    }
+    configure_review(&sandbox, "opencode", "locked");
+    assert!(saved().contains("locked"));
+    assert!(
+        sandbox
+            .run(&["agent", "remove", "opencode"], &[])
+            .status
+            .success()
+    );
+    assert!(!saved().contains("locked"));
+    another_agent(&sandbox, &path, "other", &hello_agent());
+    configure_review(&sandbox, "other", "locked");
+    assert!(saved().contains("locked"));
+    another_agent(&sandbox, &path, "other", &hello_agent());
+    assert!(!saved().contains("locked"));
+}
+
+/// The two versions of the protocol a stand-in of the round trip speaks.
+#[derive(Clone, Copy)]
+enum Speaks {
+    V1,
+    V2,
+}
+
+impl Speaks {
+    /// How one called `title` begins, in a session of its own or `again` in
+    /// the one it had, then its `turns`: what it does in each, how it says that
+    /// this changed `export.txt`, if at all, and what else it says. All it is
+    /// sent is kept in `kept`.
+    fn script(
+        self,
+        kept: &Path,
+        title: &str,
+        again: bool,
+        turns: &[(&str, Option<&str>, &str)],
+    ) -> Vec<support::Step> {
+        use serde_json::json;
+        use support::{Step, at_work, done, expect, shell, update};
+        let is = match self {
+            Self::V1 => json!({ "protocolVersion": 1,
+                "agentCapabilities": { "sessionCapabilities": { "resume": {} } },
+                "agentInfo": { "name": title, "version": "1" } }),
+            Self::V2 => json!({ "protocolVersion": 2, "capabilities": { "session": {} },
+                "info": { "name": title, "version": "1" } }),
+        };
+        let method = if again {
+            "session/resume"
+        } else {
+            "session/new"
+        };
+        let mut opened = json!({"sessionId":"s1"});
+        if title == "Checker" {
+            opened["configOptions"] = provider_modes("usual");
+        }
+        let mut steps = vec![
+            Step::Keep(kept.to_owned()),
+            expect(r#""method":"initialize""#),
+            Step::Send(json!({ "jsonrpc": "2.0", "id": 1, "result": is })),
+            expect(&format!(r#""method":"{method}""#)),
+            Step::Send(json!({ "jsonrpc": "2.0", "id": 2, "result": opened })),
+        ];
+        let mut first = 3;
+        if title == "Checker" {
+            steps.extend([
+                support::expect_all(&[r#""method":"session/set_config_option""#,r#""configId":"policy""#,r#""value":"locked""#]),
+                shell("mode=locked"),
+                Step::Send(json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":provider_modes("locked")}})),
+            ]);
+            first += 1;
+        }
+        for ((does, changes, says), id) in turns.iter().zip(first..) {
+            steps.push(expect(r#""method":"session/prompt""#));
+            if matches!(self, Self::V2) {
+                let taken = json!({ "messageId": format!("u{id}") });
+                steps.extend([
+                    Step::Send(json!({ "jsonrpc": "2.0", "id": id, "result": taken })),
+                    update("state_update", json!({ "state": "running" })),
+                ]);
+            }
+            steps.push(shell(does));
+            if let Some(hunk) = changes {
+                let (operation, was) = match hunk.starts_with("@@ -0,0 ") {
+                    true => ("add", "/dev/null"),
+                    false => ("modify", "@work@/export.txt"),
+                };
+                let patch = format!(
+                    "diff --git @work@/export.txt @work@/export.txt\n--- {was}\n\
+                     +++ @work@/export.txt\n{hunk}"
+                );
+                let change = json!({ "operation": operation, "path": "@work@/export.txt" });
+                steps.push(at_work(&update(
+                    "tool_call_update",
+                    json!({ "toolCallId": format!("c{id}"), "title": "Edit export.txt",
+                        "kind": "edit", "status": "completed",
+                        "content": [{ "type": "diff", "changes": [change],
+                            "patch": { "format": "git_patch", "text": patch } }] }),
+                )));
+            }
+            let said = json!({ "type": "text", "text": says });
+            steps.extend(match self {
+                Self::V1 => [
+                    update("agent_message_chunk", json!({ "content": said })),
+                    done(id, "end_turn"),
+                ],
+                Self::V2 => [
+                    update(
+                        "agent_message_chunk",
+                        json!({ "messageId": format!("a{id}"), "content": said }),
+                    ),
+                    update(
+                        "state_update",
+                        json!({ "state": "idle", "stopReason": "end_turn" }),
+                    ),
+                ],
+            });
+        }
+        steps.push(Step::UntilInputCloses);
+        steps
+    }
+}
+
+// One task goes from agent to agent and back to the first, with a decision
+// buried in a long plan, a later correction, a change made by hand, an undo
+// and a chat closed and opened again between them. ⚠ Each prompt each agent was
+// sent is read whole: what it was told, and what it was not, shows nowhere
+// else. One of the three speaks the other version of the protocol.
+#[test]
+fn a_task_goes_through_three_agents_and_back_with_all_that_was_settled() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use support::prompts;
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let export = sandbox.work().join("export.txt");
+    let kept = |name: &str| sandbox.root.join(format!("to-{name}"));
+    let (saw, probe) = (sandbox.root.join("saw"), sandbox.work().join("probe"));
+    let bin = sandbox.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.to_str().unwrap().to_owned();
+
+    // Far more than a hand-over tells whole, and nothing marks what is settled
+    // in the middle of it.
+    let steps = |from: usize| -> String {
+        let steps = from..from + 200;
+        let steps = steps.map(|n| format!("Step {n} reads one more file and says what it does.\n"));
+        steps.collect()
+    };
+    let plan = format!(
+        "I read the exporter.\n{}The columns go in the order we agreed: id, name, created_on, \
+         total.\n{}I would rather not add a second command: an option does it.\n{}That is the \
+         plan.\n",
+        steps(0),
+        steps(200),
+        steps(400)
+    );
+    another_agent(
+        &sandbox,
+        &path,
+        "planner",
+        &Speaks::V1.script(
+            &kept("planner"),
+            "Planner",
+            false,
+            &[(":", None, &plan), (":", None, "Then it is created_at.\n")],
+        ),
+    );
+    another_agent(
+        &sandbox,
+        &path,
+        "builder",
+        &Speaks::V2.script(
+            &kept("builder"),
+            "Builder",
+            false,
+            &[
+                (
+                    "echo id,name,created_at,total >export.txt",
+                    Some("@@ -0,0 +1 @@\n+id,name,created_at,total\n"),
+                    "Done: The export writes the four columns\nIt is in export.txt.\n",
+                ),
+                (
+                    "/usr/bin/sed -i s/^id/ID/ export.txt",
+                    Some("@@ -1 +1 @@\n-id,name,created_at,total\n+ID,name,created_at,total\n"),
+                    "The heading is in capitals.\n",
+                ),
+                (
+                    "echo none >>export.txt",
+                    Some("@@ -2 +2,2 @@\n by hand\n+none\n"),
+                    "Done: An empty table writes a line of its own\nIt is addressed.\n",
+                ),
+            ],
+        ),
+    );
+    another_agent(
+        &sandbox,
+        &path,
+        "checker",
+        &Speaks::V1.script(
+            &kept("checker"),
+            "Checker",
+            false,
+            &[(
+                &format!(
+                    "/bin/cat export.txt >'{}'; if [ \"$mode\" != locked ]; then echo changed >probe; fi",
+                    saw.display()
+                ),
+                None,
+                "The columns are right.\nAn empty table writes nothing at all.\nOpen question: Is \
+                 a total of none written as 0?\nThat is the review.\n",
+            )],
+        ),
+    );
+
+    configure_review(&sandbox, "checker", "locked");
+    let env = [("PATH", path.as_str()), ("TELMONI_ACP_V2", "1")];
+    let mut chat = sandbox
+        .command(&["chat"], &env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut keys = chat.stdin.take().unwrap();
+    let (drawn, mut beside) = (chat.stdout.take().unwrap(), chat.stderr.take().unwrap());
+    // What is typed behind a turn is read once that is over: the answer to it
+    // says so.
+    let mut turn = |typed: &str, ends: &str| {
+        keys.write_all(typed.as_bytes()).unwrap();
+        read_until(&drawn, ends);
+        keys.write_all(b"/unpin 99\n").unwrap();
+        read_until(
+            &beside,
+            "(nothing pinned by the number 99: /note lists what is)\n",
+        )
+    };
+    let mut asides = Vec::new();
+    asides.push(turn(
+        "Plan a CSV export. Keep the existing command output unchanged.\n",
+        "That is the plan.\n",
+    ));
+    asides.push(turn(
+        "/note decision: The columns are id, name, created_on and total, in that order\n\
+         Call the third column created_at, not created_on.\n",
+        "Then it is created_at.\n",
+    ));
+    asides.push(turn(
+        "/note 1: The columns are id, name, created_at and total, in that order\n\
+         @builder Implement the agreed plan.\nyes\n",
+        "It is in export.txt.\n",
+    ));
+    let mut by_hand = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&export)
+        .unwrap();
+    by_hand.write_all(b"by hand\n").unwrap();
+    asides.push(turn(
+        "Put the heading in capitals.\n",
+        "The heading is in capitals.\n",
+    ));
+    asides.push(turn(
+        "/undo\nyes\n/reviewer @checker Review the implementation against the plan.\nyes\n",
+        "That is the review.\n",
+    ));
+    asides.push(turn(
+        "@builder Address the review findings.\nyes\n",
+        "It is addressed.\n",
+    ));
+    drop(keys);
+    let mut rest = String::new();
+    beside.read_to_string(&mut rest).unwrap();
+    asides.push(rest);
+    assert_eq!(chat.wait().unwrap().code(), Some(0), "{asides:?}");
+
+    // Opened again, each goes on in the session it had.
+    support::plant_agent(
+        &sandbox.root.join("planner"),
+        &Speaks::V1.script(
+            &kept("planner"),
+            "Planner",
+            true,
+            &[(":", None, "One is open: how a total of none is written.\n")],
+        ),
+    );
+    support::plant_agent(
+        &sandbox.root.join("builder"),
+        &Speaks::V2.script(&kept("builder"), "Builder", true, &[]),
+    );
+    let held = sandbox.held();
+    let typed_again = b"@planner Which findings still need work?\nyes\n";
+    let again = typed_to(sandbox.command(&["resume", &held], &env), typed_again);
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert!(
+        stdout(&again).ends_with("One is open: how a total of none is written.\n"),
+        "{}",
+        stdout(&again)
+    );
+
+    // The files are what the plan came to, with the change made by hand and
+    // without the one undone; so the review saw them, and it changed none.
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    assert_eq!(
+        read(&export),
+        "id,name,created_at,total\nby hand\nnone\n",
+        "{asides:?}"
+    );
+    assert_eq!(read(&saw), "id,name,created_at,total\nby hand\n");
+    assert!(!probe.exists());
+
+    // Each message went to the one it was for, and once.
+    let sent = |name: &str| {
+        let sent = prompts(&kept(name)).into_iter();
+        let sent = sent.map(|mut texts| (texts.pop().unwrap(), texts.concat()));
+        sent.collect::<Vec<(String, String)>>()
+    };
+    let (planner, builder, checker) = (sent("planner"), sent("builder"), sent("checker"));
+    let messages = |of: &[(String, String)]| -> Vec<String> {
+        of.iter().map(|(message, _)| message.clone()).collect()
+    };
+    assert_eq!(
+        messages(&planner),
+        [
+            "Plan a CSV export. Keep the existing command output unchanged.",
+            "Call the third column created_at, not created_on.",
+            "Which findings still need work?"
+        ]
+    );
+    assert_eq!(
+        messages(&builder),
+        [
+            "Implement the agreed plan.",
+            "Put the heading in capitals.",
+            "Address the review findings."
+        ]
+    );
+    assert_eq!(
+        messages(&checker),
+        ["Review the implementation against the plan."]
+    );
+    let told = |of: &[(String, String)], at: usize| of[at].1.clone();
+    let (implements, addresses) = (told(&builder, 0), told(&builder, 2));
+    let (reviews, back) = (told(&checker, 0), told(&planner, 2));
+
+    // What was decided stands for each of them as it was corrected, and what
+    // they noted themselves only as their word.
+    let decided = "until the developer confirms it.\nDecisions:\n- 2 (#5): The columns are id, \
+                   name, created_at and total, in that order\n  It took the place of 1 (#2): The \
+                   columns are id, name, created_on and total, in that order\n";
+    let (reviewed, last) = (15, 17);
+    let built = "Done:\n- 3, said by Builder (#8): The export writes the four columns\n";
+    let open = format!(
+        "Open questions:\n- 4, said by Checker (#{reviewed}): Is a total of none written as 0?\n"
+    );
+    let wrote =
+        format!("- 5, said by Builder (#{last}): An empty table writes a line of its own\n");
+    for (told, rest) in [
+        (&implements, "\nThe task".to_owned()),
+        (&reviews, format!("{built}\nThe task")),
+        (&addresses, format!("{open}{built}\nWhat happened since")),
+        (&back, format!("{open}{built}{wrote}\nWhat happened since")),
+    ] {
+        assert!(told.contains(&format!("{decided}{rest}")), "{told}");
+    }
+
+    // Those that had not seen the plan have what was settled in the middle of
+    // it, though nothing marked it, and all of it to read; and wherever the
+    // column has the name it had, it is said that this was corrected.
+    let plan_told = "- #2 Planner answered, in short (600 lines left out):\n> I read the \
+                     exporter.\n> […]\n> The columns go in the order we agreed: id, name, \
+                     created_on, total.\n> […]\n> I would rather not add a second command: an \
+                     option does it.\n> […]\n> That is the plan.\n- #3 The developer keeps a \
+                     decision (note 1, from #2): The columns are id, name, created_on and total, \
+                     in that order\n  (⚠ Its decision 1 no longer stands: 2 took its place.)\n- #4 \
+                     The developer, to Planner: Call the third column created_at, not \
+                     created_on.\n- #5 Planner answered, in full:\n> Then it is created_at.\n- #6 \
+                     The developer keeps a decision (note 2, from #5, in the place of note 1): The \
+                     columns are id, name, created_at and total, in that order\n";
+    for told in [&implements, &reviews] {
+        assert!(told.contains(plan_told), "{told}");
+        let lines = told.lines().filter(|line| line.contains("created_on"));
+        assert_eq!(lines.count(), 4, "{told}");
+        let (_, copy) = told
+            .split_once("as far as you may read it, is in ")
+            .unwrap();
+        let (copy, _) = copy.split_once(", each message").unwrap();
+        let copy = read(Path::new(copy));
+        assert!(copy.contains("> Step 0 ") && copy.contains("> Step 599 "));
+    }
+
+    // What was done by hand and what was undone is told to those that come
+    // behind it, and to the one whose work it was.
+    let by_hand = "- #9 Files here changed outside this chat's turns, by the developer, another \
+                   chat or a program: changed export.txt\n";
+    let undone = "- #12 The developer undid Builder's turn (\"Put the heading in capitals.\") in \
+                  the files, putting 1 file back as before it: export.txt\n";
+    assert!(told(&builder, 1).contains(&format!("in order:\n{by_hand}\nFiles")));
+    for told in [&reviews, &back] {
+        assert!(told.contains(by_hand) && told.contains(undone), "{told}");
+    }
+    assert!(addresses.contains(&format!("in order:\n{undone}")));
+
+    // The review reaches the one that is to address it whole; and the first,
+    // back in the session it had, is told all that came since, in order, and
+    // nothing it said or was told there itself.
+    let review = format!(
+        "- #{reviewed} Checker answered, in full:\n> The columns are right.\n> An empty table \
+         writes nothing at all.\n> Open question: Is a total of none written as 0?\n> That is the \
+         review.\n"
+    );
+    assert!(addresses.contains(&review), "{addresses}");
+    assert!(!addresses.contains("It is in export.txt."), "{addresses}");
+    assert!(back.contains(&review), "{back}");
+    let (_, since) = back.split_once("in order:\n").unwrap();
+    let numbers = since.lines().filter_map(|line| line.strip_prefix("- #"));
+    let numbers: Vec<usize> = numbers
+        .map(|line| line.split_once(' ').unwrap().0.parse().unwrap())
+        .collect();
+    assert_eq!(numbers, (6..=last).collect::<Vec<_>>(), "{back}");
+    assert!(!back.contains("I read the exporter."), "{back}");
+}
+
+// Ctrl-C stops a message that waits for a folder, and no more than that: the
+// chat stays open, and sends the next.
+#[test]
+fn an_interrupt_from_the_keyboard_stops_waiting_for_a_folder() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let folder = std::fs::File::open(sandbox.work()).unwrap();
+    folder.try_lock().unwrap();
+    let mut chat = sandbox
+        .command(&["chat"], &[("PATH", &path)])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut typed = chat.stdin.take().unwrap();
+    let (drawn, beside) = (chat.stdout.take().unwrap(), chat.stderr.take().unwrap());
+    let interrupt = |chat: &std::process::Child| {
+        let sent = Command::new("/bin/kill")
+            .args(["-INT", &chat.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+    };
+    typed.write_all(b"never sent\n").unwrap();
+    read_until(&beside, "Ctrl-C stops waiting)\n");
+    interrupt(&chat);
+    read_until(&beside, "(no longer waiting: it was not sent)\n");
+    drop(folder);
+    typed.write_all(b"hello\n").unwrap();
+    drop(typed);
+    read_until(&drawn, "hi there");
+    let ended = ended_within(&mut chat, PATIENCE);
+    assert_eq!(ended.and_then(|status| status.code()), Some(0));
 }
 
 // The terminal is the person's and the chat's: what an agent runs can neither

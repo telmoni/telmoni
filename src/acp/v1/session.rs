@@ -1,10 +1,14 @@
 //! A session with an agent that speaks v1. Its answer to a message ends the
 //! turn, so it says nothing else of its work.
 
-use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use crate::acp::shared::call::{How, Part, Said, is_whole};
+use crate::acp::shared::event::Permission;
+use crate::acp::shared::session::{Asked, Goes, Left};
+use crate::acp::shared::told::{Happened, Told};
 use crate::acp::{self, Choice, Offer, Work, text};
 
 /// The key an option of a session has its id under.
@@ -33,45 +37,96 @@ pub(crate) fn modes(said: &Value) -> Option<Offer> {
 }
 
 pub(crate) struct Session {
-    id: String,
+    told: Told,
 }
 
 impl Session {
     pub(crate) fn new(id: &str) -> Self {
-        Self { id: id.to_owned() }
+        Self {
+            told: Told::new(id),
+        }
     }
 }
 
+/// What `call` says of a tool call. ⚠ What is null was not said.
+fn said(call: &Value) -> Said {
+    let parts = |part: &Value| Part::read(part).into_iter().collect();
+    Said::read(call, false, parts, is_whole)
+}
+
 impl acp::Session for Session {
-    fn id(&self) -> &str {
-        &self.id
+    fn id(&self) -> &Arc<str> {
+        self.told.session()
     }
 
     /// What names no session is taken to be about this one.
     fn is_its(&self, params: &Value) -> bool {
         let session = params.get("sessionId");
-        session.is_none_or(|session| session == &self.id)
+        session.is_none_or(|session| *session == **self.id())
     }
 
     fn is_of(&self, params: &Value) -> bool {
         self.is_its(params)
     }
 
-    fn heard<'p>(&mut self, params: &'p Value) -> Option<Cow<'p, Value>> {
-        let update = params.get("update").filter(|_| self.is_its(params));
-        update.map(Cow::Borrowed)
+    fn heard(&mut self, params: &Value) -> Vec<Happened> {
+        let Some(update) = params.get("update").filter(|_| self.is_its(params)) else {
+            return Vec::new();
+        };
+        let how = match text(update, "sessionUpdate") {
+            Some("tool_call") => How::Announced,
+            Some("tool_call_update") => How::Reported,
+            _ => return self.told.read(update),
+        };
+        // Nothing could be told again of one that has no id.
+        let Some(id) = text(update, "toolCallId") else {
+            return Vec::new();
+        };
+        self.told.call(id, how, said(update), |_| false)
     }
 
-    fn asked(&mut self, params: &Value) -> (Value, Option<String>) {
-        (params["toolCall"].clone(), None)
+    fn asked(&mut self, id: Value, params: &Value) -> Asked {
+        let request = Permission::read(id, params, None);
+        let call = &params["toolCall"];
+        let of = text(call, "toolCallId");
+        self.told
+            .asked(request, of, true, said(call), Said::default())
+    }
+
+    fn answered(
+        &mut self,
+        _session: &str,
+        id: &Value,
+        refuses: Option<bool>,
+    ) -> Option<Vec<Happened>> {
+        self.told.answered(id, refuses)
+    }
+
+    /// Its answer that a turn failed is all it says of that.
+    fn settle(&mut self, left: Left) -> Vec<Happened> {
+        match left {
+            Left::Gone => self.told.ends(),
+            Left::Stopped | Left::Failed => self.told.settle(false, |_| false),
+        }
+    }
+
+    /// It has no way to say.
+    fn background(&self) -> Vec<Goes> {
+        Vec::new()
     }
 
     fn choosing(&self, option: &str, value: &str) -> Value {
-        json!({ "sessionId": self.id, "configId": option, "value": value })
+        json!({ "sessionId": **self.id(), "configId": option, "value": value })
     }
 
-    fn turn(&mut self) -> Option<Work> {
+    fn turn(&mut self, number: usize) -> Option<Work> {
+        self.told.lets_go(|_| false);
+        self.told.turn = Some(number);
         None
+    }
+
+    fn rests(&mut self) {
+        self.told.turn = None;
     }
 
     fn state(&mut self, _update: &Value) -> Option<bool> {

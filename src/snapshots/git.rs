@@ -210,7 +210,7 @@ pub(super) fn unsure(cwd: &Path, environment: &[(&'static str, OsString)]) -> Re
 }
 
 /// What Git says of a folder that is laid out as a repository.
-pub(super) const BARE: &str = "cannot use bare repository";
+const BARE: &str = "cannot use bare repository";
 
 /// Git on the repository `cwd` is in, to read it: its settings and those
 /// `environment` leads to decide what is ignored. ⚠ It starts nothing the
@@ -234,6 +234,13 @@ pub(super) fn reading(cwd: &Path, environment: &[(&'static str, OsString)]) -> C
     // A Ctrl-C is for the turn: it must not end the reading of the files too.
     own_group(&mut git);
     git
+}
+
+/// Whether Git failed for `why` as it was in no working tree: in its own words
+/// for that, in the one language it is run in here.
+pub(super) fn outside(why: &anyhow::Error) -> bool {
+    let said = format!("{why:#}");
+    said.contains("not a git repository") || said.contains(BARE)
 }
 
 /// Whether the folder `at` is the top of a Git working tree: its `.git` is

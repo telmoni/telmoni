@@ -15,7 +15,7 @@ use super::message::{
 };
 use super::offer::Offer;
 use super::process::Process;
-use super::version::{Capabilities, NO_SESSIONS, Protocol, initialize};
+use super::version::{Capabilities, NO_SESSIONS, Offered, Protocol, initialize};
 use crate::text::printable;
 
 /// Whether an agent is signed in, as the agent says. ⚠ Only its state is
@@ -185,7 +185,7 @@ pub fn ask(
     args: &[String],
     cwd: &Path,
     keeper: Option<&Path>,
-    offered: Protocol,
+    offered: Offered,
     patience: Patience,
 ) -> Result<Said> {
     let mut start = Command::new(command);
@@ -198,7 +198,7 @@ fn ask_command(
     start: Command,
     cwd: &Path,
     keeper: Option<&Path>,
-    offered: Protocol,
+    offered: Offered,
     patience: Patience,
     enough: &AtomicBool,
 ) -> Result<Said> {
@@ -211,21 +211,20 @@ fn ask_command(
     said
 }
 
-/// [`ask`] for each of `agents`, a command and its arguments, all at once:
-/// what each said, in their order. Once there is `enough`, none is waited for
-/// any longer.
+/// [`ask`] for each of `agents`, a command with its arguments and the
+/// versions offered to it, all at once: what each said, in their order. Once
+/// there is `enough`, none is waited for any longer.
 pub fn ask_each(
-    agents: impl IntoIterator<Item = Command>,
+    agents: impl IntoIterator<Item = (Command, Offered)>,
     cwd: &Path,
     keeper: Option<&Path>,
-    offered: Protocol,
     patience: Patience,
     enough: &AtomicBool,
 ) -> Vec<Result<Said>> {
     std::thread::scope(|scope| {
         let asking: Vec<_> = agents
             .into_iter()
-            .map(|command| {
+            .map(|(command, offered)| {
                 scope.spawn(move || ask_command(command, cwd, keeper, offered, patience, enough))
             })
             .collect();
@@ -256,7 +255,7 @@ fn asked(
     agent: &mut Process,
     heard: &Receiver<Incoming>,
     cwd: &Path,
-    offered: Protocol,
+    offered: Offered,
     patience: Patience,
     enough: &AtomicBool,
 ) -> Result<Said> {

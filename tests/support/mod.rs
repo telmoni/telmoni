@@ -5,9 +5,50 @@
 
 #![allow(dead_code, reason = "each suite uses its own part")]
 
+use std::cell::RefCell;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::time::Duration;
 
 use serde_json::{Value, json};
+use telmoni::chat::Event;
+
+pub(crate) mod told;
+
+/// Holds a chat fed by `sender`, and ends one that waits for what never
+/// comes: whether it had to, so that its test fails where it would hang.
+pub(crate) fn watched<T>(sender: &Sender<Event>, held: impl FnOnce() -> T) -> (T, bool) {
+    let (over, waits) = channel::<()>();
+    let sender = sender.clone();
+    let watch = std::thread::spawn(move || {
+        let waited = waits.recv_timeout(Duration::from_secs(20));
+        let stuck = waited == Err(RecvTimeoutError::Timeout);
+        if stuck {
+            for event in [Event::InputClosed, Event::Interrupt, Event::Interrupt] {
+                let _ = sender.send(event);
+            }
+        }
+        stuck
+    });
+    let held = held();
+    drop(over);
+    (held, watch.join().unwrap())
+}
+
+/// One writer for what the chat draws and for what it shows beside that, as
+/// a program's output and errors go to one place: in the order they come.
+pub(crate) struct Shared<'a, T>(pub(crate) &'a RefCell<T>);
+
+impl<T: Write> Write for Shared<'_, T> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.borrow_mut().flush()
+    }
+}
 
 /// One thing the stand-in does, in order.
 pub(crate) enum Step {
@@ -228,7 +269,7 @@ pub(crate) fn done(id: u64, stop_reason: &str) -> Step {
 }
 
 /// `text` as one word of a shell's.
-fn quoted(text: &str) -> String {
+pub(crate) fn quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
