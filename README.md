@@ -210,6 +210,7 @@ This needs a folder in a Git working tree, Git at `/usr/bin/git` and at most 256
 ```sh
 telmoni resume                      # the chats held in this folder
 telmoni resume 1798517300-835963    # reopen one, with --agent to choose who works
+telmoni search column order         # messages with all these words, in every chat
 telmoni forget 1798517300-835963    # delete its record and snapshots
 ```
 

@@ -39,6 +39,12 @@ enum Command {
         #[arg(long, value_name = "ID")]
         agent: Option<String>,
     },
+    /// Find what was said in your chats, in every folder
+    Search {
+        /// What to look for: a message has to hold all of it
+        #[arg(required = true, value_name = "WORDS")]
+        words: Vec<String>,
+    },
     /// Delete a chat's record and its snapshots of your files
     Forget {
         /// The chat, as `telmoni resume` lists it
@@ -148,6 +154,7 @@ fn main() -> ExitCode {
         }
         Command::Chat { agent } => local(commands::chat::execute(agent.as_ref())),
         Command::Resume { chat, agent } => local(commands::chat::resume(chat, agent.as_ref())),
+        Command::Search { words } => local(commands::search::execute(&words)),
         Command::Forget { chat } => local(commands::chat::forget(&chat)),
         Command::Agent(command) => local(commands::agent::execute(command)),
         // A server named twice is still read twice: a wrong address is said.

@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod chat;
+pub mod search;
 pub mod server;
 
 use std::io::{self, Write as _};

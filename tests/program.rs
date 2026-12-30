@@ -1907,7 +1907,7 @@ fn plant_chat(sandbox: &Sandbox, name: &str, kept: &str) -> PathBuf {
     record
 }
 
-// A chat that an earlier version kept is listed and opened again, and
+// A chat that an earlier version kept is listed, searched and opened again, and
 // an agent is told all of it. What was kept is added to and not changed.
 #[test]
 fn a_chat_an_earlier_version_kept_is_opened_again() {
@@ -1924,6 +1924,11 @@ fn a_chat_an_earlier_version_kept_is_opened_again() {
     assert!(
         listed.contains("1798625825-1  ") && listed.contains("  4 messages  One, Two  plan an ex"),
         "{listed}"
+    );
+    let found = stdout(&sandbox.run(&["search", "CREATED"], &[]));
+    assert!(
+        found.contains("    #2 One: The columns, in order: 1. id"),
+        "{found}"
     );
 
     let opened = typed(
@@ -1982,6 +1987,84 @@ fn a_chat_a_later_version_kept_is_left_alone() {
         assert_eq!((out.status.code(), &*stderr(&out)), (Some(1), why));
     }
     assert_eq!(std::fs::read(&record).unwrap(), before);
+}
+
+// What was said is found in every chat, whatever folder that is of, newest
+// first: each message that holds all the words, by the number it has there.
+#[test]
+fn what_was_said_is_found_in_every_chat() {
+    let sandbox = Sandbox::new();
+    let row = |by: &str, text: &str| {
+        let mut row = serde_json::json!({ "by": by, "text": text });
+        match by {
+            "developer" => row["to"] = "opencode".into(),
+            _ => row["signed"] = "Fake".into(),
+        }
+        format!("{row}\n")
+    };
+    let chat = |name: &str, folder: &str, started: u64, rows: &[String]| {
+        let opening = serde_json::json!({ "chat": 1, "cwd": folder, "started": started });
+        let agent = r#"{"agent":"opencode","name":"Fake"}"#;
+        plant_chat(
+            &sandbox,
+            name,
+            &format!("{opening}\n{agent}\n{}", rows.concat()),
+        )
+    };
+    let many: Vec<String> = (1..=7)
+        .map(|n| row("opencode", &format!("export {n}")))
+        .collect();
+    chat("1-1", "/elsewhere/a", 1, &many);
+    let two = [
+        row("developer", "Plan the Export,\nwith\tcolumn names"),
+        row("opencode", "the export has a column"),
+        row("opencode", "nothing"),
+    ];
+    chat("2-2", "/elsewhere/b", 2, &two);
+    let search = |words: &[&str]| {
+        let args: Vec<&str> = ["search"].iter().chain(words).copied().collect();
+        let out = sandbox.run(&args, &[]);
+        (out.status.code(), stdout(&out), stderr(&out))
+    };
+    let (code, found, _) = search(&["export"]);
+    assert_eq!(code, Some(0));
+    let lines: Vec<&str> = found.lines().collect();
+    assert_eq!(lines[0], "2 chats say that, newest first");
+    let of = |id: &str, folder: &str| {
+        let whole = |line: &&str| line.starts_with(&format!("  {id}  ")) && line.ends_with(folder);
+        lines.iter().position(whole).unwrap()
+    };
+    assert!(of("2-2", "  Fake  /elsewhere/b") < of("1-1", "  Fake  /elsewhere/a"));
+    assert!(
+        found.contains("    #1 you to Fake: Plan the Export, with column names\n    #2 Fake: the"),
+        "{found}"
+    );
+    assert!(
+        found.contains("    #5 Fake: export 5\n    and 2 more\n"),
+        "{found}"
+    );
+
+    // All the words, in one message; and several in one word, as they stand.
+    let (_, found, _) = search(&["COLUMN names", "export"]);
+    assert!(found.starts_with("1 chat says that\n"), "{found}");
+    assert_eq!(found.matches("    #").count(), 1, "{found}");
+    let none = "No chat on this computer says that\n";
+    assert_eq!(
+        search(&["export", "zebra"]),
+        (Some(0), none.to_owned(), String::new())
+    );
+    let (code, _, why) = search(&[" "]);
+    assert_eq!(code, Some(1));
+    assert!(why.contains("say what to look for"), "{why}");
+
+    // One that is no chat any more is said, and hides no other.
+    plant_chat(&sandbox, "3-3", "not a record\n");
+    let (code, found, why) = search(&["zebra"]);
+    assert_eq!((code, &*found), (Some(0), none));
+    assert!(
+        why.contains("1 of the chats could not be read, and may say it too"),
+        "{why}"
+    );
 }
 
 // A chat its agent never opened is none to come back to: nothing of it is
