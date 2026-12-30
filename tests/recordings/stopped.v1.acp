@@ -1,0 +1,21 @@
+# A stand-in agent's: no real one said this. It follows what the adapters of coding agents send.
+> {"id":1,"jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"plan":{},"session":{"tokenUsage":{}},"terminal":false},"clientInfo":{"name":"telmoni","version":"0.0.0"},"protocolVersion":1}}
+< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"stand-in","title":"Stand-in","version":"1.0"},"authMethods":[],"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"sessionCapabilities":{"list":{},"resume":{},"close":{}}}}}
+> {"id":2,"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/project","mcpServers":[]}}
+< {"jsonrpc":"2.0","id":2,"result":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"large","options":[{"value":"large","name":"Large"},{"value":"small","name":"Small"}]}]}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Shorten the conversation so far"}]}}}
+> {"id":3,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Run the slow tests.","type":"text"}],"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11"}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"agent_message_chunk","messageId":"say-1","content":{"type":"text","text":"This takes a while."}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"make slow-tests","kind":"execute","status":"pending","rawInput":{"command":"make slow-tests"},"_meta":{"claudeCode":{"toolName":"Bash"}}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"in_progress"}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","_meta":{"terminal_output_delta":{"terminal_id":"call-1","data":"1 of 400\n"}}}}}
+> {"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11"}}
+< {"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}
+> {"id":4,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Then clean up.","type":"text"}],"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11"}}
+< {"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","options":[{"optionId":"allow","name":"Yes","kind":"allow_once"},{"optionId":"always","name":"Yes, and don't ask again","kind":"allow_always"},{"optionId":"reject","name":"No, and tell the agent what to do instead","kind":"reject_once"}],"toolCall":{"title":"rm -r target","toolCallId":"call-2","kind":"delete","status":"pending","rawInput":{"command":"rm -r target"}}}}
+> {"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11"}}
+> {"id":101,"jsonrpc":"2.0","result":{"outcome":{"outcome":"cancelled"}}}
+< {"jsonrpc":"2.0","id":4,"result":{"stopReason":"cancelled"}}
+> {"id":5,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"What is left to do?","type":"text"}],"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11"}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"agent_message_chunk","messageId":"say-2","content":{"type":"text","text":"Nothing is left to do."}}}}
+< {"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}

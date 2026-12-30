@@ -1,0 +1,22 @@
+# A stand-in agent's: no real one said this. It follows what the adapters of coding agents send.
+> {"id":1,"jsonrpc":"2.0","method":"initialize","params":{"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"plan":{},"session":{"tokenUsage":{}},"terminal":false},"clientInfo":{"name":"telmoni","version":"0.0.0"},"protocolVersion":1}}
+< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"stand-in","title":"Stand-in","version":"1.0"},"authMethods":[],"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"embeddedContext":true},"sessionCapabilities":{"list":{},"resume":{},"close":{}}}}}
+> {"id":2,"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/project","mcpServers":[]}}
+< {"jsonrpc":"2.0","id":2,"result":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":"large","options":[{"value":"large","name":"Large"},{"value":"small","name":"Small"}]}]}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Shorten the conversation so far"}]}}}
+> {"id":3,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"Do one thing.","type":"text"}],"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11"}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"_weather","outlook":"fine"}}}
+< not a message at all
+< {"jsonrpc":"2.0","method":"_vendor/note","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11"}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"agent_message_chunk","messageId":"say-1","content":{"type":"text","text":"One thing "}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"agent_message_chunk","messageId":"say-1","content":{"type":"text","text":""}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"agent_message_chunk","messageId":"say-1","content":{"type":"text","text":"at a time."}}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","title":"Ask the queue","kind":"_queue","status":"_waiting","locations":null,"content":[{"type":"_chart","points":[1,2]}]}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"_waiting"}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done\n"}}]}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"done\n"}}]}}}
+< {"jsonrpc":"2.0","id":101,"method":"session/request_permission","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","options":[{"optionId":"later","name":"Ask me tomorrow","kind":"_defer"},{"optionId":"reject","name":"No","kind":"reject_once"}],"toolCall":{"title":"Post it","toolCallId":"call-2","kind":"fetch","status":"pending"}}}
+> {"id":101,"jsonrpc":"2.0","result":{"outcome":{"optionId":"later","outcome":"selected"}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-2","status":"failed"}}}
+< {"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11","update":{"sessionUpdate":"usage_update","used":"lots","size":200000}}}
+< {"jsonrpc":"2.0","id":3,"result":{"stopReason":"_out_of_paper"}}

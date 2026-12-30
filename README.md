@@ -292,6 +292,19 @@ cargo build --locked --bin telmoni
 (cd ../telmoni-server && cargo xtask check-cli ../telmoni/target/debug/telmoni)
 ```
 
+### Record a conversation
+
+`tests/recordings` has conversations between a chat and an agent, as they passed over ACP. `cargo test --test replay` holds each one again and compares what Telmoni sends, reports and draws. To record one, put the recorder between Telmoni and the agent:
+
+```sh
+cargo build --locked --workspace
+export TELMONI_CONFIG_DIR=/tmp/telmoni-recording
+target/debug/telmoni agent add recorded --command "$PWD/target/debug/xtask" -- record /tmp/recordings /path/to/agent ARGS
+target/debug/telmoni chat --agent recorded
+```
+
+Each start of the agent writes a new file to `/tmp/recordings`, with your folder as `/project` and your home folder as `/home/you`. A recording holds everything that was said, and may name your account. Read it through and take out what is private. Then save it as `tests/recordings/NAME.v1.acp`, or `.v2.acp`, and run the test: it writes what it got to `target/tmp` for you to check and keep beside the recording. Where a conversation is there in both versions, both have to come to the same.
+
 ### Release
 
 To release, set `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge both to `main`. Then run the [Release workflow](.github/workflows/release.yml) manually on `main` and type that version. It runs the checks and publishes to crates.io, where a version can be yanked but never replaced. Nothing else publishes.

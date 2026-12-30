@@ -1,5 +1,7 @@
 //! Project tasks: `cargo xtask <task>`. Run `cargo xtask` for the list.
 
+mod record;
+
 use std::{
     env,
     process::{Command, ExitCode},
@@ -8,7 +10,9 @@ use std::{
 const HELP: &str = "\
 cargo xtask <task>
 
-  check   cargo fmt, clippy, tests, cargo-deny
+  check                      cargo fmt, clippy, tests, cargo-deny
+  record DIR COMMAND [ARGS]  run an agent, and write down all that passes between it and
+                             whoever started it: a new file in DIR each time
 ";
 
 fn main() -> ExitCode {
@@ -16,6 +20,7 @@ fn main() -> ExitCode {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args[..] {
         ["check"] => check(),
+        ["record", dir, command, ref args @ ..] => record::record(dir, command, args),
         [] | ["-h" | "--help" | "help"] => {
             print!("{HELP}");
             Ok(())

@@ -1,0 +1,21 @@
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: text say-1 + ["One thing "]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: text say-1 + [""]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: text say-1 + ["at a time."]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: call call-1 in_progress other "Ask the queue" shows [other _chart]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: call again call-1 completed other "Ask the queue" shows ["done\n"] printed "done\n"
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: asks 101 "Post it" of call-2 pending fetch "Post it" or [later "Ask me tomorrow" Other("_defer"), reject "No" RejectOnce]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: ends 101 answered later
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: call call-2 failed fetch "Post it"
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: context - of 200000
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: end _out_of_paper
+
+Stand-in 1.0
+One thing at a time.
+· Ask the queue
+? Stand-in asks to fetch from outside: "Post it"
+  (it said no more of what this does)
+  1) Ask me tomorrow
+  2) No
+· Post it
+  (failed)
+(stopped: _out_of_paper)

@@ -1,0 +1,24 @@
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: text say-1 + ["This takes a while."]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: call call-1 pending execute "make slow-tests" by "Bash" with {"command":"make slow-tests"}
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: call again call-1 in_progress execute "make slow-tests" by "Bash" with {"command":"make slow-tests"} shows [terminal term-call-1]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: call again call-1 in_progress execute "make slow-tests" by "Bash" with {"command":"make slow-tests"} shows [terminal term-call-1] printed "1 of 400\n" so far
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: call again call-1 cancelled execute "make slow-tests" by "Bash" with {"command":"make slow-tests"} shows [terminal term-call-1] printed "1 of 400\n"
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 1: end cancelled
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 2: asks 101 "rm -r target" of call-2 pending delete "rm -r target" with {"command":"rm -r target"} or [allow "Yes" AllowOnce, reject "No, and tell the agent what to do instead" RejectOnce] can delete files in /project
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 2: ends 101 cancelled
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 2: end cancelled
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 3: text say-2 + ["Nothing is left to do."]
+agent 5b1f6c0e-3f0f-4f0a-9d5e-9a4b7a3f2c11 3: end end_turn
+
+Stand-in 1.0
+This takes a while.
+$ make slow-tests
+(stopping this turn; interrupt again to end the chat)
+(stopped)
+? $ rm -r target
+  1) Yes
+  2) No, and tell the agent what to do instead
+  (⚠ this can delete files. Stand-in would do it in /project: only yes, in full, allows it, and only this once)
+(stopping this turn; interrupt again to end the chat)
+(stopped)
+Nothing is left to do.
