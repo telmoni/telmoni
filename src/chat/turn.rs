@@ -339,7 +339,7 @@ impl Chat<'_> {
         // are counted from that snapshot.
         let seen = self.files.quiet();
         let row = json!({ "by": "developer", "to": id, "text": delivery.message });
-        let (row, kept) = self.record.with_kept(row, &delivery.message, true);
+        let (row, kept) = self.with_kept(row, &delivery.message, true);
         let row = with(row, "snapshot", seen);
         let row = with(row, "notes", self.files.noted(seen));
         let row = with(row, "began", seen.map(|_| millis()));
@@ -845,7 +845,7 @@ impl Chat<'_> {
                 .collect::<Vec<_>>()
         });
         let row = with(row, "unsaid", others);
-        let (row, kept) = self.record.with_kept(row, &said, false);
+        let (row, kept) = self.with_kept(row, &said, false);
         let changed = self.files.heed(&row);
         self.record.push(
             Entry::Agent {

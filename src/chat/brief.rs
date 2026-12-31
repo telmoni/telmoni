@@ -438,8 +438,57 @@ impl Chat<'_> {
         let done = note.done();
         match self.record.entries.get(by.wrapping_sub(1)) {
             Some(Entry::Told(_)) => format!("marked {done} in #{by}"),
-            _ => format!("{done} by {}", self.came_from(by)),
+            _ => format!("{done} by {}{}", self.came_from(by), self.undone_work(by)),
         }
+    }
+
+    /// The completion is historical. Only the file changes can be undone,
+    /// and a partial undo need not have touched this particular task.
+    fn undone_work(&self, number: usize) -> String {
+        match self.undone_files(number) {
+            (0, _) => String::new(),
+            (n, all) if n == all => "; file changes undone, check the work".to_owned(),
+            (n, all) => format!("; {n} of {all} file changes undone, check the work"),
+        }
+    }
+
+    pub(super) fn undone_files(&self, number: usize) -> (usize, usize) {
+        let files = self.changed_by(number);
+        if files.is_empty() {
+            return (0, 0);
+        }
+        let turn = self
+            .record
+            .entries
+            .iter()
+            .take(number)
+            .filter(|entry| matches!(entry, Entry::Developer { .. }))
+            .count() as u64;
+        let back = files
+            .iter()
+            .filter(|file| {
+                if file.said {
+                    self.files.went_back(turn, &file.path)
+                } else {
+                    self.files.is_back(turn, &file.path)
+                }
+            })
+            .count();
+        (back, files.len())
+    }
+
+    /// What remains of a completion reported by an agent, where visible.
+    pub(super) fn progress(&self, note: &Note, id: Option<&str>) -> String {
+        if note.about == About::Done {
+            return self.undone_work(note.source());
+        }
+        if note.stands()
+            && let Some((number, claim)) = note.claim()
+            && !id.is_some_and(|id| self.record.hides(number, id))
+        {
+            return format!(" ({claim}{})", self.undone_work(number));
+        }
+        String::new()
     }
 
     /// All that goes before `message`, the developer's, to the agent `id`, whose
@@ -504,18 +553,19 @@ impl Chat<'_> {
         }
         let from = format!(" ({})", self.came_from(note.source()));
         let text = on_one_line(&note.text);
+        let progress = self.progress(note, Some(id));
         if let Some(by) = &note.by {
             let text = match both_ends(&text) {
                 short if whole || short == text => text,
                 short => format!("{short} (shortened: the copy of the chat has it whole)"),
             };
-            return format!("{}, said by {}{from}: {text}\n", note.id, as_name(by));
+            return format!(
+                "{}, said by {}{from}: {text}{progress}\n",
+                note.id,
+                as_name(by)
+            );
         }
-        let claim = note
-            .claim()
-            .filter(|(number, _)| note.stands() && !self.record.hides(*number, id));
-        let claim = claim.map(|(_, claim)| format!(" ({claim})"));
-        format!("{}{from}: {text}{}\n", note.id, claim.unwrap_or_default())
+        format!("{}{from}: {text}{progress}\n", note.id)
     }
 
     /// A note that stands, as an agent is told it. ⚠ A message that is pinned

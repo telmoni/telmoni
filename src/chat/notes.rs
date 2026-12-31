@@ -235,6 +235,15 @@ impl<'l> Asks<'l> {
         let digits = line.bytes().take_while(u8::is_ascii_digit).count();
         let (number, rest) = line.split_at_checked(digits).unwrap_or_default();
         if let Ok(number) = number.parse() {
+            // A missing pair of parentheses must not silently replace the task.
+            // A colon still permits a literal correction such as "done #4".
+            if let Some((action, source)) = rest.trim().split_once(char::is_whitespace)
+                && matches!(action.to_ascii_lowercase().as_str(), "done" | "answered")
+                && source.trim().starts_with('#')
+                && message(source.trim()).is_some()
+            {
+                return Self::Unclear;
+            }
             let rest = rest.trim_start().trim_start_matches([':', '=']).trim();
             // Only what is done names a message that did it.
             let (word, by) = sourced(rest);
@@ -344,6 +353,10 @@ impl Notes {
     /// Takes in a line of the chat's record, as it is written or read again:
     /// the message `number`, which the agent called `by` wrote, or the person.
     pub(super) fn heed(&mut self, row: &Value, number: usize, by: Option<&str>) {
+        if row.get("undo").or_else(|| row.get("redo")).is_some() {
+            // A completed task may have lost some of its changes, or got them back.
+            self.changed = number;
+        }
         if let Some(new) = row.get("note").and_then(|new| Kept::deserialize(new).ok()) {
             // Explicit pins and notes have no labelled message to carry this warning.
             if let Some(old) = self.aside_as_another(new.about, &new.text) {
@@ -682,12 +695,12 @@ pub(super) struct Found {
 
 impl Found {
     /// Takes in that the message says `note` is done: an agent's word, where it
-    /// is not the `person`'s, for what those keep. That is told once.
+    /// is not the `person`'s, for what those keep.
     fn over(&mut self, note: &Note, person: bool) {
-        let all = match (person || note.by.is_some(), &note.claimed) {
-            (true, _) => &mut self.settled,
-            (false, None) => &mut self.claimed,
-            (false, Some(_)) => return,
+        let all = if person || note.by.is_some() {
+            &mut self.settled
+        } else {
+            &mut self.claimed
         };
         if !all.contains(&note.id) {
             all.push(note.id);
@@ -1122,6 +1135,9 @@ mod tests {
             ("3 id", Asks::Correct(3, "id")),
             ("4 done", Asks::Mark(4, Deed::Done, None)),
             ("4 answered (#7)", Asks::Mark(4, Deed::Done, Some(7))),
+            ("4 done #7", Asks::Unclear),
+            ("4 answered #7", Asks::Unclear),
+            ("4: done #7", Asks::Correct(4, "done #7")),
             ("4 drop", Asks::Mark(4, Deed::Drop, None)),
             ("4: keep", Asks::Mark(4, Deed::Keep, None)),
             ("4 drop (#7)", Asks::Unclear),

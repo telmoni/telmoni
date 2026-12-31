@@ -291,19 +291,6 @@ impl Record {
         self.sessions.within(self.entries.len());
     }
 
-    /// `row`, of a message that says `said`, with what the chat is to keep of
-    /// that; and what that is.
-    pub(super) fn with_kept(&self, row: Value, said: &str, person: bool) -> (Value, Found) {
-        let found = self.notes.found(said, person);
-        let row = with(row, "kept", some(&found.kept));
-        let row = with(row, "settled", some(&found.settled));
-        let row = with(row, "confirmed", some(&found.confirmed));
-        let row = with(row, "claimed", some(&found.claimed));
-        let row = with(row, "again", some(&found.again));
-        let row = with(row, "echoed", some(&found.echoed));
-        (row, found)
-    }
-
     /// Whether it was to be written, and can be no more.
     pub(super) fn lost(&self) -> bool {
         self.recording && self.file.is_none()
@@ -333,6 +320,26 @@ impl Record {
 }
 
 impl Chat<'_> {
+    /// `row`, of a message that says `said`, with what the chat is to keep of
+    /// that; and what that is.
+    pub(super) fn with_kept(&self, row: Value, said: &str, person: bool) -> (Value, Found) {
+        let notes = &self.record.notes;
+        let mut found = notes.found(said, person);
+        // Preserve the original evidence across repeats, unless that work
+        // was undone and the agent reports completing the task again.
+        found.claimed.retain(|&id| {
+            let earlier = notes.get(id).and_then(|note| note.claimed.as_ref());
+            earlier.is_none_or(|(number, _)| self.undone_files(*number).0 > 0)
+        });
+        let row = with(row, "kept", some(&found.kept));
+        let row = with(row, "settled", some(&found.settled));
+        let row = with(row, "confirmed", some(&found.confirmed));
+        let row = with(row, "claimed", some(&found.claimed));
+        let row = with(row, "again", some(&found.again));
+        let row = with(row, "echoed", some(&found.echoed));
+        (row, found)
+    }
+
     /// Draws the end of a reopened chat, from its record, and whether its agent,
     /// whose session `began` so, has seen that.
     pub(super) fn redraw(&self, screen: &mut Screen<'_, '_>, began: &Began) -> Result<()> {

@@ -2550,6 +2550,61 @@ fn a_long_failure_is_shortened_in_a_hand_over_and_whole_in_the_copy() {
 }
 
 #[test]
+fn completed_work_tracks_full_and_partial_undo_and_redo() {
+    for partial in [false, true] {
+        let checkout = Checkout::new();
+        let mut work = vec![edit("a.rs", None, "one\n")];
+        if partial {
+            work.push(shell("echo two >b.rs"));
+        }
+        work.push(chunk("Done 1: added file\nDone: wrote code"));
+        let came = between(
+            &checkout,
+            vec![work],
+            vec![vec![chunk("ok")]],
+            in_turn(&[
+                "/note todo: add a.rs",
+                "start",
+                "/undo",
+                "yes",
+                "/note",
+                "/note 1 done",
+                "/note",
+                "/other status",
+                "yes",
+            ]),
+        );
+        let undo = if partial {
+            "1 of 2 file changes undone"
+        } else {
+            "file changes undone"
+        };
+        let claim = format!("done, says Fake in #3; {undo}");
+        assert!(came.hints.contains(&claim), "{}", came.hints);
+        let message = format!("{undo}, check the work");
+        for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+            assert!(
+                text.contains("add a.rs [done by #3") && text.matches(&message).count() >= 2,
+                "{text}"
+            );
+        }
+        let came = between(
+            &checkout,
+            vec![],
+            vec![],
+            in_turn(&["/note", "/redo", "yes", "/note"]),
+        );
+        let (before, after) = came.hints.split_once("yes or no? ").unwrap();
+        assert!(
+            before.contains(&message) && !after.contains(&message),
+            "{}",
+            came.hints
+        );
+        assert!(!copy_of_other(&checkout).contains(&message));
+    }
+}
+
+#[test]
 fn a_hidden_correction_alone_retires_a_known_note_once() {
     let checkout = Checkout::new();
     let came = between(
@@ -2598,5 +2653,68 @@ fn a_returning_agent_sees_the_decision_beside_a_proposed_change() {
     for text in [&came.fake[1][0], &copy_of_other(&checkout)] {
         assert!(text.contains("1 (#1): use spaces"), "{text}");
         assert!(text.contains("proposed a change to note 1"), "{text}");
+    }
+}
+
+#[test]
+fn completing_the_task_again_after_undo_replaces_the_old_claim() {
+    let checkout = Checkout::new();
+    let work = || vec![edit("a.rs", None, "one\n"), chunk("Done 1: added file")];
+    let came = between(
+        &checkout,
+        vec![work(), work()],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "/note todo: add a.rs",
+            "start",
+            "/undo",
+            "yes",
+            "retry",
+            "/note 1 done",
+            "/other status",
+            "yes",
+        ]),
+    );
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        assert!(
+            text.contains("add a.rs [done by #6, 1 file changed]"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_completion_can_link_the_edit_when_the_report_came_later() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![
+            vec![edit("a.rs", None, "one\n")],
+            vec![chunk("Done 1: added file")],
+        ],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "/note todo: add a.rs",
+            "start",
+            "status",
+            "/note 1 done #3",
+            "/note 1 done (#3)",
+            "/undo",
+            "yes",
+            "/note",
+            "/other status",
+            "yes",
+        ]),
+    );
+    assert!(
+        came.hints.contains("Use /note 3 done (#5)"),
+        "{}",
+        came.hints
+    );
+    for text in [&came.hints, &came.other[0][0], &copy_of_other(&checkout)] {
+        assert!(
+            text.contains("done by #3, 1 file changed; file changes undone, check the work"),
+            "{text}"
+        );
     }
 }

@@ -332,7 +332,7 @@ impl Chat<'_> {
                 "(/note lists what the chat keeps. /note decision: TEXT keeps one; so do \
                  objective, constraint, rejected, question and todo. /note 3: TEXT corrects the \
                  third, /note 3 drop takes it off and /note 3 keep makes it yours. /note 3 done \
-                 marks an objective, a question or a to-do)",
+                 marks an objective, a question or a to-do. Use /note 3 done (#5) to name the message that did the work.)",
             ),
         }
     }
@@ -706,10 +706,8 @@ impl Chat<'_> {
                 note.id
             )
         });
-        let done = note.claim().filter(|_| note.stands());
-        let done = done.map(|(_, done)| format!(" ({done})"));
-        let done = done.unwrap_or_default();
-        format!("{}. {text}{from}{done}{by}", note.id)
+        let done = self.progress(note, None);
+        format!("{}. {text}{from}{by}{done}", note.id)
     }
 
     /// Pins what `rest` says: a message by its number, else that itself.

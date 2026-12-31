@@ -785,6 +785,7 @@ impl Chat<'_> {
         if done.is_empty() {
             return Ok(());
         }
+        self.shared_again(screen)?;
         let again = match (left.is_empty(), plan.redo) {
             (true, false) => "/redo takes that back; ",
             (true, true) => "",
