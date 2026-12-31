@@ -963,7 +963,6 @@ impl Chat<'_> {
             let Some((target, message)) = self.one_alone(screen, target, &said, message)? else {
                 return Ok(None);
             };
-            self.tell_mentions(screen, message, None)?;
             let turn = self.go_to(screen, target, message, typed.at.is_some(), None)?;
             if turn.is_some() {
                 self.may_have_asked();
@@ -971,10 +970,7 @@ impl Chat<'_> {
             return Ok(turn);
         }
         match self.led(screen, &typed)? {
-            Some(Led::To(target, name, message)) => {
-                if !message.is_empty() {
-                    self.tell_mentions(screen, message, Some((&target, name)))?;
-                }
+            Some(Led::To(target, message)) => {
                 let turn = self.go_to(screen, target, message, typed.at.is_some(), None)?;
                 if turn.is_some() {
                     self.may_have_asked();

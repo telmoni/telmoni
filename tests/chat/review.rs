@@ -85,6 +85,7 @@ fn a_review_stays_in_the_same_session_until_the_person_ends_it() {
     assert!(came.sent[0][0].contains("The developer made Other a reviewer. Review without changing files, including through commands and child processes."));
     assert!(came.sent[2][0].contains("The developer ended the review requirement for Other"));
     for said in [
+        "@other is the agent Other",
         "Other reviews in provider mode plan",
         "Use /reviewer off before changing its mode.",
         "provider review mode required for Other (@other-acp, plan)",

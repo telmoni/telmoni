@@ -62,11 +62,11 @@ pub(super) fn hold(
         "-icanon", "-echo", "-iexten", "-ixon", "isig", "min", "0", "time", "1",
     ])?;
     io::stderr().write_all(b"\x1b[?1049h")?;
-    let display = Interactive::new(super::SETTLE);
+    let display = Interactive::new(super::SETTLE).with_painter(move |rows| draw(rows, colour));
     std::thread::scope(|scope| {
         let (finished, end) = std::sync::mpsc::channel::<()>();
         let terminal = scope.spawn(|| {
-            let result = interact(&display, sender, end, colour);
+            let result = interact(&display, sender, end);
             if result.is_err() {
                 for event in [Event::Interrupt, Event::Interrupt, Event::InputClosed] {
                     let _ = sender.send(event);
@@ -81,12 +81,7 @@ pub(super) fn hold(
     })
 }
 
-fn interact(
-    display: &Interactive,
-    sender: &Sender<Event>,
-    end: Receiver<()>,
-    colour: bool,
-) -> Result<()> {
+fn interact(display: &Interactive, sender: &Sender<Event>, end: Receiver<()>) -> Result<()> {
     let mut keys = Keys::default();
     let mut input = io::stdin().lock();
     let mut bytes = [0; 1024];
@@ -103,9 +98,7 @@ fn interact(
             resize = Instant::now() + Duration::from_millis(500);
         }
         let (width, height) = dimensions.context("terminal disconnected")?;
-        if let Some(rows) = display.frame(width, height) {
-            draw(&rows, colour)?;
-        }
+        display.paint(width, height)?;
         if done {
             return Ok(());
         }

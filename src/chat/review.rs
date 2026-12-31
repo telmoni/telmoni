@@ -147,9 +147,11 @@ impl Chat<'_> {
                     None => return Ok(None),
                 }
             }
-            None => (self.itself(self.current)?, rest),
+            None => {
+                self.tell_mentions(screen, rest, None)?;
+                (self.itself(self.current)?, rest)
+            }
         };
-        self.tell_mentions(screen, message, None)?;
         if !self.begins_review(screen, &target)? {
             return Ok(None);
         }

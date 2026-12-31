@@ -18998,6 +18998,16 @@ fn what_an_at_sign_names_is_said_before_a_message_is_sent() {
     );
 }
 
+#[test]
+fn a_slash_address_keeps_the_agent_and_file_notices() {
+    let steps = (takes(3, "read @./fake", "seen\n").into(), vec![]);
+    let drawn = spoken(&["/fake @fake read @./fake"], steps, None);
+    assert_eq!(
+        drawn,
+        "Fake 1.0\n(@fake is the agent Fake; @./fake is what has that name here; @./fake is a file here)\nseen\n"
+    );
+}
+
 // ⚠ A name that is nobody's may be a slip in who the message was for: at a
 // terminal the person is asked before it goes to the agent working now, and
 // what a pipe sends goes nowhere.

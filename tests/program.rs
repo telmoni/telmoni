@@ -3527,6 +3527,66 @@ fn each_message_reaches_its_agent_once_behind_what_was_shown() {
     );
 }
 
+#[test]
+fn each_address_chooses_who_gets_the_follow_up() {
+    use support::{opening_as, prompts};
+
+    let sandbox = Sandbox::new();
+    let bin = sandbox.root.join("bin");
+    let path = bin.to_str().unwrap();
+    let agents = [
+        ("claude-acp", "claude-agent-acp", "Claude"),
+        ("codex-acp", "codex-acp", "Codex"),
+        ("antigravity-acp", "agy", "Antigravity"),
+    ];
+    for (id, command, title) in agents {
+        let steps = answering(
+            &sandbox.root.join(id),
+            opening_as(title, serde_json::Value::Null),
+            &["received", "continued"],
+        );
+        support::plant_agent(&bin.join(command), &steps);
+        let added = sandbox.run(&["agent", "add", id], &[("PATH", path)]);
+        assert!(added.status.success(), "{}", stderr(&added));
+    }
+    let out = typed(
+        &sandbox,
+        &["chat"],
+        path,
+        b"@codex one\ntwo\n@agy three\nyes\nfour\n@claude five\nyes\nsix\n",
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    for (id, expected) in [
+        ("codex-acp", ["one", "two"]),
+        ("antigravity-acp", ["three", "four"]),
+        ("claude-acp", ["five", "six"]),
+    ] {
+        let sent = prompts(&sandbox.root.join(id));
+        let messages: Vec<_> = sent.iter().map(|p| p.last().unwrap().as_str()).collect();
+        assert_eq!(messages, expected, "{id} {sent:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_shows_the_address_before_the_turn_begins() {
+    use std::io::Write;
+
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let begin = "export TERM=xterm; /bin/stty rows 8 cols 32";
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --screen");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "Fake 1.0");
+    keys.write_all(b"@opencode hello\n").unwrap();
+    let output = read_until(&screen, "hi there");
+    let (_, after) = output.split_once("@opencode is the agent Fake").unwrap();
+    assert!(after.contains("\x1b[H"), "{output}");
+    keys.write_all(b"/quit\n").unwrap();
+    assert!(output_of(chat).status.success());
+}
+
 // `@` reaches an agent by the name of the program that people start it with,
 // as `/` does: Antigravity's is `agy`, and its ID is another.
 #[test]

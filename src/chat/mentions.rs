@@ -29,8 +29,8 @@ enum Named {
 
 /// Who a line that begins with an `@` is for.
 pub(super) enum Led<'l> {
-    /// The agent or the model it names, by that name, and the message.
-    To(Target, &'l str, &'l str),
+    /// The agent or model and the message without its address.
+    To(Target, &'l str),
     /// The agent working now, all of it: what it names is a file here.
     Here,
     /// Nobody yet: that was said, or is asked.
@@ -107,7 +107,7 @@ impl Chat<'_> {
         };
         let alone = self.one_alone(screen, target, &format!("@{name}"), message)?;
         Ok(Some(match alone {
-            Some((target, message)) => Led::To(target, name, message),
+            Some((target, message)) => Led::To(target, message),
             None => Led::Nowhere,
         }))
     }
@@ -123,6 +123,8 @@ impl Chat<'_> {
         said: &str,
         mut message: &'l str,
     ) -> Result<Option<(Target, &'l str)>> {
+        // Keep the @ names even when a slash command or another alias came first.
+        let mut names: Vec<_> = said.strip_prefix('@').into_iter().collect();
         loop {
             let seated = self
                 .slot_of(&target.id)
@@ -131,6 +133,9 @@ impl Chat<'_> {
                 let (name, Named::Agent(found)) = self.by_at(name) else {
                     break;
                 };
+                if !names.contains(&name) {
+                    names.push(name);
+                }
                 ('@', name, found, rest)
             } else if let Some((name, rest)) = addressed(message)
                 // ⚠ One of its own commands goes to it whoever has that name.
@@ -166,6 +171,9 @@ impl Chat<'_> {
             }
             message = rest;
         }
+        if !message.is_empty() {
+            self.tell_mentions(screen, message, Some((&target, &names)))?;
+        }
         Ok(Some((target, message)))
     }
 
@@ -198,14 +206,16 @@ impl Chat<'_> {
         &self,
         screen: &mut Screen<'_, '_>,
         message: &str,
-        to: Option<(&Target, &str)>,
+        to: Option<(&Target, &[&str])>,
     ) -> Result<()> {
         let mut told: Vec<String> = Vec::new();
-        if let Some((target, name)) = to {
-            let shown = printable(name);
-            told.push(format!("@{shown} is the agent {}", self.called(target)));
-            if self.place.cwd.join(name).symlink_metadata().is_ok() {
-                told.push(format!("@./{shown} is what has that name here"));
+        if let Some((target, names)) = to {
+            for name in names {
+                let shown = printable(name);
+                told.push(format!("@{shown} is the agent {}", self.called(target)));
+                if self.place.cwd.join(name).symlink_metadata().is_ok() {
+                    told.push(format!("@./{shown} is what has that name here"));
+                }
             }
         }
         for name in mentions(message) {
@@ -232,7 +242,12 @@ impl Chat<'_> {
         if told.is_empty() {
             return Ok(());
         }
-        screen.aside(&format!("({})", told.join("; ")))
+        let notice = format!("({})", told.join("; "));
+        if let Some(live) = screen.live {
+            live.preview(&notice)?;
+            return Ok(());
+        }
+        screen.aside(&notice)
     }
 }
 

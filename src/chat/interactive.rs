@@ -2,6 +2,7 @@
 //! agent cannot move a question off the screen or supply one of its answers.
 
 use std::collections::HashMap;
+use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -24,11 +25,16 @@ pub enum Key {
     Enter,
 }
 
+type Painter = Box<dyn Fn(&[String]) -> io::Result<()> + Send>;
+
 /// Shared by the chat and the terminal. Drawing and reading never hold the
-/// lock over I/O, so an agent can finish even while its question is on screen.
+/// view's lock over I/O, so an agent can finish even while its question is on
+/// screen. ⚠ The chat itself draws only what has to be seen before a message
+/// goes, and waits for the terminal to take that.
 pub struct Interactive {
     pub(super) settle: Duration,
     view: Mutex<View>,
+    painter: Option<Mutex<Painter>>,
 }
 
 #[derive(Default)]
@@ -68,12 +74,52 @@ impl Interactive {
     pub fn new(settle: Duration) -> Self {
         Self {
             settle,
+            painter: None,
             view: Mutex::new(View {
                 status: "Ready",
                 dirty: true,
                 ..View::default()
             }),
         }
+    }
+
+    /// Serialize terminal writes without holding the chat state during I/O.
+    #[must_use]
+    pub fn with_painter(
+        mut self,
+        draw: impl Fn(&[String]) -> io::Result<()> + Send + 'static,
+    ) -> Self {
+        self.painter = Some(Mutex::new(Box::new(draw)));
+        self
+    }
+
+    pub fn paint(&self, columns: usize, rows: usize) -> io::Result<()> {
+        if let Some(painter) = &self.painter {
+            let draw = painter.lock().expect("terminal painter");
+            if let Some(frame) = self.frame(columns, rows) {
+                draw(&frame)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws `notice` now, as part of the usual frame: the next scheduled
+    /// repaint can come after the agent has already replied. One too long for
+    /// the screen shows its end, and scrolling back shows the rest.
+    pub(super) fn preview(&self, notice: &str) -> io::Result<()> {
+        let Some(painter) = &self.painter else {
+            self.note(notice);
+            return Ok(());
+        };
+        let draw = painter.lock().expect("terminal painter");
+        let mut view = self.view();
+        let (width, height) = view.size;
+        view.scroll = 0;
+        view.push(lines(notice.trim_end_matches('\n')));
+        view.dirty = false;
+        let frame = view.frame(width, height);
+        drop(view);
+        draw(&frame)
     }
 
     fn view(&self) -> MutexGuard<'_, View> {
@@ -485,6 +531,73 @@ mod tests {
             display.key(Key::Text(c), at);
         }
         display.key(Key::Enter, at)
+    }
+
+    #[test]
+    fn a_mention_is_drawn_before_the_chat_can_go_on() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let display = Interactive::new(Duration::ZERO).with_painter(move |rows| {
+            sent.send(rows.join("\n")).unwrap();
+            Ok(())
+        });
+        display.paint(80, 12).unwrap();
+        received.try_recv().unwrap();
+        display.note(&"earlier\n".repeat(30));
+        display.key(Key::PageUp, Instant::now());
+        display.preview("@notes.md is a file here").unwrap();
+        assert!(
+            received
+                .try_recv()
+                .unwrap()
+                .contains("@notes.md is a file here")
+        );
+
+        let broken = Interactive::new(Duration::ZERO)
+            .with_painter(|_| Err(io::ErrorKind::BrokenPipe.into()));
+        broken.frame(80, 12);
+        assert_eq!(
+            broken
+                .preview("@notes.md is a file here")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn a_notice_too_long_for_a_small_screen_is_drawn_once_and_kept() {
+        let (sent, received) = std::sync::mpsc::channel();
+        let display = Interactive::new(Duration::ZERO).with_painter(move |rows| {
+            sent.send(rows.to_vec()).unwrap();
+            Ok(())
+        });
+        display.paint(32, 8).unwrap();
+        received.try_recv().unwrap();
+        let mut notice = "(@other is the agent Other".to_owned();
+        for n in 0..12 {
+            notice.push_str(&format!("; @file{n} is a file here"));
+        }
+        notice.push(')');
+        display.preview(&notice).unwrap();
+        // One whole frame, with the place to type: its end is what fits.
+        let frames: Vec<_> = received.try_iter().collect();
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        let frame = &frames[0];
+        assert_eq!(frame.len(), 8, "{frame:?}");
+        assert!(frame[0].starts_with("Telmoni") && frame[7].starts_with('›'));
+        assert!(frame[2..6].join("\n").contains("@file11"), "{frame:?}");
+        assert!(!frame.join("\n").contains("@other"), "{frame:?}");
+        // Nothing is drawn again until something changes, and the start of
+        // the notice is still there to scroll back to.
+        display.paint(32, 8).unwrap();
+        assert!(received.try_recv().is_err());
+        let mut seen = String::new();
+        for _ in 0..6 {
+            display.key(Key::PageUp, Instant::now());
+            display.paint(32, 8).unwrap();
+            seen.push_str(&received.try_iter().flatten().collect::<Vec<_>>().join("\n"));
+        }
+        assert!(seen.contains("(@other is the agent"), "{seen}");
     }
 
     #[test]
