@@ -261,6 +261,7 @@ fn a_command_that_v2_asks_about_by_itself_can_destroy_work_too() {
         ran("t2", "rm two three"),
         asks("p3", "rm four", None),
         answered("p3", "selected", None),
+        ran("t3", "rm four"),
         state("idle", Some("end_turn")),
         Step::UntilInputCloses,
     ]);
@@ -375,6 +376,47 @@ fn what_destroys_work_unasked_is_said_though_nothing_says_that_it_ended() {
             drawn.contains(late),
             how == "said no more",
             "{how}: {drawn}"
+        );
+    }
+}
+
+#[test]
+fn a_different_directory_or_deletion_target_needs_its_own_yes() {
+    for v2 in [false, true] {
+        let run = |cwd: &str| json!({"toolCallId":"run","kind":"execute","title":"Run","rawInput":{"command":"rm a","cwd":cwd}});
+        let delete = |id: &str, file: &str| json!({"toolCallId":id,"kind":"delete","title":format!("Delete {id}"),"rawInput":{"path":file}});
+        let location = |file: &str| json!({"toolCallId":"loc","kind":"delete","title":"Delete here","locations":[{"path":file}]});
+        let mut steps = begun(v2);
+        for (id, asked, mut did) in [
+            ("run", run("/one"), run("/two")),
+            ("del", delete("del", "a"), delete("del", "b")),
+            ("loc", location("a"), location("b")),
+            ("same", delete("same", "c"), delete("same", "c")),
+        ] {
+            did["status"] = json!("completed");
+            steps.extend([
+                asks_in(v2, id, asked),
+                answered(id, "selected", Some("once")),
+                tells_call(v2, false, id, did),
+            ]);
+        }
+        steps.extend([over(v2, 3, "end_turn"), Step::UntilInputCloses]);
+        let (held, drawn) = chat(
+            steps,
+            vec![line("go")],
+            vec![
+                ("? $ rm a\n", vec![line("yes")]),
+                ("\"Delete del\"\n", vec![line("yes")]),
+                ("\"Delete here\"\n", vec![line("yes")]),
+                ("\"Delete same\"\n", vec![line("yes"), Event::InputClosed]),
+            ],
+        );
+        held.unwrap();
+        assert!(drawn.contains("Fake would do it in /one"), "{drawn}");
+        assert_eq!(
+            drawn.matches("Fake did not say that as it asked").count(),
+            3,
+            "{drawn}"
         );
     }
 }

@@ -230,7 +230,7 @@ impl acp::Session for Session {
             Some(child) => &mut child.calls,
             None => &mut self.calls,
         };
-        calls.told.answered(id, refuses)
+        calls.answered(id, refuses)
     }
 
     /// ⚠ To stop a turn stops nothing that goes on beside it, nor an agent
@@ -295,12 +295,18 @@ impl acp::Session for Session {
                 child.calls.lets_go(&going);
             }
         }
+        // A session can ask about background work between turns too.
+        self.rests();
         self.calls.told.turn = Some(number);
         Some(Work::new())
     }
 
     fn rests(&mut self) {
         self.calls.told.turn = None;
+        self.calls.forget_commands();
+        for child in self.started.values_mut() {
+            child.calls.forget_commands();
+        }
     }
 
     fn state(&mut self, update: &Value) -> Option<bool> {
@@ -766,5 +772,57 @@ mod tests {
         assert_eq!(session.heard(&more), []);
         assert_eq!(session.heard(&runs).len(), 1);
         assert_eq!(holds(&mut session), (1, Some(5)));
+    }
+
+    #[test]
+    fn a_standalone_yes_matches_one_command_in_its_session_and_turn() {
+        let mut session = Session::new("s1");
+        session.turn(1);
+        session.heard(&json!({ "sessionId": "s1", "update": {
+            "sessionUpdate": "subagent_update", "sessionId": "s2", "state": "running" } }));
+        let ask = |session: &mut Session, refuses| {
+            session.asked(
+                json!(1),
+                &json!({"sessionId":"s1","subject":{
+                "type":"command","command":"rm a","cwd":"/work"}}),
+            );
+            session.answered("s1", &json!(1), refuses);
+        };
+        let allowed = |session: &mut Session, id: &str, call: &str, command: &str, cwd: &str| {
+            let events = session.heard(&json!({"sessionId":id,"update":{
+                "sessionUpdate":"tool_call_update","toolCallId":call,"kind":"execute",
+                "status":"completed","rawInput":{"command":command,"cwd":cwd}}}));
+            let AgentEvent::ToolCall(told) = &events[0].event else {
+                panic!("{events:?}")
+            };
+            told.call.allowed().is_some()
+        };
+        ask(&mut session, Some(false));
+        assert!(!allowed(&mut session, "s2", "a", "rm a", "/work"));
+        assert!(!allowed(&mut session, "s1", "b", "rm b", "/work"));
+        assert!(!allowed(&mut session, "s1", "c", "rm a", "/elsewhere"));
+        assert!(allowed(&mut session, "s1", "d", "rm a", "/work"));
+        assert!(!allowed(&mut session, "s1", "e", "rm a", "/work"));
+        ask(&mut session, Some(true));
+        ask(&mut session, None);
+        assert!(!allowed(&mut session, "s1", "f", "rm a", "/work"));
+        ask(&mut session, Some(false));
+        session.rests();
+        assert!(!allowed(&mut session, "s1", "idle", "rm a", "/work"));
+        ask(&mut session, Some(false));
+        session.turn(2);
+        assert!(!allowed(&mut session, "s1", "g", "rm a", "/work"));
+
+        let begin = |session: &mut Session, id: &str| {
+            session.heard(&json!({"sessionId":"s1","update":{
+                "sessionUpdate":"tool_call_update","toolCallId":id,
+                "kind":"execute","status":"in_progress"}}));
+        };
+        begin(&mut session, "before");
+        ask(&mut session, Some(false));
+        begin(&mut session, "after");
+        assert!(!allowed(&mut session, "s1", "before", "rm a", "/work"));
+        assert!(allowed(&mut session, "s1", "after", "rm a", "/work"));
+        assert!(!allowed(&mut session, "s1", "again", "rm a", "/work"));
     }
 }

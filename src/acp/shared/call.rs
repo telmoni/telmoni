@@ -305,8 +305,7 @@ pub struct Call {
     asked: Vec<FileChange>,
     /// Those that were not allowed, and were not said or asked for since.
     refused: Vec<FileChange>,
-    /// What it was as it was allowed, by its title, kind and input alone. None
-    /// where the last answer about it was a no, or it has none.
+    /// What was allowed, without retaining output or whole diffs.
     allowed: Option<Arc<Self>>,
     marks: Marks,
 }
@@ -619,11 +618,17 @@ impl Call {
     /// A request to allow it was answered: with a yes to what it was as it was
     /// `asked` for, or with a no.
     pub(crate) fn answered(&mut self, asked: &Self, refused: bool) {
+        self.marks.asked_for = true;
         self.allowed = (!refused).then(|| {
             Arc::new(Self {
                 title: asked.title.clone(),
                 kind: asked.kind,
                 input: asked.input.clone(),
+                locations: if asked.kind == Kind::Delete {
+                    asked.locations.clone()
+                } else {
+                    Vec::new()
+                },
                 ..Self::begun(&asked.id)
             })
         });

@@ -393,6 +393,17 @@ impl Told {
         Some(self.of(turn, news))
     }
 
+    /// Whether a report can start a call of this turn without its own request.
+    pub(crate) fn can_start(&self, id: &str) -> bool {
+        self.calls
+            .iter()
+            .rev()
+            .find(|held| held.call.id == id)
+            .is_none_or(|held| {
+                held.turn == self.turn && !held.call.has_begun() && !held.call.was_asked_for()
+            })
+    }
+
     /// The last of its calls that `is` the one looked for.
     pub(crate) fn find(&self, is: impl Fn(&Call) -> bool) -> Option<&Arc<Call>> {
         let mut calls = self.calls.iter().rev().map(|held| &held.call);

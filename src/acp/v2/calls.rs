@@ -2,7 +2,7 @@
 //! piece at a time, the terminals they show, and what goes on in the
 //! background.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -22,6 +22,46 @@ pub(super) struct Calls {
     terminals: HashMap<String, Terminal>,
     /// All that it last said goes on in the background, where it has.
     pub(super) background: Option<Vec<Ongoing>>,
+    /// A command can be approved before the provider gives it a call id.
+    commands: Vec<Command>,
+}
+
+struct Command {
+    /// None once approved. A refusal or withdrawal removes it altogether.
+    request: Option<Value>,
+    asked: Arc<Call>,
+    /// Calls that began after this approval but have yet to report their input.
+    awaiting: HashSet<String>,
+}
+
+impl Command {
+    fn matches(&mut self, call: &Call, starts: bool) -> bool {
+        if self.request.is_some() || !call.has_begun() {
+            return false;
+        }
+        let waiting = self.awaiting.remove(&call.id);
+        if !(starts || waiting)
+            || call.was_asked_for()
+            || call.status == Status::Cancelled
+            || !matches!(call.kind, Kind::Execute | Kind::Other)
+        {
+            return false;
+        }
+        if call
+            .input
+            .as_ref()
+            .is_none_or(|input| input["command"].is_null())
+        {
+            if !call.status.is_over() {
+                self.awaiting.insert(call.id.clone());
+            }
+            return false;
+        }
+        let (Some(asked), Some(ran)) = (&self.asked.input, &call.input) else {
+            return false;
+        };
+        asked["command"] == ran["command"] && (ran["cwd"].is_null() || asked["cwd"] == ran["cwd"])
+    }
 }
 
 #[derive(Default)]
@@ -89,6 +129,7 @@ impl Calls {
             told: Told::new(session),
             terminals: HashMap::new(),
             background: None,
+            commands: Vec::new(),
         }
     }
 
@@ -100,7 +141,15 @@ impl Calls {
             ("tool_call_update", Some(id)) => {
                 let said = said(update);
                 let ends = said.status.is_some_and(Status::is_over);
+                let commands = &mut self.commands;
+                let starts = !commands.is_empty() && self.told.can_start(id);
                 self.told.call(id, How::Reported, said, |call| {
+                    if let Some(at) = commands
+                        .iter_mut()
+                        .position(|one| one.matches(call, starts))
+                    {
+                        call.answered(&commands.remove(at).asked, false);
+                    }
                     // ⚠ Its end is told with what was printed by then: a
                     // terminal may never be said to exit.
                     let running = !ends && runs_on(terminals, call);
@@ -213,7 +262,36 @@ impl Calls {
                 (None, nothing(), own)
             }
         };
-        self.told.asked(request, id, false, said, own)
+        let standalone = id.is_none() && own.kind == Some(Kind::Execute);
+        let asked = self.told.asked(request, id, false, said, own);
+        if standalone {
+            self.commands.push(Command {
+                request: Some(asked.request.id.clone()),
+                asked: Arc::clone(&asked.request.call),
+                awaiting: HashSet::new(),
+            });
+        }
+        asked
+    }
+
+    pub(super) fn answered(&mut self, id: &Value, refuses: Option<bool>) -> Option<Vec<Happened>> {
+        if let Some(at) = self
+            .commands
+            .iter()
+            .position(|one| one.request.as_ref() == Some(id))
+        {
+            if refuses == Some(false) {
+                self.commands[at].request = None;
+            } else {
+                self.commands.remove(at);
+            }
+            return (refuses == Some(true)).then(Vec::new);
+        }
+        self.told.answered(id, refuses)
+    }
+
+    pub(super) fn forget_commands(&mut self) {
+        self.commands.clear();
     }
 
     /// Lets go of what its calls held that are over, and of what their
