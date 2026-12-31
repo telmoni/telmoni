@@ -150,7 +150,11 @@ impl Chat<'_> {
         if seen.nothing() {
             text.push_str(&format!("\n{LABELS}\n"));
         }
-        if seen.nothing() || record.notes.changed > seen.through {
+        // /include can reveal an old pin without creating a new note.
+        let included = missed
+            .first()
+            .is_some_and(|(number, _)| *number <= seen.through);
+        if seen.nothing() || record.notes.changed > seen.through || included {
             text.push_str(&self.what_stands(id, Some(NOTED)));
         }
         if seen.nothing()

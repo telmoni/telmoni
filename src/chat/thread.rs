@@ -80,7 +80,7 @@ impl Hidden {
     }
 
     /// The messages that anything was said of, by their numbers.
-    fn numbers(&self) -> BTreeSet<usize> {
+    pub(super) fn numbers(&self) -> BTreeSet<usize> {
         self.rules.iter().map(|rule| rule.number).collect()
     }
 
@@ -837,6 +837,7 @@ impl Chat<'_> {
             return self.shared_again(screen);
         }
         let is = if numbers.len() == 1 { "is" } else { "are" };
+        self.apply_exclusions(screen)?;
         screen.aside(&format!(
             "({shown} {is} kept from {whom}: out of every hand-over, and out of the copy of the \
              chat an agent can read)"
@@ -890,7 +891,7 @@ impl Chat<'_> {
                 seat.title
             ))?;
         }
-        self.shared_again(screen)
+        Ok(())
     }
 }
 

@@ -2389,3 +2389,105 @@ fn a_message_that_repeated_a_decision_is_marked_once_that_is_corrected() {
         assert!(came.hints.contains(said), "{said}\n{}", came.hints);
     }
 }
+
+#[test]
+fn a_retry_cannot_send_its_own_excluded_message() {
+    let checkout = Checkout::new();
+    let fails = vec![shell("[ -e ../ran ] || { : >../ran; exit 1; }"), chunk("d")];
+    let came = between(
+        &checkout,
+        vec![vec![chunk("hello")]],
+        vec![fails],
+        in_turn(&[
+            "start",
+            "/other SECRET-ONE",
+            "yes",
+            "/exclude 3 @other",
+            "/retry",
+        ]),
+    );
+    assert_eq!(came.other.len(), 1);
+    assert!(
+        came.hints
+            .ends_with("Use /include 3 @other-acp to allow it.)\n> "),
+        "{}",
+        came.hints
+    );
+    let came = between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("ok")]],
+        in_turn(&["/retry", "/include 3 @other", "/retry", "yes"]),
+    );
+    assert!(
+        came.hints
+            .contains("nothing was sent; #3 is kept from Other"),
+        "{}",
+        came.hints
+    );
+    assert_eq!(came.other.len(), 1);
+    assert_eq!(came.other[0].last().unwrap(), "SECRET-ONE");
+}
+
+#[test]
+fn excluding_after_reopening_clears_the_copy_of_an_absent_agent() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk("SECRET-ONE")]],
+        vec![vec![chunk("ok")]],
+        in_turn(&["start", "/other go", "yes"]),
+    );
+    assert!(copy_of_other(&checkout).contains("SECRET-ONE"));
+    let reopen = |lines: &[&'static str]| {
+        let mut steps = opening();
+        steps.push(Step::UntilInputCloses);
+        chat_in(&checkout, steps, in_turn(lines)).0.unwrap();
+    };
+    let copy = checkout.0.join("shared/other-acp/one.md");
+    let fake = checkout.0.join("shared/fake/one.md");
+    std::fs::rename(&fake, fake.with_extension("new")).unwrap();
+    reopen(&["/exclude 2 @fake"]);
+    assert!(copy_of_other(&checkout).contains("SECRET-ONE"));
+    assert!(!fake.with_extension("new").exists());
+    assert!(
+        !std::fs::read_to_string(&fake)
+            .unwrap()
+            .contains("SECRET-ONE")
+    );
+    reopen(&["/exclude 2"]);
+    assert!(!copy.exists());
+    // A crash can leave either file behind after the exclusion was recorded.
+    std::fs::write(&copy, "SECRET-ONE").unwrap();
+    std::fs::write(copy.with_extension("new"), "SECRET-ONE").unwrap();
+    reopen(&[]);
+    assert!(!copy.exists());
+    assert!(!copy.with_extension("new").exists());
+}
+
+#[test]
+fn including_a_pinned_reply_restores_the_pin_before_sending() {
+    let long = format!("{}BURIED\n{}", "line\n".repeat(1400), "line\n".repeat(2100));
+    let came = between(
+        &Checkout::new(),
+        vec![vec![chunk(&long)]],
+        vec![vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&[
+            "start",
+            "/pin 2",
+            "/exclude 2 @other",
+            "/other first",
+            "yes",
+            "/include 2 @other",
+            "second",
+            "yes",
+        ]),
+    );
+    assert!(!came.other[0][0].contains("BURIED"));
+    let told = &came.other[1][0];
+    assert!(
+        told.contains("Pinned:\n- 1: #2, by Fake, whole:") && told.contains("BURIED"),
+        "{told}"
+    );
+    assert_eq!(came.hints.matches("BURIED").count(), 1);
+}

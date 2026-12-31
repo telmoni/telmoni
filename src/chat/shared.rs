@@ -28,15 +28,31 @@ pub(super) fn plain(name: &str) -> bool {
 
 /// Deletes every agent's copy of the chat `chat` in `dir`.
 pub fn unshare(dir: &Path, chat: &str) -> std::io::Result<()> {
+    remove_copies(dir, chat, |_| true)
+}
+
+/// One unreadable copy must not prevent the others from being removed.
+fn remove_copies(dir: &Path, chat: &str, remove: impl Fn(&str) -> bool) -> std::io::Result<()> {
     let agents = match std::fs::read_dir(dir) {
         Ok(agents) => agents,
         Err(why) if why.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(why) => return Err(why),
     };
+    let remove_one = |agent: std::fs::DirEntry| {
+        if let Some(id) = agent.file_name().to_str()
+            && remove(id)
+            && agent.file_type()?.is_dir()
+            && let Some(path) = copy_in(dir, id, chat)
+        {
+            erase(&path)?;
+        }
+        Ok(())
+    };
+    let mut result = Ok(());
     for agent in agents {
-        erase(&agent?.path().join(format!("{chat}.{ENDING}")))?;
+        result = result.and(agent.and_then(remove_one));
     }
-    Ok(())
+    result
 }
 
 /// Where what [`write`] puts in `path` is written first.
@@ -47,13 +63,11 @@ fn begun(path: &Path) -> PathBuf {
 /// Deletes what [`write`] put in `path`, and what of it was only begun as this
 /// program was cut short.
 pub fn erase(path: &Path) -> std::io::Result<()> {
-    for one in [begun(path), path.to_owned()] {
-        match std::fs::remove_file(one) {
-            Err(why) if why.kind() != std::io::ErrorKind::NotFound => return Err(why),
-            _ => {}
-        }
-    }
-    Ok(())
+    let remove = |file: &Path| match std::fs::remove_file(file) {
+        Err(why) if why.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    };
+    remove(&begun(path)).and(remove(path))
 }
 
 /// Writes `text` to `path`, for its owner alone. In one step: an agent reads
@@ -84,7 +98,7 @@ impl Chat<'_> {
         if let Some(path) = self.copy_of(id)
             && write(&path, &self.as_read_by(id)).is_err()
         {
-            let _ = std::fs::remove_file(&path);
+            let _ = erase(&path);
         }
     }
 
@@ -96,11 +110,14 @@ impl Chat<'_> {
         let added = self.place.agents.iter().map(|(id, _)| id.as_str());
         let ids: std::collections::BTreeSet<&str> = seated.chain(added).collect();
         for id in ids {
-            let Some(path) = self.copy_of(id).filter(|path| path.is_file()) else {
+            let Some(path) = self
+                .copy_of(id)
+                .filter(|path| path.is_file() || begun(path).is_file())
+            else {
                 continue;
             };
             let written = write(&path, &self.as_read_by(id));
-            if let Err(why) = written.or_else(|_| std::fs::remove_file(&path)) {
+            if let Err(why) = written.or_else(|_| erase(&path)) {
                 screen.aside(&format!(
                     "(⚠ the copy of the chat that {} can read is as it was: {}: {why})",
                     self.title_of(id),
@@ -109,6 +126,30 @@ impl Chat<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Also check on reopen in case the chat ended between recording an
+    /// exclusion and updating the copies. Give absent agents no new text.
+    pub(super) fn apply_exclusions(&self, screen: &mut Screen<'_, '_>) -> Result<()> {
+        let Some(dir) = &self.place.shared else {
+            return Ok(());
+        };
+        let hidden = &self.record.hidden;
+        let numbers = hidden.numbers();
+        if numbers.is_empty() {
+            return Ok(());
+        }
+        let absent = |id: &str| {
+            self.slot_of(id).is_none()
+                && !self.place.agents.iter().any(|(other, _)| other == id)
+                && numbers.iter().any(|number| hidden.from(*number, id))
+        };
+        if let Err(why) = remove_copies(dir, self.place.thread, absent) {
+            screen.aside(&format!(
+                "(⚠ could not clear all old copies of the chat: {why})"
+            ))?;
+        }
+        self.shared_again(screen)
     }
 }
 

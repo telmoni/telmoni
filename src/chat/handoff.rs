@@ -92,6 +92,9 @@ pub(super) struct Change {
     edited: bool,
     message: String,
     stage: Stage,
+    /// A plan-limit transfer can be interrupted before its first attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<usize>,
     /// Which entries of the record are its message, sent to its recipient:
     /// more than one where an attempt cut short was tried again.
     #[serde(skip)]
@@ -135,6 +138,9 @@ impl Change {
     /// Has it follow `last`: as one more attempt at that where it is one,
     /// else in the place of that where it was cut short.
     fn after(&mut self, last: Option<Self>) {
+        if let Some(at) = self.source.and_then(|number| number.checked_sub(1)) {
+            self.attempts.push(at);
+        }
         let last = last.map(Self::standing);
         if let Some(last) = last.filter(|last| self.retry_of == Some(last.id) || last.cut_short()) {
             if self.retry_of == Some(last.id) {
@@ -240,6 +246,20 @@ impl Record {
 }
 
 impl Chat<'_> {
+    /// A repeated message is separate from its context, but follows the same exclusions.
+    fn withheld(&self, screen: &mut Screen<'_, '_>, id: &str, attempts: &[usize]) -> Result<bool> {
+        let mut numbers = attempts.iter().map(|at| at + 1);
+        let Some(number) = numbers.find(|number| self.record.hides(*number, id)) else {
+            return Ok(false);
+        };
+        screen.aside(&format!(
+            "({NOT_SENT}#{number} is kept from {}. Use /include {number} @{} to allow it.)",
+            self.title_of(id),
+            printable(id)
+        ))?;
+        Ok(true)
+    }
+
     /// Sends `message` to the agent working now, on the model `named` where
     /// the person named one, with what it missed when it has missed
     /// anything: that is shown first for a yes, but where the agent that last
@@ -260,6 +280,9 @@ impl Chat<'_> {
         shown: Option<bool>,
     ) -> Result<Option<Turn>> {
         let slot = self.current;
+        if self.withheld(screen, &self.seat(slot)?.id, again.as_slice())? {
+            return self.unsent(screen, slot).map(|()| None);
+        }
         if !self.may_work(screen, slot)? {
             return self.unsent(screen, slot).map(|()| None);
         }
@@ -704,6 +727,7 @@ impl Chat<'_> {
             edited: delivery.changed,
             message: delivery.message.clone(),
             stage: Stage::Prepared,
+            source: delivery.again.filter(|_| !retry).map(|at| at + 1),
             attempts: Vec::new(),
             earlier: None,
         };
@@ -724,6 +748,9 @@ impl Chat<'_> {
             return screen.aside("(no interrupted handoff to retry)");
         };
         let id = &change.recipient;
+        if self.withheld(screen, id, &change.attempts)? {
+            return Ok(());
+        }
         let mut slot = self.slot_of(id);
         if slot.is_none() && !self.place.agents.iter().any(|(added, _)| added == id) {
             return screen.aside(&format!(

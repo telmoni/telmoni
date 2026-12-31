@@ -309,6 +309,7 @@ fn run_chat(
         chat.recover(&mut screen)?;
         chat.look(&mut screen)?;
     }
+    chat.apply_exclusions(&mut screen)?;
     if let Some(change) = chat.record.change.clone() {
         screen.aside(&change.standing().summary())?;
     }
