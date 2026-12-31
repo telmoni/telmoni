@@ -129,7 +129,23 @@ impl Chat<'_> {
             .into_iter()
             .map(|(index, entry)| (index + 1, entry))
             .collect();
-        if missed.is_empty() && !uncertain {
+        // Even a private correction retires a decision this session knows.
+        // Send just the old number when there is no visible history to send.
+        let mut retired = String::new();
+        if missed.is_empty() && record.notes.changed > seen.through {
+            for note in record.notes.all() {
+                if let Standing::Replaced(by) = note.standing
+                    && seen.knows(note.kept - 1)
+                    && !record.withholds(note, id)
+                    && let Some(new) = record.notes.get(by)
+                    && new.kept > seen.through
+                    && record.withholds(new, id)
+                {
+                    retired.push_str(&format!("\nNote {} no longer stands.\n", note.id));
+                }
+            }
+        }
+        if missed.is_empty() && !uncertain && retired.is_empty() {
             return None;
         }
         let mut text = String::from(
@@ -145,6 +161,7 @@ impl Chat<'_> {
             );
         }
         if missed.is_empty() {
+            text.push_str(&retired);
             return Some(text);
         }
         if seen.nothing() {
@@ -510,7 +527,14 @@ impl Chat<'_> {
             Some((number, entry))
         });
         let Some((number, entry)) = from.filter(|_| note.is_message()) else {
-            return format!("- {}", self.bare_note(note, id, whole));
+            let mut line = format!("- {}", self.bare_note(note, id, whole));
+            if matches!(
+                self.record.entries.get(note.kept.wrapping_sub(1)),
+                Some(Entry::Told(_))
+            ) {
+                line.push_str(&self.no_longer(note.kept, id));
+            }
+            return line;
         };
         let (by, said) = match entry {
             Entry::Developer { text, .. } => ("the developer".to_owned(), text.clone()),
@@ -633,7 +657,18 @@ impl Chat<'_> {
             let by = by.filter(|by| !self.record.withholds(by, id));
             format!("  {}\n", no_longer_stands(note, by, again))
         });
-        gone.collect()
+        let proposals = self
+            .record
+            .notes
+            .proposals(number)
+            .filter(|note| !self.record.withholds(note, id))
+            .map(|note| {
+                format!(
+                    "  This proposed a change to note {}. It did not change the note.\n",
+                    note.id
+                )
+            });
+        gone.chain(proposals).collect()
     }
 
     /// The chat as the agent `id` may read it, whole: all but what is kept

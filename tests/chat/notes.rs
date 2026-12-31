@@ -2336,6 +2336,14 @@ fn what_was_corrected_is_marked_where_it_comes_back_as_something_else() {
         assert!(came.hints.contains(said), "{said}\n{}", came.hints);
     }
     let told = &came.other[0][0];
+    for text in [told, &copy_of_other(&checkout)] {
+        for kind in ["a pinned instruction (note 3", "a constraint (note 4"] {
+            let expected = format!(
+                "{kind}, from #2): use spaces\n  (⚠ It says decision 1 again, which no longer stands: 2 took its place.)"
+            );
+            assert!(text.contains(&expected), "{text}");
+        }
+    }
     let marked = "> Rejected: use spaces\n  (⚠ It says decision 1 again, which no longer \
                   stands: 2 took its place.)\n";
     assert!(told.contains(marked), "{told}");
@@ -2388,6 +2396,26 @@ fn a_message_that_repeated_a_decision_is_marked_once_that_is_corrected() {
     ] {
         assert!(came.hints.contains(said), "{said}\n{}", came.hints);
     }
+}
+
+#[test]
+fn a_delimiter_can_be_corrected_even_when_both_are_punctuation() {
+    let came = between(
+        &Checkout::new(),
+        vec![vec![chunk("ok")]],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "start",
+            "/note decision: use ',' as delimiter",
+            "/note 1: use ';' as delimiter",
+            "/note decision: use \",\" as delimiter",
+            "/other export",
+            "yes",
+        ]),
+    );
+    let told = &came.other[0][0];
+    assert!(told.contains("Decisions:\n- 2 (#2): use ';' as delimiter\n  It took the place of 1 (#2): use ',' as delimiter"), "{told}");
+    assert!(!told.contains("- 3 (#2): use \",\""), "{told}");
 }
 
 #[test]
@@ -2519,4 +2547,56 @@ fn a_long_failure_is_shortened_in_a_hand_over_and_whole_in_the_copy() {
     let told = &support::prompts(&to)[0][0];
     assert!(told.contains("Fake said nothing (its turn ended: error: xxx") && told.len() < 4000);
     assert!(copy_of_other(&checkout).contains(&long));
+}
+
+#[test]
+fn a_hidden_correction_alone_retires_a_known_note_once() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&[
+            "plan it",
+            "/note decision: the table is called users",
+            "/other look",
+            "yes",
+            "/note 1: the table is called SECRET-ONE",
+            "/exclude 6 @other",
+            "/brief @other",
+            "go on",
+            "again",
+        ]),
+    );
+    assert!(came.other[0][0].contains("the table is called users"));
+    assert!(
+        came.other[1][0].contains("Note 1 no longer stands."),
+        "{:?}",
+        came.other
+    );
+    assert_eq!(came.other[2], ["again"]);
+    assert!(free(&came.other.concat().concat()));
+    assert!(free(&copy_of_other(&checkout)));
+}
+
+#[test]
+fn a_returning_agent_sees_the_decision_beside_a_proposed_change() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")], vec![chunk("ok")]],
+        vec![vec![chunk("Decision 1: use tabs")]],
+        in_turn(&[
+            "/note decision: use spaces",
+            "start",
+            "/other check",
+            "yes",
+            "/fake go on",
+            "yes",
+        ]),
+    );
+    for text in [&came.fake[1][0], &copy_of_other(&checkout)] {
+        assert!(text.contains("1 (#1): use spaces"), "{text}");
+        assert!(text.contains("proposed a change to note 1"), "{text}");
+    }
 }

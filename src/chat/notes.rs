@@ -310,6 +310,8 @@ pub(super) struct Notes {
     /// The messages that said again what a note says, by their numbers, each
     /// with the number of that note: whether it stood then or not.
     again: Vec<(usize, usize)>,
+    /// An agent suggested changing a developer's note in this message.
+    proposed: Vec<(usize, usize)>,
 }
 
 impl Notes {
@@ -343,11 +345,31 @@ impl Notes {
     /// the message `number`, which the agent called `by` wrote, or the person.
     pub(super) fn heed(&mut self, row: &Value, number: usize, by: Option<&str>) {
         if let Some(new) = row.get("note").and_then(|new| Kept::deserialize(new).ok()) {
+            // Explicit pins and notes have no labelled message to carry this warning.
+            if let Some(old) = self.aside_as_another(new.about, &new.text) {
+                self.again.push((number, old.id));
+            }
             self.add(new, number, None);
         }
         let kept = row.get("kept").and_then(Value::as_array);
         // A record of before holds a long line shortened: its message has it.
         let mut said = row.get("text").and_then(Value::as_str).map(labelled);
+        // Reassert the developer's decision even when the only news is
+        // a suggestion to change it. This also covers older records.
+        if by.is_some() {
+            for line in said.iter().flatten() {
+                if let Some(note) = line.note.and_then(|id| self.get(id))
+                    && note.stands()
+                    && note.by.is_none()
+                    && note.about == line.about
+                    && line.about != About::Objective
+                    && !alike(&note.text, &line.text)
+                {
+                    self.proposed.push((number, note.id));
+                    self.changed = number;
+                }
+            }
+        }
         for new in kept.into_iter().flatten() {
             if let Ok(mut new) = Kept::deserialize(new) {
                 if let Some(whole) = said.as_mut().and_then(|said| whole_of(&new, said)) {
@@ -495,6 +517,13 @@ impl Notes {
         kept.chain(again.map(|note| (note, self.in_place_of(note), true)))
     }
 
+    pub(super) fn proposals(&self, number: usize) -> impl Iterator<Item = &Note> {
+        self.proposed
+            .iter()
+            .filter(move |(said, _)| *said == number)
+            .filter_map(|(_, id)| self.get(*id))
+    }
+
     /// The last note of another kind than `about` that said `text` and was
     /// put aside, where none of its kind says that now.
     pub(super) fn aside_as_another(&self, about: About, text: &str) -> Option<&Note> {
@@ -531,7 +560,27 @@ impl Notes {
             if !person && about == About::Objective {
                 continue;
             }
+            // A list copied from the hand-over already has note and message numbers.
+            if note.is_none()
+                && let Some(old) = self.copied(about, &text)
+            {
+                if old.put_aside() {
+                    found.says_again(old);
+                } else if old.stands() {
+                    found.said_again(old, person);
+                }
+                continue;
+            }
             let named = note.and_then(|id| self.get(id));
+            if let Some(old) = named
+                && !old.stands()
+                && (old.about == about || about == About::Done)
+            {
+                if old.put_aside() {
+                    found.says_again(old);
+                }
+                continue;
+            }
             let named = named.filter(|note| note.stands());
             if let Some(note) = named {
                 if about == About::Done {
@@ -596,6 +645,15 @@ impl Notes {
             }
         }
         found
+    }
+
+    fn copied(&self, about: About, text: &str) -> Option<&Note> {
+        let (label, body) = text.split_once("): ")?;
+        let (id, source) = label.rsplit_once(" (#")?;
+        let id = id.split_once(", said by ").map_or(id, |(id, _)| id);
+        let note = self.get(id.parse().ok()?)?;
+        let source = source.split(',').next()?.parse::<usize>().ok()?;
+        (note.about == about && note.source() == source && alike(&note.text, body)).then_some(note)
     }
 }
 
@@ -682,23 +740,47 @@ pub(super) fn marked(id: usize, deed: Deed, by: Option<usize>) -> Value {
 /// their words and the marks a sentence or a quote puts around one. ⚠ A sign
 /// that is part of a word is part of what is said: C# is not C++.
 fn alike(one: &str, other: &str) -> bool {
-    let (opens, closes) = (
-        ['(', '[', '"', '\'', '`', '“', '‘'],
-        [
+    fn word(text: &str) -> &str {
+        let opens = ['(', '[', '"', '\'', '`', '“', '‘'];
+        let closes = [
             '.', ',', ';', ':', '!', '?', ')', ']', '"', '\'', '`', '”', '’',
-        ],
-    );
+        ];
+        let bare = text.trim_start_matches(opens).trim_end_matches(closes);
+        if !bare.is_empty() {
+            return unmarked(bare);
+        }
+        // The value itself may be punctuation, as in `use ','` or `delimiter=";"`.
+        let quoted = text.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+        let value = quoted
+            .trim_start_matches(opens)
+            .trim_end_matches(['"', '\'', '`', '”', '’']);
+        if value.is_empty() { text } else { value }
+    }
     let bare = |text: &str| -> String {
         let text = text.to_lowercase();
-        let words = text.split_whitespace();
-        let words = words.map(|word| word.trim_start_matches(opens).trim_end_matches(closes));
-        let words: Vec<&str> = words
-            .map(unmarked)
-            .filter(|word| !word.is_empty())
-            .collect();
-        words.join(" ")
+        let mut result = String::new();
+        let mut words = text.split_whitespace().peekable();
+        while let Some(token) = words.next() {
+            if !result.is_empty()
+                && words.peek().is_none()
+                && token.chars().all(|c| matches!(c, '.' | '!' | '?'))
+            {
+                break;
+            }
+            if !result.is_empty() {
+                result.push(' ');
+            }
+            if let Some((key, value)) = token.split_once('=') {
+                result.push_str(word(key));
+                result.push('=');
+                result.push_str(word(value));
+            } else {
+                result.push_str(word(token));
+            }
+        }
+        result
     };
-    !one.is_empty() && (one == other || (bare(one) == bare(other) && !bare(one).is_empty()))
+    !one.is_empty() && (one == other || (!one.trim().is_empty() && bare(one) == bare(other)))
 }
 
 /// `text` without the marks that set all of it in bold or the like: a pair of
@@ -950,6 +1032,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_delimiter_is_part_of_the_decision() {
+        assert!(!alike("delimiter=','", "delimiter=';'"));
+        assert!(alike("delimiter=','", "delimiter=\",\""));
+        assert!(alike("use ','", "use \",\"."));
+        assert!(!alike("use ,", "use ;"));
+        assert!(alike("use tabs", "use tabs !"));
+        assert!(!alike("use '.'", "use '?'"));
+        assert!(!alike("delimiter=!", "delimiter=?"));
+    }
+
     /// ⚠ What was said before is found by what it is and by all it says, its
     /// signs too: a to-do does not pass for a decision, nor C# for C++.
     #[test]
@@ -1116,6 +1209,14 @@ mod tests {
             "text": "id, name, amount", "from": 3, "replaces": 1 } });
         notes.heed(&corrected, 4, None);
         assert_eq!(notes.get(1).unwrap().standing, Standing::Replaced(3));
+        let stale = notes.found("Decision 1: id, title", false);
+        assert_eq!((stale.kept, stale.again), (vec![], vec![1]));
+        let copied = notes.found("To do:\n- 2, said by Fake (#2): write the tests", false);
+        assert_eq!((copied.kept, copied.echoed), (vec![], vec![2]));
+        let copied = notes.found("Decisions:\n- 3 (#3): id, name, amount", false);
+        assert_eq!((copied.kept, copied.echoed), (vec![], vec![3]));
+        let different = notes.found("To do:\n- 2 (#7): write the tests", false);
+        assert_eq!(different.kept.len(), 1);
         let before: Vec<usize> = notes
             .before(&notes.all()[2])
             .iter()
