@@ -120,7 +120,7 @@ In the line-by-line chat, Telmoni's questions and notes are bold, and so is the 
 | `@codex MESSAGE` | Send a message to another agent, which works from then on. |
 | `/brief codex` | Show what that agent would be sent to catch up. |
 | `/thread`, `/thread 4` | List the chat's messages by number, or show one whole. |
-| `/note`, `/note decision: TEXT` | List what the chat keeps for whoever works next, or keep something. |
+| `/note`, `/note all`, `/note decision: TEXT` | List current notes and recent history, include all older notes, or keep something. |
 | `/pin 4`, `/unpin 4` | Have every agent told that message whole, up to 16,000 characters, or stop that. |
 | `/exclude 4 @codex`, `/include 4 @codex` | Keep a message from an agent, or let it have it again. |
 | `/reviewer @codex MESSAGE` | Require the agent's configured provider mode for a review. |
@@ -179,9 +179,26 @@ Only you can set the objective. A new objective replaces the previous one. You c
 
 Each note has a number. Use `/note 3: TEXT` to correct the third note and `/note 3 drop` to retire it. Giving the same decision a different explicit reason records your revision and preserves the previous wording in history.
 
-Use `/note question: TEXT` or `/note todo: TEXT` for open work. `/note 3 done` marks an objective, a question or a to-do complete. Use `/note 3 done (#5)` to link the edit if an agent reports completion in a later turn. Otherwise the note points to the completion report or your mark. If the work is undone and an agent completes it again, the new report becomes the link.
+### Track work and open questions
 
-A note points to the last message, or to the one you name at its end in brackets, as in `(#2)`. Only that form names a message, so `issue #12` stays part of the note. If the message is an agent's answer, the note says how many files that answer changed, each file counted once. `/thread 2` shows the message as it was said, then those files. The count stays the same after `/undo`. If you undo some or all of the changes behind a completion, the note and the hand-over say how much was undone and flag the work for another check. A redo updates that warning.
+Use `/note` to see open questions, remaining tasks and completed work. It also lists the ten most recent completions, answers, corrections and removals. Use `/note all` for the full history. Each item has a note number and a link to its source. For example, `3. Test the export (#5)` is note 3. Use `/thread 5` to read the message it came from and see which files changed.
+
+```text
+/note question: Which encoding does the importer expect?
+/note todo: Test the export
+/note done: Read the schema
+Check the importer's encoding and test the export.
+/note 1 answered
+/note 2 done
+```
+
+In a message, use `Open question:`, `Task:`, `To do:` or `Done:`. A list can go under `Open questions:`, `Remaining tasks:` or `Completed work:`. Markdown checklists work on their own too. An unchecked box (`- [ ]`) opens a task and a checked one (`- [x]`) reports it done. A completion that repeats a task's wording matches that task. Use `Done 3:` or `Answered 3:` to refer to note 3 by number. `Task 3:` doesn't refer to a note. Agents often number their own lists that way, so Telmoni reads that line as ordinary text.
+
+An agent can report that your task is done or your question answered. It stays open until you confirm with `/note 3 done` or `/note 3 answered`. The note keeps its original source and links to the agent's report or your mark. If the work was done in a different turn, `/note 3 done (#5)` links it to message 5, even after the task closed.
+
+A note made with `/note` points to the last message, or to the one you name at its end in brackets, as in `(#2)`. Only that form names a message, so `issue #12` stays part of the note. If the message is an agent's answer, the note says how many files that answer changed, each file counted once. The count stays the same after `/undo`. If you undo some or all of the changes behind a completion, the note and the hand-over say how much was undone and flag the work for another check. A redo updates that warning. A new completion report takes over the link when its turn changes every file still undone from the old one.
+
+### Share notes with other agents
 
 Agents are told what stands, which message it came from, what a correction replaced, and what was done and by which message, so an old decision doesn't come back. When you exclude a correction, an agent that saw the old note learns that it no longer stands without seeing the replacement. If the message that did the work is excluded for an agent, that agent is told the note is done without the message. A hand-over names the last three corrections of a note and the last ten notes that are done or no longer stand. The copy of the chat that an agent can read has all of them. An objective you marked done or dropped is no longer told as the task.
 
@@ -189,7 +206,7 @@ If you type a decision again after correcting it, Telmoni keeps nothing and name
 
 `/pin 4` puts message 4 in the pinned section of the hand-over. For messages longer than 16,000 characters, the agent can read the rest in its copy of the chat. `/pin TEXT` keeps an instruction. `/note 3: TEXT` corrects a pin like any note, and the message isn't pinned again beside the correction until you drop that. A pinned message is told with a warning if a decision in it no longer stands. If you let an agent see a pinned message again with `/include`, its next hand-over includes the pin again. `/unpin 4` takes the pin off message 4. If message 4 isn't pinned, it takes off the pinned instruction with note number 4. If both exist, the message's pin goes and Telmoni names the instruction that stays. `/unpin #4` always means the message.
 
-Agents can propose constraints, decisions and rejected approaches with the same labels. Telmoni also recognizes `Open question:`, `To do:` and `Done:`. It keeps up to 12 labelled items per message. A hand-over shows the beginning and end of agent notes longer than 500 characters. The agent’s copy of the chat keeps the full text.
+Agents can propose constraints, decisions and rejected approaches with the same labels. Telmoni keeps up to 12 labelled items per message, including checklists and messages that arrive after a turn ends. A hand-over shows the beginning and end of agent notes longer than 500 characters. The agent’s copy of the chat keeps the full text.
 
 Use `/note 3 keep` or repeat the proposal yourself to confirm it. An agent’s suggested change to your note stays a proposal until you accept it. A corrected decision stays retired when an agent repeats it with a different reason or quotes a shortened hand-over. If an agent reports `Done 3:`, your note stays open until you mark it complete.
 

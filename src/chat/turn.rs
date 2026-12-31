@@ -339,7 +339,6 @@ impl Chat<'_> {
         // are counted from that snapshot.
         let seen = self.files.quiet();
         let row = json!({ "by": "developer", "to": id, "text": delivery.message });
-        let (row, kept) = self.with_kept(row, &delivery.message, true);
         let row = with(row, "snapshot", seen);
         let row = with(row, "notes", self.files.noted(seen));
         let row = with(row, "began", seen.map(|_| millis()));
@@ -353,6 +352,7 @@ impl Chat<'_> {
             to: title,
             text: delivery.message,
         };
+        let (row, kept) = self.with_kept(row, entry.text(), &entry);
         // ⚠ Sent once more, it is kept from whom it was: that is written first,
         // so that nothing cut short leaves it open to them.
         let as_before = delivery
@@ -845,18 +845,16 @@ impl Chat<'_> {
                 .collect::<Vec<_>>()
         });
         let row = with(row, "unsaid", others);
-        let (row, kept) = self.with_kept(row, &said, false);
+        let entry = Entry::Agent {
+            by: signed,
+            text: told(&said, stopped.as_deref()),
+            silent: said.trim().is_empty(),
+            files,
+            unsaid,
+        };
+        let (row, kept) = self.with_kept(row, &said, &entry);
         let changed = self.files.heed(&row);
-        self.record.push(
-            Entry::Agent {
-                by: signed.clone(),
-                text: told(&said, stopped.as_deref()),
-                silent: said.trim().is_empty(),
-                files,
-                unsaid,
-            },
-            row,
-        );
+        self.record.push(entry, row);
         (changed.then(|| self.last_changed()).flatten(), kept)
     }
 

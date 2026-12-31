@@ -2126,6 +2126,80 @@ fn what_stands_and_why_reaches_other_agents_once_the_chat_is_opened_again() {
     }
 }
 
+#[test]
+fn reopening_a_chat_keeps_work_linked_to_its_plan_and_its_completion() {
+    use support::{opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let kept = |name: &str| sandbox.root.join(format!("to-{name}"));
+    let path = added_agent(&sandbox, &hello_agent());
+    let plan = "- [x] read the schema\n- [ ] add an export\n\
+                Open questions:\n- Which encoding?\n- Which delimiter?\n\
+                Remaining tasks:\n- document the export";
+    let report = "Answered 3: UTF-8\n- [x] add an export";
+    for (id, name, answers) in [
+        ("one", "One", vec![plan, report]),
+        ("two", "Two", vec!["Heard."]),
+    ] {
+        let steps = answering(
+            &kept(id),
+            opening_as(name, serde_json::Value::Null),
+            &answers,
+        );
+        another_agent(&sandbox, &path, id, &steps);
+    }
+    let first = typed(
+        &sandbox,
+        &["chat", "--agent", "one"],
+        &path,
+        b"plan it\n/note 3 keep\nimplement it\n/note\n/note 3 answered\n",
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+    assert!(
+        stdout(&first).contains("Which encoding? (#2) (answered, says One in #5)"),
+        "{}",
+        stdout(&first)
+    );
+
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    let id = listed
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap();
+    let reopened = typed(
+        &sandbox,
+        &["resume", id, "--agent", "two"],
+        &path,
+        b"/note all\n/thread 5\ncheck what remains\nyes\n",
+    );
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    let shown = stdout(&reopened);
+    for line in [
+        "Open questions\n  4. Which delimiter? (#2)",
+        "To do\n  5. document the export (#2)",
+        "Done\n  1. read the schema (#2)",
+        "3. Which encoding? (#2) [answered by #5]",
+        "#5, One:\n  | Answered 3: UTF-8",
+    ] {
+        assert!(shown.contains(line), "{line}\n{shown}");
+    }
+    let sent = prompts(&kept("two"));
+    let copy = sandbox.telmoni_dir().join(format!("shared/two/{id}.md"));
+    for text in [&sent[0][0], &std::fs::read_to_string(copy).unwrap()] {
+        for item in [
+            "Open questions:\n- 4, said by One (#2): Which delimiter?",
+            "To do:\n- 5, said by One (#2): document the export",
+            "Done:\n- 1, said by One (#2): read the schema",
+            "2, said by One (#2): add an export [done by #5]",
+            "3 (#2): Which encoding? [answered by #5]",
+        ] {
+            assert_eq!(text.matches(item).count(), 1, "{item}\n{text}");
+        }
+    }
+}
+
 // One that a later version keeps in a way this one does not know is neither
 // opened nor deleted, and says why: this one would misread it.
 #[test]

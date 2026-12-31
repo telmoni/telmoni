@@ -249,7 +249,10 @@ fn what_an_agent_says_once_its_turn_is_over_is_kept_and_told_to_the_next() {
         steps.extend([says("a1", "On it.\n"), over(v2, 3, "end_turn")]);
         steps.extend([
             shell("/bin/sleep 0.8"),
-            says("a2", "The answer is 42.\n"),
+            says(
+                "a2",
+                "Open question: which units?\n- [ ] document them\nThe answer is 42.\n",
+            ),
             Step::UntilInputCloses,
         ]);
         let other = keeping(&kept, opening_as("Other", serde_json::Value::Null), 1);
@@ -268,6 +271,12 @@ fn what_an_agent_says_once_its_turn_is_over_is_kept_and_told_to_the_next() {
         told.held.as_ref().unwrap_or_else(|_| panic!("{}", all()));
         let late = "said this after its turn had ended:";
         assert_eq!(caught_up.matches(late).count(), 1, "{}", all());
+        for note in [
+            "Open questions:\n- 1, said by Fake (#3): which units?",
+            "To do:\n- 2, said by Fake (#3): document them",
+        ] {
+            assert!(caught_up.contains(note), "{note}\n{}", all());
+        }
         assert_eq!(
             caught_up.matches("The answer is 42.").count(),
             1,
@@ -324,7 +333,7 @@ fn what_an_agent_says_between_the_turns_of_another_is_shown_before_that_is_told_
             then("> ", || {
                 std::fs::write(&now, "").unwrap();
                 told_by_now(&said);
-                vec![line("/other and now")]
+                vec![line("/note task: check the answer"), line("/other and now")]
             }),
             typing("yes or no? ", "yes"),
             ends(),
@@ -346,4 +355,8 @@ fn what_an_agent_says_between_the_turns_of_another_is_shown_before_that_is_told_
     };
     assert_eq!(last[1], "and now");
     assert!(last[0].contains("The answer is 42."), "{last:?}");
+    assert!(
+        last[0].contains("To do:\n- 1 (#5): check the answer"),
+        "{last:?}"
+    );
 }

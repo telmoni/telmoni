@@ -72,11 +72,14 @@ impl About {
                 "to-do",
                 "todo",
                 "todos",
+                "task",
+                "tasks",
                 "next step",
                 "next steps",
                 "still to do",
                 "remaining",
                 "remaining work",
+                "remaining task",
                 "remaining tasks",
             ],
             Self::Done => &["done", "completed", "completed work"],
@@ -89,16 +92,6 @@ impl About {
         Self::ALL
             .into_iter()
             .find(|about| about.called().contains(&&*label))
-    }
-
-    /// The same of a `label` that may end in the number of a note there is.
-    fn numbered(label: &str) -> Option<(Self, Option<usize>)> {
-        let bare = label.trim_end_matches(|c: char| c.is_ascii_digit());
-        let number = label
-            .get(bare.len()..)
-            .and_then(|digits| digits.parse().ok());
-        let bare = bare.trim_end().trim_end_matches('#');
-        Some((Self::named(bare)?, number))
     }
 
     /// What it is, as a list heads it.
@@ -156,6 +149,8 @@ pub(super) struct Note {
     pub(super) from: Option<usize>,
     /// The number of the message by which it is kept.
     pub(super) kept: usize,
+    /// When the current standing began. A mark can cite a much older edit.
+    pub(super) since: usize,
     /// The agent whose word it is, by its name: none where it is the
     /// person's, or they made it theirs.
     pub(super) by: Option<String>,
@@ -180,6 +175,10 @@ impl Note {
             About::Question => "answered",
             _ => "done",
         }
+    }
+
+    pub(super) fn can_finish(&self) -> bool {
+        matches!(self.about, About::Objective | About::Question | About::Todo)
     }
 
     /// What it says, with any reasons it gives.
@@ -249,6 +248,7 @@ pub(super) enum Deed {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Asks<'l> {
     List,
+    All,
     /// To keep something new.
     New(About, &'l str),
     /// To put something in the place of a note.
@@ -263,6 +263,9 @@ impl<'l> Asks<'l> {
     pub(super) fn read(line: &'l str) -> Self {
         if line.is_empty() {
             return Self::List;
+        }
+        if line == "all" {
+            return Self::All;
         }
         let digits = line.bytes().take_while(u8::is_ascii_digit).count();
         let (number, rest) = line.split_at_checked(digits).unwrap_or_default();
@@ -339,7 +342,7 @@ pub(super) enum Said<'n> {
     /// anything does.
     Aside(&'n Note, Option<&'n Note>),
     /// By one that is done, or answered.
-    Over,
+    Over(&'n Note),
 }
 
 /// All that the chat keeps, by when it came to.
@@ -476,6 +479,7 @@ impl Notes {
                 why: None,
                 from: None,
                 kept: number,
+                since: number,
                 by: None,
                 standing: Standing::Dropped,
                 claimed: None,
@@ -491,6 +495,7 @@ impl Notes {
         for note in &mut self.all {
             if Some(note.id) == replaced && note.stands() {
                 note.standing = Standing::Replaced(new.id);
+                note.since = number;
             }
         }
         // Older records kept the hand-over's inline reason as part of the text.
@@ -507,6 +512,7 @@ impl Notes {
             why: new.why,
             from: new.from.or(by.map(|_| number)),
             kept: number,
+            since: number,
             by: by.map(str::to_owned),
             standing: Standing::Stands,
             claimed: None,
@@ -532,7 +538,7 @@ impl Notes {
         };
         match note.standing {
             Standing::Stands => Said::Stands(note),
-            Standing::Settled(_) => Said::Over,
+            Standing::Settled(_) => Said::Over(note),
             Standing::Replaced(_) | Standing::Dropped => Said::Aside(note, self.in_place_of(note)),
         }
     }
@@ -600,6 +606,9 @@ impl Notes {
             Deed::Drop => note.standing = Standing::Dropped,
             Deed::Keep => note.by = None,
         }
+        if deed != Deed::Keep {
+            note.since = number;
+        }
         self.changed = number;
     }
 
@@ -610,10 +619,22 @@ impl Notes {
     /// that it is done, nor puts anything in its place: the numbers of those
     /// are told.
     pub(super) fn found(&self, said: &str, person: bool) -> Found {
+        self.reported(said, person, &|_| false)
+    }
+
+    /// Keep the original evidence across repeats unless this turn reworked
+    /// what was undone from that message.
+    pub(super) fn reported(
+        &self,
+        said: &str,
+        person: bool,
+        reworked: &dyn Fn(usize) -> bool,
+    ) -> Found {
         let mut found = Found::default();
         for line in labelled(said) {
             let Labelled {
                 about,
+                answer,
                 note,
                 text,
                 why,
@@ -635,9 +656,23 @@ impl Notes {
                 continue;
             }
             let named = note.and_then(|id| self.get(id));
+            if about == About::Done && note.is_some() {
+                // A bad number must never resolve a different item by its wording.
+                if let Some(old) = named
+                    && old.can_finish()
+                    && (!answer || old.about == About::Question)
+                {
+                    if old.put_aside() {
+                        found.says_again(old);
+                    } else {
+                        found.over(old, person, reworked);
+                    }
+                }
+                continue;
+            }
             if let Some(old) = named
                 && !old.stands()
-                && (old.about == about || about == About::Done)
+                && old.about == about
             {
                 if old.put_aside() {
                     found.says_again(old);
@@ -646,13 +681,6 @@ impl Notes {
             }
             let named = named.filter(|note| note.stands());
             if let Some(note) = named {
-                if about == About::Done {
-                    let ends = [About::Objective, About::Question, About::Todo];
-                    if ends.contains(&note.about) {
-                        found.over(note, person);
-                    }
-                    continue;
-                }
                 if note.about == about && alike(&note.text, &text) && !note.new_reason(reason) {
                     found.said_again(note, person);
                     continue;
@@ -665,16 +693,21 @@ impl Notes {
                     continue;
                 }
             }
-            // Done of a note that is over says nothing new.
-            if text.is_empty() {
-                continue;
-            }
-            // Done says of a to-do that it is, whatever else says the same.
-            if about == About::Done
-                && let Said::Stands(todo) = self.said(About::Todo, &text)
-            {
-                found.over(todo, person);
-                continue;
+            if about == About::Done {
+                // A checklist can introduce and finish a task in one reply.
+                let kind = if answer { About::Question } else { About::Todo };
+                if let Some(item) = found
+                    .kept
+                    .iter()
+                    .find(|one| one.about == kind && alike(&one.text, &text))
+                {
+                    found.settle(item.id);
+                    continue;
+                }
+                if let Said::Stands(item) | Said::Over(item) = self.said(kind, &text) {
+                    found.over(item, person, reworked);
+                    continue;
+                }
             }
             let mut replaces = named.filter(|note| note.about == about);
             match self.said(about, &text) {
@@ -686,6 +719,10 @@ impl Notes {
                         && replaces.is_none_or(|named| named.id == old.id) =>
                 {
                     replaces = Some(old);
+                }
+                Said::Stands(note) if about == About::Done && reworked(note.source()) => {
+                    found.settle(note.id);
+                    continue;
                 }
                 Said::Stands(note) => {
                     found.said_again(note, person);
@@ -699,8 +736,12 @@ impl Notes {
                     continue;
                 }
                 // What an agent says is done stays so until the person says.
-                Said::Over if !person => continue,
-                Said::Never | Said::Aside(..) | Said::Over => {}
+                Said::Over(note) if about == About::Done => {
+                    found.over(note, person, reworked);
+                    continue;
+                }
+                Said::Over(_) if !person => continue,
+                Said::Never | Said::Aside(..) | Said::Over(_) => {}
             }
             if let Some(kept) = found
                 .kept
@@ -734,10 +775,23 @@ impl Notes {
         let id = id.split_once(", said by ").map_or(id, |(id, _)| id);
         let note = self.get(id.parse().ok()?)?;
         let source = source.split(',').next()?.parse::<usize>().ok()?;
-        (note.about == about
-            && note.source() == source
-            && (alike(&note.text, body) || body == note.as_told(false)))
-        .then_some(note)
+        if note.about != about || note.source() != source {
+            return None;
+        }
+        // A copied line can include the status Telmoni appended to the text.
+        let matches = |said: &str| {
+            body.strip_prefix(said).is_some_and(|rest| {
+                rest.is_empty()
+                    || note.claim().is_some_and(|(_, claim)| {
+                        rest.starts_with(&format!(" ({claim}")) && rest.ends_with(')')
+                    })
+                    || about == About::Done
+                        && rest.starts_with("; ")
+                        && rest.ends_with("file changes undone, check the work")
+            })
+        };
+        (alike(&note.text, body) || matches(&note.whole()) || matches(&note.as_told(false)))
+            .then_some(note)
     }
 }
 
@@ -765,16 +819,25 @@ pub(super) struct Found {
 }
 
 impl Found {
+    fn settle(&mut self, id: usize) {
+        if !self.settled.contains(&id) {
+            self.settled.push(id);
+        }
+    }
+
     /// Takes in that the message says `note` is done: an agent's word, where it
     /// is not the `person`'s, for what those keep.
-    fn over(&mut self, note: &Note, person: bool) {
-        let all = if person || note.by.is_some() {
-            &mut self.settled
-        } else {
-            &mut self.claimed
-        };
-        if !all.contains(&note.id) {
-            all.push(note.id);
+    fn over(&mut self, note: &Note, person: bool, reworked: &dyn Fn(usize) -> bool) {
+        if let Standing::Settled(by) = note.standing {
+            if reworked(by) {
+                self.settle(note.id);
+            }
+        } else if person || note.by.is_some() {
+            self.settle(note.id);
+        } else if !self.claimed.contains(&note.id)
+            && note.claimed.as_ref().is_none_or(|(by, _)| reworked(*by))
+        {
+            self.claimed.push(note.id);
         }
     }
 
@@ -946,7 +1009,7 @@ struct Bare<'l> {
     text: &'l str,
     /// Whether it is one of a list, and ticked off there.
     item: bool,
-    ticked: bool,
+    checked: Option<bool>,
     heading: bool,
 }
 
@@ -959,7 +1022,7 @@ impl<'l> Bare<'l> {
             return Self {
                 text,
                 item: false,
-                ticked: false,
+                checked: None,
                 heading: true,
             };
         }
@@ -973,18 +1036,19 @@ impl<'l> Bare<'l> {
             return Self {
                 text: line,
                 item: false,
-                ticked: false,
+                checked: None,
                 heading: false,
             };
         };
-        let ticked = ["[x]", "[X]"]
-            .iter()
-            .find_map(|tick| rest.strip_prefix(tick));
-        let text = ticked.or_else(|| rest.strip_prefix("[ ]")).unwrap_or(rest);
+        let checkbox = ["[x]", "[X]", "[ ]"].iter().find_map(|tick| {
+            let text = rest.strip_prefix(tick)?;
+            text.starts_with(char::is_whitespace)
+                .then_some((*tick != "[ ]", text))
+        });
         Self {
-            text: text.trim(),
+            text: checkbox.map_or(rest, |(_, text)| text).trim(),
             item: true,
-            ticked: ticked.is_some(),
+            checked: checkbox.map(|(checked, _)| checked),
             heading: false,
         }
     }
@@ -992,16 +1056,37 @@ impl<'l> Bare<'l> {
 
 /// What a line says it is, of which note, if any, and what it says of that:
 /// nothing where it is only the heading of what follows.
-fn label<'l>(line: &Bare<'l>) -> Option<(About, Option<usize>, &'l str)> {
+fn label<'l>(line: &Bare<'l>) -> Option<(About, Option<usize>, &'l str, bool)> {
     let text = line.text;
-    if let Some((label, said)) = colon(text)
-        && let Some((about, note)) = About::numbered(label)
-    {
-        return Some((about, note, said));
+    if let Some((label, said)) = colon(text) {
+        let bare = label.trim_end_matches(|c: char| c.is_ascii_digit());
+        let digits = label.get(bare.len()..)?;
+        let number = if digits.is_empty() {
+            None
+        } else {
+            Some(digits.parse().ok()?)
+        };
+        let bare = bare.trim_end().trim_end_matches('#').trim_end();
+        if number.is_some() && bare.eq_ignore_ascii_case("answered") {
+            return Some((About::Done, number, said, true));
+        }
+        if let Some(about) = About::named(bare)
+            && !(number.is_some() && counted(bare))
+        {
+            return Some((about, number, said, false));
+        }
     }
     let bold = text.starts_with("**") && text.ends_with("**");
     let alone = (line.heading || bold).then(|| text.trim_matches(MARKS).trim_end_matches(':'));
-    Some((About::named(alone?)?, None, ""))
+    Some((About::named(alone?)?, None, "", false))
+}
+
+/// Whether a number behind `label` counts off the writer's own list, as in
+/// "Task 2:". ⚠ Read as the number of a note, a report on each task would
+/// take the place of the tasks themselves.
+fn counted(label: &str) -> bool {
+    let label = label.trim().to_lowercase();
+    matches!(label.rsplit(' ').next(), Some("task" | "tasks"))
 }
 
 /// The marks that can set a label apart.
@@ -1063,6 +1148,8 @@ pub(super) fn both_ends(text: &str) -> String {
 /// A line of a message that says itself what it is.
 struct Labelled {
     about: About,
+    /// `Answered N:` can only resolve a question.
+    answer: bool,
     /// The number of the note it is about, where it gives one.
     note: Option<usize>,
     text: String,
@@ -1136,8 +1223,8 @@ fn labelled(said: &str) -> Vec<Labelled> {
             continue;
         }
         (says_why, below) = (false, true);
-        let (about, note, text) = match (labelled, under) {
-            (Some((about, None, "")), _) => {
+        let (about, note, text, answer) = match (labelled, under) {
+            (Some((about, None, "", _)), _) => {
                 under = Some(about);
                 continue;
             }
@@ -1145,14 +1232,19 @@ fn labelled(said: &str) -> Vec<Labelled> {
                 under = None;
                 labelled
             }
-            (None, Some(about)) if bare.item => {
-                let about = if bare.ticked { About::Done } else { about };
-                (about, None, bare.text)
-            }
+            (None, Some(about)) if bare.item => (about, None, bare.text, false),
+            (None, None) if bare.checked.is_some() => (About::Todo, None, bare.text, false),
             (None, _) => {
                 under = None;
                 continue;
             }
+        };
+        // A checkbox carries its own status even under a heading such as "Done".
+        let (about, answer) = match (bare.checked, about) {
+            (Some(true), About::Todo) => (About::Done, false),
+            (Some(true), About::Question) => (About::Done, true),
+            (Some(false), About::Done) if note.is_none() => (About::Todo, false),
+            _ => (about, answer),
         };
         let (text, why) = explained(about, text.trim());
         // One that says it is done need say no more.
@@ -1164,6 +1256,7 @@ fn labelled(said: &str) -> Vec<Labelled> {
             }
             found.push(Labelled {
                 about,
+                answer,
                 note,
                 text: text.to_owned(),
                 why: why.map(str::to_owned),
@@ -1408,6 +1501,103 @@ mod tests {
         let why = "since the import would break on them";
         let rejects = format!("Rejected: {}{why}", "tabs between the columns, ".repeat(16));
         assert!(labelled(&rejects)[0].text.ends_with(why));
+    }
+
+    #[test]
+    fn a_checklist_tracks_work_without_a_heading_and_ignores_examples() {
+        let said = "- [X] lint the code\n- [ ] run tests\n* [x] Run tests.\n\
+                    - [x](https://example.org)\n- ordinary bullet\n\
+                    > - [ ] quoted\n~~~text\n- [x] example\n~~~\n\
+                    ## Remaining tasks\n- sign off\n\
+                    ## Open questions\n- Which release?\n\
+                    Completed work: tested on Linux\n\
+                    ## Completed work\n- [ ] publish it\n- [x] Task: package it";
+        for person in [true, false] {
+            let mut notes = Notes::default();
+            let found = notes.found(said, person);
+            assert_eq!(found.settled, [2]);
+            let row = json!({"text": said, "kept": found.kept, "settled": found.settled});
+            notes.heed(&row, 7, (!person).then_some("Fake"));
+            assert!(notes.all().iter().all(|note| note.source() == 7));
+            let work: Vec<_> = notes
+                .all()
+                .iter()
+                .map(|note| (note.about, note.text.as_str(), note.standing))
+                .collect();
+            use Standing::{Settled, Stands};
+            assert_eq!(
+                work,
+                [
+                    (About::Done, "lint the code", Stands),
+                    (About::Todo, "run tests", Settled(7)),
+                    (About::Todo, "sign off", Stands),
+                    (About::Question, "Which release?", Stands),
+                    (About::Done, "tested on Linux", Stands),
+                    (About::Todo, "publish it", Stands),
+                    (About::Done, "package it", Stands),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_names_a_question_and_a_bad_number_closes_nothing() {
+        let mut notes = Notes::default();
+        let plan = notes.found("Task: export\nOpen question: which format?", true);
+        notes.heed(&json!({"kept": plan.kept}), 5, None);
+        let wrong = notes.found("Answered 1: CSV\nDone 99: export\nAnswered #77: XML", false);
+        assert_eq!(wrong, Found::default());
+        let report = notes.found("**Answered #2:** CSV\nDone: export", false);
+        assert_eq!(report.claimed, [2, 1]);
+        let checked = notes.found("Open questions:\n- [x] which format?", false);
+        assert_eq!(checked.claimed, [2]);
+        notes.heed(&json!({"claimed": report.claimed}), 7, Some("Fake"));
+        let copy = notes.found(
+            "Open questions:\n- 2 (#5): which format? (answered, says Fake in #7)\n\
+                                To do:\n- 1 (#5): export (done, says Fake in #7)",
+            false,
+        );
+        assert_eq!(copy.echoed, [2, 1]);
+        assert!(copy.kept.is_empty());
+        let confirmed = notes.found("Answered 2: CSV", true);
+        assert_eq!(confirmed.settled, [2]);
+    }
+
+    /// "Task 2:" counts off a list of the writer's own and names no note,
+    /// whoever keeps the note with that number. Only a to-do's own label does.
+    #[test]
+    fn a_numbered_task_counts_a_list_and_names_no_note() {
+        let mut notes = Notes::default();
+        let plan = notes.found("- [ ] write the exporter\n- [ ] test it", false);
+        notes.heed(&json!({"kept": plan.kept}), 2, Some("Fake"));
+        let mine = notes.found("To do: update the docs", true);
+        notes.heed(&json!({"kept": mine.kept}), 3, None);
+        let status = "Task 1: done, the exporter is written\nTask #2: in progress\n\
+                      **Task 3:** not started\nTasks 1: cut the release\n\
+                      Remaining task 2: ship it";
+        for person in [true, false] {
+            assert_eq!(notes.found(status, person), Found::default());
+        }
+        // In a list it is part of what the item says. "To do 1:" still
+        // corrects note 1, and "Task:" keeps a new one.
+        let listed = "Remaining tasks:\n- Task 1: sign off\n- [x] Task 2: package it\n\
+                      To do 1: write the importer\nTask: cut the release";
+        let found = notes.found(listed, false);
+        let kept: Vec<_> = found
+            .kept
+            .iter()
+            .map(|kept| (kept.about, kept.text.as_str(), kept.replaces))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                (About::Todo, "Task 1: sign off", None),
+                (About::Done, "Task 2: package it", None),
+                (About::Todo, "write the importer", Some(1)),
+                (About::Todo, "cut the release", None),
+            ]
+        );
+        assert!(found.settled.is_empty() && found.claimed.is_empty() && found.proposed.is_empty());
     }
 
     /// Why something was decided is kept with it where a line below says so.

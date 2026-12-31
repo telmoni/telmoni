@@ -254,6 +254,7 @@ impl Record {
         let number = self.entries.len() + 1;
         let by = match &entry {
             Entry::Agent { by, .. } => Some(by.as_str()),
+            Entry::Told(told) if told.late => text(line, "signed"),
             _ => None,
         };
         self.notes.heed(line, number, by);
@@ -322,15 +323,12 @@ impl Record {
 impl Chat<'_> {
     /// `row`, of a message that says `said`, with what the chat is to keep of
     /// that; and what that is.
-    pub(super) fn with_kept(&self, row: Value, said: &str, person: bool) -> (Value, Found) {
-        let notes = &self.record.notes;
-        let mut found = notes.found(said, person);
-        // Preserve the original evidence across repeats, unless that work
-        // was undone and the agent reports completing the task again.
-        found.claimed.retain(|&id| {
-            let earlier = notes.get(id).and_then(|note| note.claimed.as_ref());
-            earlier.is_none_or(|(number, _)| self.undone_files(*number).0 > 0)
-        });
+    pub(super) fn with_kept(&self, row: Value, said: &str, entry: &Entry) -> (Value, Found) {
+        let person = matches!(entry, Entry::Developer { .. });
+        let found = self
+            .record
+            .notes
+            .reported(said, person, &|by| self.reworked(by, entry));
         let row = with(row, "kept", some(&found.kept));
         let row = with(row, "settled", some(&found.settled));
         let row = with(row, "confirmed", some(&found.confirmed));

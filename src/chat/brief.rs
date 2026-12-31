@@ -55,7 +55,8 @@ const PRIVATE: &str = "a private or Git-ignored file, not named here";
 const LABELS: &str = "Put a constraint, a decision, an approach you reject, an open question or a \
                       to-do on a line of its own that begins with `Constraint:`, `Decision:`, \
                       `Rejected:`, `Open question:` or `To do:`, with the reason in that line \
-                      or on a `Reason:` line below it. Mark finished work with `Done:`. The chat \
+                      or on a `Reason:` line below it. Mark finished work with `Done:`. Use \
+                      `Done 3:` for task 3 or `Answered 3:` for question 3. The chat \
                       keeps those lines for whoever works next. `Decision 3:` corrects \
                       the one with that number. Only the developer sets the objective.";
 
@@ -130,20 +131,24 @@ impl Chat<'_> {
             .into_iter()
             .map(|(index, entry)| (index + 1, entry))
             .collect();
-        // Even a private correction retires a decision this session knows.
-        // Send just the old number when there is no visible history to send.
+        // A private update can close an item this session knows. Give just
+        // the status when there is no visible history to send.
         let mut retired = String::new();
         if missed.is_empty() && record.notes.changed > seen.through {
             for note in record.notes.all() {
-                if let Standing::Replaced(by) = note.standing
-                    && seen.knows(note.kept - 1)
-                    && !record.withholds(note, id)
-                    && let Some(new) = record.notes.get(by)
-                    && new.kept > seen.through
-                    && record.withholds(new, id)
+                if note.since <= seen.through
+                    || !seen.knows(note.kept - 1)
+                    || !record.hides(note.since, id)
+                    || record.withholds(note, id)
                 {
-                    retired.push_str(&format!("\nNote {} no longer stands.\n", note.id));
+                    continue;
                 }
+                let status = match note.standing {
+                    Standing::Settled(_) => format!("is {}", note.done()),
+                    Standing::Replaced(_) | Standing::Dropped => "no longer stands".to_owned(),
+                    Standing::Stands => continue,
+                };
+                retired.push_str(&format!("\nNote {} {status}.\n", note.id));
             }
         }
         if missed.is_empty() && !uncertain && retired.is_empty() {
@@ -349,10 +354,14 @@ impl Chat<'_> {
         // that message is kept from this agent. Left out, the note would read
         // as open where it was first said.
         let over = all.iter().filter_map(|note| match note.standing {
-            Standing::Settled(by) => Some((*note, Some(by).filter(|by| !record.hides(*by, id)))),
+            Standing::Settled(by) => {
+                let visible = !record.hides(by, id) && !record.hides(note.since, id);
+                Some((*note, visible.then_some(by)))
+            }
             _ => None,
         });
-        let over: Vec<(&Note, Option<usize>)> = over.collect();
+        let mut over: Vec<(&Note, Option<usize>)> = over.collect();
+        over.sort_by_key(|(note, _)| note.since);
         if !over.is_empty() {
             text.push_str("Done or answered:\n");
         }
@@ -369,7 +378,8 @@ impl Chat<'_> {
         // ⚠ One whose place was taken by what is kept from this agent as well.
         let gone =
             |note: &&&Note| note.put_aside() && !note.is_message() && !replaced.contains(&note.id);
-        let gone: Vec<_> = all.iter().filter(gone).collect();
+        let mut gone: Vec<_> = all.iter().filter(gone).collect();
+        gone.sort_by_key(|note| note.since);
         if !gone.is_empty() {
             text.push_str("No longer standing, whatever is said of it below:\n");
         }
@@ -392,9 +402,14 @@ impl Chat<'_> {
     /// its path here, however often and by whatever name it was changed. ⚠ As
     /// the record has it: what was put back since was still changed by it.
     pub(super) fn changed_by(&self, number: usize) -> Vec<Changed> {
-        let Some(Entry::Agent { files, unsaid, .. }) =
-            self.record.entries.get(number.wrapping_sub(1))
-        else {
+        self.record
+            .entries
+            .get(number.wrapping_sub(1))
+            .map_or_else(Vec::new, |entry| self.changes_in(entry))
+    }
+
+    fn changes_in(&self, entry: &Entry) -> Vec<Changed> {
+        let Entry::Agent { files, unsaid, .. } = entry else {
             return Vec::new();
         };
         let cwd = self.place.cwd;
@@ -438,7 +453,9 @@ impl Chat<'_> {
     pub(super) fn done_by(&self, note: &Note, by: usize) -> String {
         let done = note.done();
         match self.record.entries.get(by.wrapping_sub(1)) {
-            Some(Entry::Told(_)) => format!("marked {done} in #{by}"),
+            Some(Entry::Told(told)) if !told.late && note.since == by => {
+                format!("marked {done} in #{by}")
+            }
             _ => format!("{done} by {}{}", self.came_from(by), self.undone_work(by)),
         }
     }
@@ -446,17 +463,33 @@ impl Chat<'_> {
     /// The completion is historical. Only the file changes can be undone,
     /// and a partial undo need not have touched this particular task.
     fn undone_work(&self, number: usize) -> String {
-        match self.undone_files(number) {
+        let (back, all) = self.undone_files(number);
+        match (back.len(), all) {
             (0, _) => String::new(),
             (n, all) if n == all => "; file changes undone, check the work".to_owned(),
             (n, all) => format!("; {n} of {all} file changes undone, check the work"),
         }
     }
 
-    pub(super) fn undone_files(&self, number: usize) -> (usize, usize) {
+    /// A repeated report is new evidence only if the turn changed every
+    /// file still undone from the original report.
+    pub(super) fn reworked(&self, number: usize, entry: &Entry) -> bool {
+        let (back, _) = self.undone_files(number);
+        if back.is_empty() {
+            return false;
+        }
+        let changed: BTreeSet<_> = self
+            .changes_in(entry)
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+        back.is_subset(&changed)
+    }
+
+    fn undone_files(&self, number: usize) -> (BTreeSet<PathBuf>, usize) {
         let files = self.changed_by(number);
         if files.is_empty() {
-            return (0, 0);
+            return (BTreeSet::new(), 0);
         }
         let turn = self
             .record
@@ -465,8 +498,9 @@ impl Chat<'_> {
             .take(number)
             .filter(|entry| matches!(entry, Entry::Developer { .. }))
             .count() as u64;
+        let all = files.len();
         let back = files
-            .iter()
+            .into_iter()
             .filter(|file| {
                 if file.said {
                     self.files.went_back(turn, &file.path)
@@ -474,13 +508,14 @@ impl Chat<'_> {
                     self.files.is_back(turn, &file.path)
                 }
             })
-            .count();
-        (back, files.len())
+            .map(|file| file.path)
+            .collect();
+        (back, all)
     }
 
     /// What remains of a completion reported by an agent, where visible.
     pub(super) fn progress(&self, note: &Note, id: Option<&str>) -> String {
-        if note.about == About::Done {
+        if note.about == About::Done && note.stands() {
             return self.undone_work(note.source());
         }
         if note.stands()

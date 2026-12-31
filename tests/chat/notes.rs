@@ -2723,6 +2723,209 @@ fn a_completion_can_link_the_edit_when_the_report_came_later() {
     }
 }
 
+#[test]
+fn a_later_report_can_be_linked_back_to_the_edit_even_after_the_task_closed() {
+    // Keep the live git status out of the handoff so only the edit could name the file.
+    let checkout = Checkout::plain();
+    let came = between(
+        &checkout,
+        vec![
+            vec![chunk("Completed work:\n- [ ] add a column")],
+            vec![edit("table.rs", None, "column\n"), chunk("SECRET-ONE")],
+            vec![chunk("- [x] Task: add a column\nDone: update the table")],
+        ],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "plan",
+            "implement",
+            "status",
+            "/note",
+            "/note 1 done (#99)",
+            "/note 1 done (#4)",
+            "/note 2 done (#4)",
+            "/note",
+            "/exclude 4 @other",
+            "/other check",
+            "yes",
+        ]),
+    );
+    assert!(
+        came.hints.contains("[done by #6]") && came.hints.contains("no message #99"),
+        "{}",
+        came.hints
+    );
+    assert_eq!(
+        came.hints.matches("[done by #4, 1 file changed]").count(),
+        2,
+        "{}",
+        came.hints
+    );
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        assert!(
+            text.contains("add a column [done]") && text.contains("update the table [done]"),
+            "{text}"
+        );
+        assert!(
+            free(text)
+                && !text.contains("table.rs")
+                && !text.contains("by #4")
+                && !text.contains("- #4 "),
+            "{text}"
+        );
+    }
+    let reopened = between(
+        &checkout,
+        vec![],
+        vec![],
+        in_turn(&["/include 4 @other", "/note 1 keep", "/note"]),
+    );
+    assert!(
+        reopened
+            .hints
+            .contains("1. add a column (#2) [done by #4, 1 file changed]"),
+        "{}",
+        reopened.hints
+    );
+    for text in [&reopened.hints, &copy_of_other(&checkout)] {
+        assert_eq!(
+            text.matches("[done by #4, 1 file changed]").count(),
+            2,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_new_completion_of_an_old_task_is_listed_with_the_edit_it_cites() {
+    let checkout = Checkout::new();
+    let tasks = (1..=11)
+        .map(|n| format!("- [ ] task {n}\n"))
+        .collect::<String>();
+    let mut lines = vec!["plan"];
+    lines.extend((2..=11).map(|n| made(format!("/note {n} done"))));
+    lines.extend(["/note done: task 1 (#2)", "/note", "/other check", "yes"]);
+    let came = between(
+        &checkout,
+        vec![vec![edit("plan.txt", None, "work\n"), chunk(&tasks)]],
+        vec![vec![chunk("ok")]],
+        in_turn(&lines),
+    );
+    assert!(
+        came.hints.contains("1 note before these, see /note all"),
+        "{}",
+        came.hints
+    );
+    let latest = "task 1 [done by #2, 1 file changed]";
+    let oldest = "task 2 [marked done in #3]";
+    let sent = &came.other[0][0];
+    assert!(sent.contains(latest) && !sent.contains(oldest), "{sent}");
+    let copy = copy_of_other(&checkout);
+    assert!(copy.contains(latest) && copy.contains(oldest), "{copy}");
+    let came = between(
+        &checkout,
+        vec![],
+        vec![],
+        in_turn(&["/note all", "/thread 2"]),
+    );
+    let shown = &came.hints;
+    assert_eq!(shown.matches("[marked done in #").count(), 10, "{shown}");
+    assert!(
+        shown.contains("1. task 1 (#2, 1 file changed)")
+            && shown.contains("[done by #2, 1 file changed]"),
+        "{shown}"
+    );
+    assert!(shown.contains("#2 changed 1 file: plan.txt"), "{shown}");
+}
+
+#[test]
+fn a_returning_agent_learns_of_private_completions_once_without_their_sources() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("Task: export\nQuestion: which format?")]],
+        vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&[
+            "plan",
+            "/other look",
+            "yes",
+            "/note 1 done (#2)",
+            "/note 2 answered",
+            "/exclude 5-6 @other",
+            "continue",
+            "again",
+        ]),
+    );
+    let sent = &came.other[1][0];
+    assert!(
+        sent.contains("Note 1 is done.") && sent.contains("Note 2 is answered."),
+        "{sent}"
+    );
+    assert_eq!(came.other[2], ["again"]);
+    let copy = copy_of_other(&checkout);
+    assert!(
+        copy.contains("export [done]") && copy.contains("which format? [answered]"),
+        "{copy}"
+    );
+    for text in [sent, &copy] {
+        assert!(
+            !text.contains("#5 ") && !text.contains("#6 ") && !text.contains("marked note"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn redoing_confirmed_work_links_the_new_change_and_keeps_the_original_source() {
+    let checkout = Checkout::new();
+    let report = "Done 1: added file\nDone: wrote code";
+    let work = || vec![edit("a.rs", None, "one\n"), chunk(report)];
+    let came = between(
+        &checkout,
+        vec![
+            work(),
+            vec![edit("other.rs", None, "two\n"), chunk(report)],
+            work(),
+        ],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "/note task: add a.rs",
+            "start",
+            "/note 1 done",
+            "/undo",
+            "yes",
+            "edit a different file and repeat status",
+            "/note",
+            "do it again",
+            "/note",
+            "/other check",
+            "yes",
+        ]),
+    );
+    let warning = "file changes undone, check the work";
+    assert_eq!(came.hints.matches(warning).count(), 2, "{}", came.hints);
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        for line in [
+            "1 (#1): add a.rs [done by #9, 1 file changed]",
+            "2, said by Fake (#3, 1 file changed): wrote code [done by #9, 1 file changed]",
+        ] {
+            assert!(text.contains(line), "{line}\n{text}");
+        }
+        assert!(!text.contains(warning), "{text}");
+    }
+    let came = between(&checkout, vec![], vec![], in_turn(&["/note", "/thread 9"]));
+    assert_eq!(
+        came.hints.matches("[done by #9, 1 file changed]").count(),
+        2,
+        "{}",
+        came.hints
+    );
+    assert!(
+        came.hints.contains("#9 changed 1 file: a.rs"),
+        "{}",
+        came.hints
+    );
+}
+
 // A reason on the line below what it is the reason for is kept with that: in
 // the list, for the next agent, and once what it explains was corrected. It is
 // no decision of its own.

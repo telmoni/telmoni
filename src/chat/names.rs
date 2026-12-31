@@ -159,10 +159,10 @@ Chat commands
 /retry              Preview an interrupted handoff and choose whether to send it
 /thread             List the last messages by number; /thread all lists every one
 /thread <number>    Show that message whole
-/note               List what the chat keeps for whoever works next
-/note decision: <text>   Keep a decision; also objective, constraint, rejected, question, todo
+/note               List what the chat keeps for whoever works next. /note all includes older notes
+/note decision: <text>   Keep a decision. Other labels include objective, constraint, rejected, question, todo and done
 /note <number>: <text>   Correct a note; /note <number> drop takes it off, keep makes it yours
-/note <number> done      Mark an objective, question or to-do done; (#<number>) names the message that did it
+/note <number> done      Mark an objective or task done. Use answered for a question. Append (#<number>) to link a message
 /pin <number>       Have every agent told that message whole; /pin <text> an instruction
 /unpin <number>     Take the pin off that message, or off the instruction with that note number
 /exclude <number> [@<name>]   Keep a message from that agent, or from every one

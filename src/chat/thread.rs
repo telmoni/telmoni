@@ -156,7 +156,7 @@ impl Record {
 
     /// The number of the last thing said: none before there is one.
     fn last_said(&self) -> Option<usize> {
-        let said = |entry: &Entry| !matches!(entry, Entry::Told(_));
+        let said = |entry: &Entry| !matches!(entry, Entry::Told(told) if !told.late);
         self.entries.iter().rposition(said).map(|at| at + 1)
     }
 }
@@ -200,7 +200,8 @@ fn listing<T: std::fmt::Display>(all: &[T]) -> String {
 impl Chat<'_> {
     /// Shows the chat's last messages by their numbers, all of them, or the
     /// one that `rest` gives the number of.
-    pub(super) fn thread(&self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+    pub(super) fn thread(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+        self.keeps_all_late(screen)?;
         let all = &self.record.entries;
         if let Some(number) = message(rest) {
             let Some(entry) = number.checked_sub(1).and_then(|at| all.get(at)) else {
@@ -314,8 +315,10 @@ impl Chat<'_> {
 
     /// Does what `/note` with `rest` asks for.
     pub(super) fn note(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+        self.keeps_all_late(screen)?;
         match Asks::read(rest) {
-            Asks::List => self.list_notes(screen),
+            Asks::List => self.list_notes(screen, false),
+            Asks::All => self.list_notes(screen, true),
             Asks::New(About::Pinned, text) => self.pin(screen, text),
             Asks::New(about, text) => {
                 let (text, from) = sourced(text);
@@ -330,8 +333,9 @@ impl Chat<'_> {
             }
             Asks::Mark(id, deed, by) => self.mark(screen, id, deed, by),
             Asks::Unclear => screen.aside(
-                "(/note lists what the chat keeps. /note decision: TEXT keeps one; so do \
-                 objective, constraint, rejected, question and todo. /note 3: TEXT corrects the \
+                "(/note lists what the chat keeps. /note all includes the full history. \
+                 /note decision: TEXT keeps one. Other labels include objective, constraint, \
+                 rejected, question, todo and done. /note 3: TEXT corrects the \
                  third, /note 3 drop takes it off and /note 3 keep makes it yours. /note 3 done \
                  marks an objective, a question or a to-do. Use /note 3 done (#5) to name the message that did the work.)",
             ),
@@ -381,6 +385,12 @@ impl Chat<'_> {
         }
         let mut again = String::new();
         let (body, why) = explained(about, text);
+        if about == About::Done
+            && replaces.is_none()
+            && let Said::Stands(todo) | Said::Over(todo) = self.record.notes.said(About::Todo, body)
+        {
+            return self.mark(screen, todo.id, Deed::Done, from);
+        }
         let mut replaces = replaces;
         match self.record.notes.said(about, body) {
             Said::Stands(note)
@@ -419,7 +429,7 @@ impl Chat<'_> {
             Said::Aside(..) => {}
             // ⚠ Kept as what it is now, it is no less what was put aside as
             // something else: that is said.
-            Said::Over | Said::Never => {
+            Said::Over(_) | Said::Never => {
                 if let Some(old) = self.record.notes.aside_as_another(about, body) {
                     again = format!("; {} {} said that, and no longer stands", old.one(), old.id);
                 }
@@ -475,16 +485,29 @@ impl Chat<'_> {
         if let Some(number) = by.filter(|number| !(1..=count).contains(number)) {
             return self.no_message(screen, number);
         }
-        let Some(note) = self.standing_note(screen, id)? else {
-            return Ok(());
+        // The report may have closed the task before the developer had a
+        // chance to name the turn that actually made the change.
+        let relink = deed == Deed::Done && by.is_some();
+        let note = match self.record.notes.get(id) {
+            Some(note)
+                if (relink || deed == Deed::Keep)
+                    && matches!(note.standing, Standing::Settled(_)) =>
+            {
+                note
+            }
+            _ => {
+                let Some(note) = self.standing_note(screen, id)? else {
+                    return Ok(());
+                };
+                note
+            }
         };
         let one = note.about.one();
         if deed == Deed::Keep && note.by.is_none() {
             return screen.aside(&format!("(note {id} is yours already)"));
         }
         // Only what is to be reached, done or answered comes to an end so.
-        let ends = matches!(note.about, About::Objective | About::Question | About::Todo);
-        if deed == Deed::Done && !ends {
+        if deed == Deed::Done && !(note.can_finish() || relink && note.about == About::Done) {
             return screen.aside(&format!(
                 "(note {id} is {} {one}, which stands until it is taken off: /note {id} drop \
                  does that; nothing was changed)",
@@ -546,22 +569,23 @@ impl Chat<'_> {
         if said.trim().is_empty() {
             return Ok(false);
         }
+        let signed = seat.signed();
         let line = format!(
-            "{} said this after its turn had ended:\n{}",
-            seat.signed(),
+            "{signed} said this after its turn had ended:\n{}",
             said.trim_end()
         );
-        let row = json!({ "told": line, "unnamed": line, "late": seat.id });
-        let told = Told {
+        let row = json!({ "told": line, "unnamed": line, "late": seat.id, "signed": signed });
+        let entry = Entry::Told(Told {
             unnamed: line.clone(),
             line,
             names: BTreeSet::new(),
             asked: None,
             late: true,
-        };
+        });
+        let (row, _) = self.with_kept(row, &said, &entry);
         // Its own words: it is not told them again.
         let index = self.record.entries.len();
-        self.record.push(Entry::Told(told), row);
+        self.record.push(entry, row);
         self.seat_mut(slot)?.standing.seen.spoke(index);
         Ok(true)
     }
@@ -651,7 +675,7 @@ impl Chat<'_> {
     }
 
     /// Lists what the chat keeps: what stands, then what no longer does.
-    fn list_notes(&self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    fn list_notes(&self, screen: &mut Screen<'_, '_>, all: bool) -> Result<()> {
         let notes = &self.record.notes;
         if notes.all().is_empty() {
             return screen.aside(
@@ -671,9 +695,17 @@ impl Chat<'_> {
         let mut past: Vec<&Note> = notes.all().iter().filter(|note| !note.stands()).collect();
         if !past.is_empty() {
             rows.push(plain("No longer standing"));
-            let left = past.len().saturating_sub(PAST);
+            past.sort_by_key(|note| note.since);
+            let left = if all {
+                0
+            } else {
+                past.len().saturating_sub(PAST)
+            };
             if left > 0 {
-                rows.push(plain(&format!("  ({} before these)", some(left, "note"))));
+                rows.push(plain(&format!(
+                    "  ({} before these, see /note all)",
+                    some(left, "note")
+                )));
             }
             for note in past.split_off(left) {
                 let how = match note.standing {
