@@ -11,7 +11,6 @@ use super::Chat;
 use super::call::on_one_line;
 use super::diff::diff;
 use super::files::{Last, Step, all_saved, inside, unseen};
-use super::names::as_name;
 use super::record::{Entry, Told, asked, with};
 use super::screen::Screen;
 use crate::acp::event::FileChange;
@@ -72,21 +71,6 @@ impl Chat<'_> {
     /// since they were last seen: outside a turn, or with nothing to say
     /// how. None where no snapshot can be taken.
     pub(super) fn look(&mut self, screen: &mut Screen<'_, '_>) -> Result<Option<String>> {
-        self.look_for_changes(screen, OUTSIDE)
-    }
-
-    pub(super) fn look_during_review(
-        &mut self,
-        screen: &mut Screen<'_, '_>,
-    ) -> Result<Option<String>> {
-        self.look_for_changes(screen, "Files changed during review, source unknown: ")
-    }
-
-    fn look_for_changes(
-        &mut self,
-        screen: &mut Screen<'_, '_>,
-        description: &str,
-    ) -> Result<Option<String>> {
         let Some(now) = self.snapshot(screen)? else {
             return Ok(None);
         };
@@ -113,10 +97,9 @@ impl Chat<'_> {
             let older = changes.as_ref().map(|all| self.files.older(&begun, all));
             let row = with(row, "older", older.and_then(|older| all_saved(&older)));
             let row = with(row, "asked", self.record.asked_in(begun.turn));
-            let (by, asked) = (as_name(&by), quoted(&begun.asked));
             let changed = self.listed(changes, (&before, &now));
-            let line =
-                format!("{by}'s turn ({asked}) {how}; since it began, by it or outside it: ");
+            let name = begun.name(&by);
+            let line = format!("{name} {how}; since it began, by it or outside it: ");
             self.tell(screen, line, changed, row)?;
             return Ok(Some(now));
         }
@@ -134,11 +117,62 @@ impl Chat<'_> {
                 "Files here changed in an agent's turn or outside one, with no snapshot of them \
                  taken then to say which: "
             }
-            _ => description,
+            _ => OUTSIDE,
         };
         let row = with(row, "notes", self.files.noted(Some(&now)));
         self.tell(screen, line.to_owned(), changed, row)?;
         Ok(Some(now))
+    }
+
+    /// Says what the files tell of the review by `title` that just ended, the
+    /// snapshots `before` and `after` it, each none where it was not taken: that
+    /// some changed, and which of them nothing says the source of. ⚠ Its own
+    /// agent is told those too, whose findings may be of what they held before.
+    pub(super) fn reviewed(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        title: &str,
+        before: Option<String>,
+        after: Option<&str>,
+    ) -> Result<()> {
+        // That it began unseen was said before it was sent.
+        let Some(before) = before else {
+            return Ok(());
+        };
+        let Some(after) = after else {
+            let why = self.files.why();
+            return screen.note(&format!(
+                "(⚠ nothing here tells whether files changed while {title} reviewed them: {why})"
+            ));
+        };
+        if before == after {
+            return Ok(());
+        }
+        let edited = self.files.latest.as_ref().map(|step| step.edited.clone());
+        let edited = edited.unwrap_or_default();
+        let how = if edited.is_empty() {
+            format!("files here changed while {title} reviewed them")
+        } else {
+            format!(
+                "{title} says it changed files here in its review, which its provider mode was to \
+                 prevent"
+            )
+        };
+        screen.note(&format!(
+            "(⚠ {how}. Check the findings against the current files.)"
+        ))?;
+        let mut changes = self.since(&before, after);
+        if let Some(changes) = &mut changes {
+            changes.retain(|change| !edited.contains(&change.path));
+            if changes.is_empty() {
+                return Ok(());
+            }
+        }
+        let changed = self.listed(changes, (&before, after));
+        let row = json!({ "snapshot": after });
+        let row = with(row, "notes", self.files.noted(Some(after)));
+        let line = "Files changed during review, source unknown: ".to_owned();
+        self.tell(screen, line, changed, row)
     }
 
     /// The files that differ from the snapshot `from` to the one `now` just
@@ -162,6 +196,7 @@ impl Chat<'_> {
             line: line + &names.said,
             names: names.files.into_iter().collect(),
             asked: asked(&row),
+            late: false,
         };
         let mut row = with(row, "told", Some(&told.line));
         if !told.names.is_empty() {
@@ -262,7 +297,7 @@ impl Chat<'_> {
         let mut changes = self.files.store.as_ref()?.changes(before, after).ok()?;
         let unsure = self.unsure_in(step, after, &changes)?;
         let said = |change: &Change| step.edited.contains(&change.path);
-        changes.retain(|change| said(change) || unsure.why(change).is_none());
+        changes.retain(|change| said(change) || !step.review && unsure.why(change).is_none());
         let unsaid = changes.iter().filter(|change| !said(change)).count();
         let (files, them) = match changes.len() {
             0 => return None,
@@ -407,6 +442,10 @@ impl Chat<'_> {
         let more = match (turn.is_empty(), self.files.steps.is_empty()) {
             (true, true) => "",
             (true, false) => "/undo is about the last turn that did change files.",
+            (false, _) if step.review && unsaid => {
+                "/changes <file> shows how one changed; /undo puts back only what an agent \
+                 reported: nothing says who changed the rest during a review."
+            }
             (false, _) if unsaid => {
                 "/changes <file> shows how one changed; /undo puts back what an agent reported, \
                  and /undo all asks about the rest too."

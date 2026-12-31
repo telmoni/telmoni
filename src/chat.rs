@@ -266,6 +266,7 @@ fn run_chat(
         pending: None,
         gone: None,
         unasked: None,
+        unwatched: false,
         bound: None,
         astray: None,
         before: None,
@@ -350,6 +351,16 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn
         let now = matches!(chat.leaving, Some(Leaving::Now));
         if now || chat.leaving.is_some() && turn.is_none() {
             return Ok(());
+        }
+        // ⚠ One that stopped has its chat only until nobody is asked for any more
+        // to go on in its place.
+        if turn.is_none()
+            && chat.pending.is_none()
+            && let Ok(seat) = chat.seat(chat.current)
+            && seat.stopped
+        {
+            let id = seat.id.clone();
+            return Err(Stopped { id }.into());
         }
         // One permission request is shown at a time, the oldest first.
         chat.show_ask(screen, turn.as_mut())?;
@@ -464,6 +475,9 @@ struct Chat<'a> {
     /// Since when a line of those that ask for a yes has had nothing to ask,
     /// until the next line.
     unasked: Option<Instant>,
+    /// Whether it was said of the message at hand that no snapshot watches the
+    /// files during the review it asks for.
+    unwatched: bool,
     /// The slot of the agent a message is about to go to, while what the
     /// agents have sent by then is taken.
     bound: Option<usize>,
@@ -681,7 +695,7 @@ impl Chat<'_> {
             _ => {}
         }
         if let AgentEvent::ToolCall(told) = &event
-            && let Some(command) = told.call.command()
+            && let Some(command) = told.call.line()
         {
             self.seat_mut(slot)?.beside.ran(command);
         }
@@ -747,7 +761,7 @@ impl Chat<'_> {
 
     /// The agent in `slot` has stopped. One that joined and has finished no
     /// turn leaves the chat with the agent before; any other that was
-    /// working ends the chat.
+    /// working ends the chat, once nobody is asked for to go on in its place.
     fn closed(
         &mut self,
         screen: &mut Screen<'_, '_>,
@@ -763,7 +777,15 @@ impl Chat<'_> {
         screen.unwatches(&id);
         let working = slot == self.current;
         if working && self.before.is_none_or(|before| self.seat(before).is_err()) {
-            return Err(Stopped { id }.into());
+            // Whom these ask for is another, or is started anew.
+            let asked = self.pending.as_ref().map(|pending| &pending.asked);
+            if !matches!(asked, Some(Asked::Instead(..) | Asked::Review(..))) {
+                return Err(Stopped { id }.into());
+            }
+            self.seat_mut(slot)?.stopped = true;
+            return screen.aside(&format!(
+                "({title} stopped: the chat goes on only with another agent)"
+            ));
         }
         // One stopped in its turn has gone back, and said so, as that ended.
         let mut goes_back = working;
@@ -910,7 +932,7 @@ impl Chat<'_> {
                     Some(change) => change.standing().show(screen)?,
                     None => screen.aside("(no handoff recorded in this chat)")?,
                 },
-                (Command::Retry, "") => self.retry(screen)?,
+                (Command::Retry, "") => self.retry(screen, false)?,
                 (Command::Thread, rest) => self.thread(screen, rest)?,
                 (Command::Note, rest) => self.note(screen, rest)?,
                 (Command::Pin, rest) => self.pin(screen, rest)?,
@@ -922,7 +944,7 @@ impl Chat<'_> {
                 }
                 (Command::Usage, "") => self.usage(screen, now())?,
                 (Command::Stop, "") => self.stop_beside(screen, None)?,
-                (Command::Keep, "") => self.keep_beside(screen, None)?,
+                (Command::Keep, "") => self.keep_beside(screen, None, false)?,
                 (Command::Reviewer, rest) => return self.review(screen, rest),
                 (Command::Redo, "") => self.redo(screen)?,
                 // A bare /quit or /exit was taken before any pending question.
@@ -988,7 +1010,7 @@ impl Chat<'_> {
         self.tell_mentions(screen, text, None)?;
         // The first message since the chat moved hands work over too.
         let hands_over = self.before.is_some();
-        let turn = self.send(screen, text, None, false, None)?;
+        let turn = self.send(screen, text, None, false, None, None)?;
         if hands_over && turn.is_some() {
             self.may_have_asked();
         }

@@ -3,6 +3,7 @@
 //! nothing that shows one, records it or asks about it puts it together again.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -304,6 +305,9 @@ pub struct Call {
     asked: Vec<FileChange>,
     /// Those that were not allowed, and were not said or asked for since.
     refused: Vec<FileChange>,
+    /// What it was as it was allowed, by its title, kind and input alone. None
+    /// where the last answer about it was a no, or it has none.
+    allowed: Option<Arc<Self>>,
     marks: Marks,
 }
 
@@ -612,6 +616,19 @@ impl Call {
         printed.add(piece);
     }
 
+    /// A request to allow it was answered: with a yes to what it was as it was
+    /// `asked` for, or with a no.
+    pub(crate) fn answered(&mut self, asked: &Self, refused: bool) {
+        self.allowed = (!refused).then(|| {
+            Arc::new(Self {
+                title: asked.title.clone(),
+                kind: asked.kind,
+                input: asked.input.clone(),
+                ..Self::begun(&asked.id)
+            })
+        });
+    }
+
     /// It was not allowed: what it was to change by now is none of what it
     /// does.
     pub(crate) fn refuse(&mut self) {
@@ -633,6 +650,11 @@ impl Call {
     pub(crate) fn prints_no_more(&mut self) -> bool {
         let running = self.printed.as_mut().filter(|printed| printed.running);
         running.map(|printed| printed.running = false).is_some()
+    }
+
+    /// Whether nothing more is to come of it: it is over, and prints no more.
+    pub(crate) fn is_done(&self) -> bool {
+        self.status.is_over() && !self.output().running
     }
 
     /// Whether its agent has not said itself that it is cancelled.
@@ -704,6 +726,12 @@ impl Call {
     /// that.
     pub(crate) fn was_asked_for(&self) -> bool {
         self.marks.asked_for
+    }
+
+    /// What was allowed of it. ⚠ It can be another thing by now: a yes is to
+    /// what was asked, not to all that its agent then does under the same id.
+    pub(crate) fn allowed(&self) -> Option<&Self> {
+        self.allowed.as_deref()
     }
 
     /// The terminals it shows, by their ids.

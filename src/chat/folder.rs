@@ -541,7 +541,7 @@ impl Chat<'_> {
     /// going on beside its turns. ⚠ What one began by itself since found the
     /// folder let go: it is taken for that as soon as it is free.
     pub(super) fn rests(&mut self) {
-        let goes = |seat: &&Seat| !seat.keeps_waiting().is_empty();
+        let goes = |seat: &&Seat| !seat.keeps_waiting(false).is_empty();
         let Some(held) = &self.folder.held else {
             if self.folder.wanted {
                 let word = self.seats.iter().find(goes).map(|seat| Word {

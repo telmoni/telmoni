@@ -277,6 +277,7 @@ impl Chat<'_> {
         let request = asked.request;
         let source = self.source(slot, asked.session, asked.turn)?;
         self.reports(slot, asked.before)?;
+        turn.goes_on(&source, &request.call);
         if nobody || reviewing {
             if reviewing {
                 screen.note("(permission request declined during review)")?;

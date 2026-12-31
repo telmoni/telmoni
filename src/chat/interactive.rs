@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::Event;
 use super::call::on_one_line;
-use super::names::stops;
+use super::names::{command, stops};
 use super::screen::{lines, question, tool_row};
 use crate::acp::event::{AgentEvent, Ending, Permission, Source, Stop};
 use crate::text::{folded, printable};
@@ -352,8 +352,10 @@ impl View {
                 return Some(q.request.reply(&q.source, text));
             }
             Key::Enter => {
-                if self.confirmation.is_some() && self.shown.is_none_or(|since| at < since + settle)
-                {
+                // ⚠ A command answers nothing: none is dropped as an answer is that
+                // came before its question was read.
+                let answers = self.confirmation.is_some() && command(&self.draft).is_none();
+                if answers && self.shown.is_none_or(|since| at < since + settle) {
                     self.hint = "Read the question and answer again.".into();
                     self.draft.clear();
                     return None;
@@ -627,6 +629,23 @@ mod tests {
         assert!(matches!(enter(&display, "yes"), Some(Event::Answer(_))));
     }
 
+    /// A yes that comes with the question is to nothing that was read. A command
+    /// answers nothing: that it came so early loses none, and what it keeps from
+    /// an agent is not sent all the same.
+    #[test]
+    fn a_command_is_taken_before_the_question_over_it_was_read() {
+        let display = Interactive::new(Duration::from_secs(60));
+        display.confirm(Some("? Send it to Two?"));
+        let frame = || display.frame(90, 20).unwrap().join("\n");
+        assert!(frame().contains("? Send it to Two?"));
+        for line in ["yes", "2", "go on"] {
+            assert!(enter(&display, line).is_none(), "{line}");
+            assert!(frame().contains("answer again"), "{line}");
+        }
+        let line = "/exclude 2 @two";
+        assert!(matches!(enter(&display, line), Some(Event::Typed(typed, _)) if typed == line));
+    }
+
     #[test]
     fn an_answer_in_progress_survives_neither_a_revision_nor_a_withdrawal() {
         let display = Interactive::new(Duration::ZERO);
@@ -668,6 +687,35 @@ mod tests {
         display.frame(80, 12);
         display.frame(30, 6);
         assert!(enter(&display, "yes").is_none());
+    }
+
+    /// Nothing can hold up what an agent does without asking, here either: its
+    /// row says that it did not, once it is done.
+    #[test]
+    fn what_destroys_work_unasked_is_said_in_its_row() {
+        use crate::acp::Protocol;
+        let display = Interactive::new(Duration::ZERO);
+        display.begin("Fake", "go");
+        let mut session = Protocol::V1.session("s");
+        session.turn(1);
+        let mut tells = |status: &str| {
+            let update = json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
+                "title": "Terminal", "kind": "execute", "status": status,
+                "rawInput": { "command": "rm -rf build" } });
+            let params = json!({ "sessionId": "s", "update": update });
+            for happened in session.heard(&params) {
+                display.hear(&source(), &happened.event, Path::new("/"));
+            }
+            display.frame(100, 12).unwrap().join("\n")
+        };
+        assert!(!tells("in_progress").contains("did not ask"));
+        let frame = tells("completed");
+        for said in [
+            "$ rm -rf build",
+            "did not ask before that: it can delete files)",
+        ] {
+            assert_eq!(frame.matches(said).count(), 1, "{frame}");
+        }
     }
 
     #[test]

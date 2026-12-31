@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use super::record::Record;
 use super::seats::{Gone, Seat, Seen, Standing, Unheard, new_session};
 use super::{Chat, Event, UPDATE};
 use crate::acp::{Incoming, Initialized, Process, Reopens, refused, text};
@@ -66,6 +67,17 @@ fn write_seen(row: &mut Value, seen: &Seen) {
         if !places.is_empty() {
             row[key] = places.iter().map(|at| at + 1).collect();
         }
+    }
+}
+
+impl Record {
+    /// The session that the agent `id` had here, where it may be opened again. ⚠
+    /// With it all that is in it would come back: one that has what is kept from
+    /// its agent by now is not.
+    pub(super) fn to_open(&self, id: &str) -> Option<&Kept> {
+        let kept = self.sessions.of(id)?;
+        let hidden = self.has_hidden(id, |at| kept.standing.has(at));
+        (!hidden).then_some(kept)
     }
 }
 
@@ -213,16 +225,14 @@ impl Chat<'_> {
         id: &str,
         started: &Initialized,
     ) -> Result<(Began, Option<(Value, Standing)>)> {
-        let kept = self.record.sessions.of(id).cloned();
-        let Some((kept, how)) = kept.zip(started.capabilities.reopens()) else {
+        let had = self.record.sessions.of(id).is_some();
+        let Some(how) = started.capabilities.reopens().filter(|_| had) else {
             return Ok((Began::New, None));
         };
-        // ⚠ With it all that is in it would come back, whatever is kept from
-        // its agent since.
-        if self.record.has_hidden(id, |at| kept.standing.has(at)) {
+        let Some(kept) = self.record.to_open(id).cloned() else {
             self.let_go(id);
             return Ok((Began::Without, None));
-        }
+        };
         let mut params = new_session(self.place.cwd);
         params["sessionId"] = json!(kept.session);
         let answer = self.answer(agent, slot, how.method(), params);

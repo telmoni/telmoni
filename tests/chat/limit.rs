@@ -107,6 +107,203 @@ fn who_goes_on_is_asked_where_a_plan_allows_no_more() {
     }
 }
 
+// ⚠ A review goes on as one alone: in the review mode of the one that is picked,
+// which is chosen before it is sent anything, and nowhere where there is none.
+#[test]
+fn a_review_goes_on_in_the_review_mode_of_another_alone() {
+    let checkout = Checkout::new();
+    let to = |name: &str| checkout.0.join(format!("to-{name}"));
+    let stops = |mut steps: Vec<Step>| {
+        steps.extend([
+            expect(r#""method":"session/prompt""#),
+            at_the_limit(3),
+            Step::UntilInputCloses,
+        ]);
+        steps
+    };
+    let mut fake = vec![Step::Keep(to("fake"))];
+    fake.extend(stops(opening()));
+    let limited = stops(opening_as("Rev", with_modes("plan")));
+    let mut other = vec![Step::Keep(to("other"))];
+    other.extend(opening_as("Other", with_modes("ask")));
+    other.extend([
+        expect_all(&[r#""configId":"mode""#, r#""value":"plan""#]),
+        Step::Send(json!({ "jsonrpc": "2.0", "id": 3,
+            "result": { "configOptions": with_modes("plan") } })),
+        expect(r#""method":"session/prompt""#),
+        chunk("looked"),
+        plan("allowed", 1.0, u64::MAX / 4),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let modes = ["rev-acp", "other-acp"].map(|id| (id.to_owned(), "plan".to_owned()));
+    let (held, drawn, hints, _) = chat_with_modes(
+        &checkout,
+        fake,
+        vec![("rev-acp", "Rev", limited), ("other-acp", "Other", other)],
+        vec![
+            // One to an agent that does not review is a message like any other.
+            typing("> ", "plan it"),
+            typing("a number, or no? ", "no"),
+            typing("> ", "/reviewer @rev look at it"),
+            typing("yes or no? ", "yes"),
+            // It has no mode to review in: that is said, and it is asked again.
+            typing("a number, or no? ", "2"),
+            typing("a number, or no? ", "1"),
+            typing("yes or no? ", "yes"),
+            ends(),
+        ],
+        Some(&modes.into()),
+    );
+    held.unwrap_or_else(|why| panic!("{why:#}\n{hints}"));
+    for said in [
+        "? Fake is at the limit of its plan: which other agent goes on with your message?\n  \
+         1) Rev\n  2) Other\n",
+        "? Rev is at the limit of its plan: which other agent goes on with your review, in its \
+         own review mode?\n  1) Other\n  2) Fake (no provider review mode configured)\n",
+        "(nothing was sent; no provider review mode configured for Fake.",
+        "(Other reviews in provider mode plan.",
+    ] {
+        assert_eq!(hints.matches(said).count(), 1, "{said}\n{hints}");
+    }
+    assert_eq!(support::prompts(&to("fake")).len(), 1, "{hints}");
+    let sent = support::prompts(&to("other"));
+    let [told, message] = &sent[0][..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(message, "look at it");
+    assert!(
+        told.contains("The developer made Other a reviewer."),
+        "{told}"
+    );
+    // Who could go on with the next one is named as a line has it reviewed.
+    let next = "/reviewer @rev-acp or /reviewer @fake before a message sends it to another agent)";
+    assert!(drawn.contains(next), "{drawn}");
+}
+
+// ⚠ An agent can end itself over its limit, with none before it to go back to.
+// Who goes on is asked all the same, and has the chat from there on, also where
+// its first turn fails. Only where nobody goes on does the chat end with it.
+#[test]
+fn another_goes_on_though_the_agent_at_its_limit_is_gone() {
+    let gone = "(Fake stopped: the chat goes on only with another agent)\n";
+    for (answers, fails) in [
+        (&["yes"][..], false),
+        (&["yes"], true),
+        (&["no"], false),
+        (&[], false),
+    ] {
+        let checkout = Checkout::new();
+        let kept = checkout.0.join("to-one");
+        let mut first = opening();
+        first.extend([prompt("plan it"), at_the_limit(3), Step::Exit(1)]);
+        let mut one = vec![Step::Keep(kept.clone())];
+        one.extend(opening_as("One", serde_json::Value::Null));
+        one.push(expect(r#""method":"session/prompt""#));
+        one.push(match fails {
+            true => Step::Send(json!({ "jsonrpc": "2.0", "id": 3,
+                "error": { "code": -32603, "message": "overloaded" } })),
+            false => done(3, "end_turn"),
+        });
+        one.extend([
+            expect(r#""method":"session/prompt""#),
+            chunk("and on"),
+            done(4, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        let picks = if answers.is_empty() { "no" } else { "1" };
+        let mut thens = vec![typing("> ", "plan it"), typing(gone, picks)];
+        thens.extend(answers.iter().map(|answer| typing("yes or no? ", answer)));
+        let goes_on = answers == ["yes"];
+        if goes_on {
+            thens.push(typing("> ", "go on"));
+            // Nothing says what it kept of the turn that failed: that is shown again.
+            thens.extend(fails.then(|| typing("yes or no? ", "yes")));
+            thens.push(ends());
+        }
+        let (held, drawn, hints, _) =
+            chat_in_among(&checkout, first, vec![("one-acp", "One", one)], thens);
+        let sent: Vec<String> = support::prompts(&kept)
+            .into_iter()
+            .map(|sent| sent.last().unwrap().clone())
+            .collect();
+        // What a no does by then is said with the question.
+        let ends = "no sends nothing and ends the chat, as Fake has stopped\n";
+        let asked = usize::from(!answers.is_empty());
+        assert_eq!(hints.matches(ends).count(), asked, "{hints}");
+        assert!(!hints.contains("Fake stays"), "{hints}");
+        if goes_on {
+            held.unwrap_or_else(|why| panic!("{why:#}\n{drawn}\n{hints}"));
+            assert_eq!(sent, ["plan it", "go on"], "{hints}");
+            assert!(!drawn.contains("(back to"), "{drawn}");
+            assert!(drawn.ends_with("and on\n"), "{drawn}");
+        } else {
+            assert_eq!(held.unwrap_err().to_string(), "the agent stopped");
+            assert!(sent.is_empty(), "{sent:?}");
+            let still = "(nothing was sent; still Fake, which has stopped)\n";
+            assert!(drawn.contains(still), "{drawn}");
+        }
+    }
+}
+
+// The agent that worked before it can be gone too by the time one is picked: it is
+// offered all the same, and is started anew, as naming it would.
+#[test]
+fn the_one_that_is_picked_is_started_anew_where_it_has_stopped() {
+    let checkout = Checkout::new();
+    let go = checkout.0.join("go");
+    let kept = checkout.0.join("to-fake");
+    let mut first = opening();
+    first.extend([
+        prompt("plan it"),
+        chunk("planned"),
+        done(3, "end_turn"),
+        shell("until [ -e ../go ]; do /bin/sleep 0.02; done"),
+        Step::Exit(1),
+    ]);
+    let mut one = opening_as("One", serde_json::Value::Null);
+    one.extend([
+        expect(r#""method":"session/prompt""#),
+        at_the_limit(3),
+        Step::UntilInputCloses,
+    ]);
+    let mut again = vec![Step::Keep(kept.clone())];
+    again.extend(opening());
+    again.extend([
+        expect(r#""method":"session/prompt""#),
+        chunk("built"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn, hints, _) = chat_in_among(
+        &checkout,
+        first,
+        vec![("one-acp", "One", one), ("fake", "Fake", again)],
+        vec![
+            typing("> ", "plan it"),
+            typing("> ", "@one build it"),
+            typing("yes or no? ", "yes"),
+            then("a number, or no? ", || {
+                std::fs::write(&go, "").unwrap();
+                vec![]
+            }),
+            typing(
+                "(Fake stopped: the chat goes on only with another agent)\n",
+                "1",
+            ),
+            typing("yes or no? ", "yes"),
+            ends(),
+        ],
+    );
+    held.unwrap_or_else(|why| panic!("{why:#}\n{drawn}\n{hints}"));
+    assert!(hints.contains("(starting Fake)\n"), "{hints}");
+    let sent = support::prompts(&kept);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].last().unwrap(), "build it");
+    assert!(sent[0][0].contains("> planned\n"), "{sent:?}");
+    assert!(drawn.ends_with("built\n"), "{drawn}");
+}
+
 // Its plan can refuse a turn that ends as any does. One that only comes to its
 // limit, having answered, is said once, with who could go on; one reached
 // before is no news once it is past; and what was refused in a turn that was

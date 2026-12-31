@@ -10,15 +10,19 @@ use serde_json::{Value, json};
 use super::Chat;
 use super::folder::MESSAGE;
 use super::names::Target;
-use super::questions::Asked;
+use super::questions::{Asked, Line};
 use super::record::{Record, speaks};
 use super::screen::{Screen, lines};
-use super::seats::{Seat, Seen};
+use super::seats::Seen;
 use super::turn::Turn;
 use crate::text::printable;
 
 /// What a message that stayed here is told of, before who works on.
 pub(super) const NOT_SENT: &str = "nothing was sent; ";
+
+/// What is said where a person sees again what they had changed: it is as it was
+/// before they did.
+const ANEW: &str = "this is written anew, without what you changed in it before";
 
 /// What ends the name of the file, beside the chat's record, in which a person
 /// changes what an agent would be sent.
@@ -32,7 +36,7 @@ pub(super) enum Recipient {
 /// A message on its way to an agent, as the person was shown it.
 pub(super) struct Delivery {
     pub(super) message: String,
-    /// What goes before it to catch the agent up, and how much of the record
+    /// All that goes before it, as `before` has it, and how much of the record
     /// the agent knows with that.
     pub(super) hand_over: Option<String>,
     /// None where what it missed waits for another message.
@@ -41,8 +45,10 @@ pub(super) struct Delivery {
     pub(super) held_back: Vec<usize>,
     /// The entry of the same message as it was sent before, where it was.
     pub(super) again: Option<usize>,
-    /// Where the person changes what goes before it, once they asked to.
+    /// Where the person changes what goes before it, once they asked to, and
+    /// whether they have.
     edited: Option<PathBuf>,
+    pub(super) changed: bool,
     /// What the person is asked of it, where they are.
     question: String,
     /// The model it goes to; none when the agent names none.
@@ -51,6 +57,15 @@ pub(super) struct Delivery {
     pub(super) moved: bool,
     /// Whether the record has it as a hand-off, each step of which it keeps.
     pub(super) journaled: bool,
+}
+
+impl Delivery {
+    /// Leaves no file of what the person was to change, the message not going.
+    pub(super) fn dropped(&self) {
+        if let Some(path) = &self.edited {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -74,6 +89,9 @@ pub(super) struct Change {
     recipient_session: String,
     model: Option<String>,
     context: Option<String>,
+    /// Whether that is as the person changed it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    edited: bool,
     message: String,
     stage: Stage,
     /// Which entries of the record are its message, sent to its recipient:
@@ -105,6 +123,7 @@ impl Change {
                 }
                 if let Some(context) = line.get("context").filter(|_| its("change")) {
                     change.context = context.as_str().map(str::to_owned);
+                    change.edited = true;
                 }
                 if tried {
                     change.attempts.push(entries);
@@ -213,6 +232,7 @@ impl Record {
             return Ok(());
         };
         change.context = context.map(str::to_owned);
+        change.edited = true;
         let row = json!({ "change": change.id, "context": context });
         self.checkpoint(&row)
     }
@@ -230,10 +250,13 @@ impl Chat<'_> {
     /// Sends `message` to the agent working now, on the model `named` where
     /// the person named one, with what it missed when it has missed
     /// anything: that is shown first for a yes, but where the agent that last
-    /// had a turn goes on and has passed one before. Whether the chat has just
-    /// `moved` to it is said as it goes. Where the message is the one of the
-    /// entry `again`, which another agent did not answer, that is no part of
-    /// what goes before it, and is shown first whoever goes on.
+    /// had a turn goes on, has passed one before and is told nothing of
+    /// another's. Whether the chat has just `moved` to it is said as it goes.
+    /// Where the message is the one of the entry `again`, which another agent
+    /// did not answer, that is no part of what goes before it, and is shown
+    /// first whoever goes on. So is one that was `shown` for a yes already and has
+    /// none, whatever goes before it by now: with whether the person was changing
+    /// that.
     pub(super) fn send(
         &mut self,
         screen: &mut Screen<'_, '_>,
@@ -241,6 +264,7 @@ impl Chat<'_> {
         named: Option<&str>,
         moved: bool,
         again: Option<usize>,
+        shown: Option<bool>,
     ) -> Result<Option<Turn>> {
         let slot = self.current;
         if !self.may_work(screen, slot)? {
@@ -249,6 +273,8 @@ impl Chat<'_> {
         // What changed in the files outside a turn is part of what it missed.
         self.look(screen)?;
         self.keeps_all_late(screen)?;
+        let id = self.seat(slot)?.id.clone();
+        self.tells_unwatched(screen, &id, true)?;
         self.missed(screen)?;
         if message.starts_with('/') {
             self.hear_commands(screen, slot)?;
@@ -260,22 +286,31 @@ impl Chat<'_> {
         let seat = self.seat(slot)?;
         let seen = &seat.standing.seen;
         let missed = self.hand_over_to(&seat.id, seen, again.as_slice(), false);
-        // ⚠ An agent takes a command of its own only where a message begins
-        // with it: nothing goes before one.
-        let alone = missed.is_some() && seat.takes(message);
+        let (hand_over, context_through) = self.before(&seat.id, Some(seat), missed, message);
+        let alone = context_through.is_none();
         let mut delivery = Delivery {
             message: message.to_owned(),
-            hand_over: missed.filter(|_| !alone),
-            context_through: (!alone).then_some(self.record.entries.len()),
+            hand_over,
+            context_through,
             held_back: self.held_back(&seat.id, &seat.standing.seen),
             again,
             edited: None,
+            changed: false,
             question: String::new(),
             model: seat.model().map(str::to_owned),
             moved,
             journaled: false,
         };
         let (signed, trusted) = (seat.signed(), seat.standing.trusted);
+        let of_others = self.tells_of_others(seat);
+        // What the person changed as it was last to be told something is written
+        // anew where that was declined, or goes to it again.
+        let last = self.record.change.as_ref();
+        let lost = last.is_some_and(|last| {
+            let again = last.stage == Stage::Declined || !trusted;
+            last.edited && last.recipient == seat.id && again
+        });
+        let anew = lost || shown == Some(true);
         let stays = self.before.unwrap_or(self.current);
         if alone && slot != stays {
             // The chat moves to it unasked: what it missed, which goes with
@@ -292,21 +327,37 @@ impl Chat<'_> {
                 return Ok(None);
             }
         }
-        // Who comes back to the chat is shown what it would be told too.
-        let goes_on = trusted && slot == stays && again.is_none();
-        if delivery.hand_over.is_none() || goes_on {
+        // ⚠ An agent can come back unnamed, as one after it failed or the chat
+        // is opened again with it: what others were asked and said is shown
+        // before it is told that too.
+        let goes_on = trusted && slot == stays && again.is_none() && !of_others;
+        if shown.is_none() && (delivery.hand_over.is_none() || goes_on) {
             return self.prompt(screen, slot, delivery);
         }
-        // A no leaves the chat with the agent that last had a turn.
-        let no = if slot == stays {
-            "no sends nothing".to_owned()
-        } else {
-            let stays = self.seat(stays).map_or_default(Seat::signed);
-            format!("no sends nothing, and {stays} stays")
+        // A no leaves the chat with the agent that last had a turn. ⚠ One that
+        // stopped has none to go on with.
+        let no = match self.seat(stays) {
+            Ok(last) if last.stopped => {
+                format!(
+                    "no sends nothing and ends the chat, as {} has stopped",
+                    last.signed()
+                )
+            }
+            Ok(last) if slot != stays => format!("no sends nothing, and {} stays", last.signed()),
+            _ => "no sends nothing".to_owned(),
         };
-        let edit = self.may_edit();
-        delivery.question =
-            format!("? Send it to {signed}? yes sends it with your message; {edit}{no}");
+        let edit = self.may_edit(&delivery);
+        let with = match &delivery.hand_over {
+            Some(_) => " with your message",
+            None => "",
+        };
+        delivery.question = format!("? Send it to {signed}? yes sends it{with}; {edit}{no}");
+        if anew {
+            screen.aside(&format!("({ANEW})"))?;
+        }
+        if delivery.hand_over.is_none() {
+            screen.aside("(nothing goes before your message by now)")?;
+        }
         let heading = format!("Before your message, {signed} would be sent this to catch it up:");
         self.put(
             screen,
@@ -356,12 +407,12 @@ impl Chat<'_> {
         self.stays(screen, NOT_SENT, wanted)
     }
 
-    /// What a question says of changing what it shows, where there is a file
-    /// to do so in.
-    fn may_edit(&self) -> &'static str {
-        match self.record.path {
-            Some(_) => "edit lets you change it first; ",
-            None => "",
+    /// What the question about `delivery` says of changing what goes before the
+    /// message, where something does and there is a file to do so in.
+    fn may_edit(&self, delivery: &Delivery) -> &'static str {
+        match (&self.record.path, &delivery.hand_over) {
+            (Some(_), Some(_)) => "edit lets you change it first; ",
+            _ => "",
         }
     }
 
@@ -442,6 +493,47 @@ impl Chat<'_> {
         self.ask(screen, &question, Asked::Send(recipient, delivery))
     }
 
+    /// Has the chat keep what `line` says, or keep it from whom, while the message
+    /// of `asked` is shown for a yes. What would go with that is written anew from
+    /// there, and asked about again: what was shown before never goes.
+    pub(super) fn shown_anew(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        asked: Asked,
+        line: &Line,
+    ) -> Result<Option<Turn>> {
+        let Asked::Send(recipient, delivery) = asked else {
+            return Ok(None);
+        };
+        screen.settle()?;
+        delivery.dropped();
+        let changing = delivery.edited.is_some();
+        let retry = matches!(recipient, Recipient::Retry(_));
+        if !retry && self.record.mark(Stage::Declined).is_err() {
+            screen.aside("(that it was not sent could not be saved for recovery)")?;
+        }
+        let line = Line {
+            text: line.text.clone(),
+            at: line.at,
+        };
+        if let Some(turn) = self.take(screen, line)? {
+            return Ok(Some(turn));
+        }
+        if retry {
+            return self.retry(screen, changing).map(|()| None);
+        }
+        let model = delivery.model.as_deref();
+        let (moved, again) = (delivery.moved, delivery.again);
+        self.send(
+            screen,
+            &delivery.message,
+            model,
+            moved,
+            again,
+            Some(changing),
+        )
+    }
+
     /// `delivery` with what the person changed in it, shown again for a yes:
     /// none where that is what they were shown last.
     fn as_edited(
@@ -469,7 +561,7 @@ impl Chat<'_> {
             let _ = std::fs::remove_file(&path);
             return Ok(Some((recipient, delivery)));
         }
-        delivery.hand_over = now;
+        (delivery.hand_over, delivery.changed) = (now, true);
         if matches!(recipient, Recipient::Open(_)) {
             let saved = self.record.edited(delivery.hand_over.as_deref());
             if saved.is_err() {
@@ -522,9 +614,7 @@ impl Chat<'_> {
     ) -> Result<Option<Turn>> {
         let retry = matches!(recipient, Recipient::Retry(_));
         if !yes {
-            if let Some(path) = &delivery.edited {
-                let _ = std::fs::remove_file(path);
-            }
+            delivery.dropped();
             let wanted = match &recipient {
                 Recipient::Open(slot) => self.seat(*slot)?.signed(),
                 Recipient::Retry(target) => self.called(target),
@@ -560,6 +650,8 @@ impl Chat<'_> {
         // its model.
         self.look(screen)?;
         self.keeps_all_late(screen)?;
+        let id = self.seat(slot)?.id.clone();
+        self.tells_unwatched(screen, &id, false)?;
         self.missed(screen)?;
         if !self.hear_out(screen, slot)? || !self.stands(screen, slot, delivery.model.as_deref())? {
             return Ok(None);
@@ -578,6 +670,9 @@ impl Chat<'_> {
         }
         self.record
             .write(&json!({ "approved": self.seat(slot)?.id }));
+        // ⚠ Who a line behind this one was for before is past, also on a retry:
+        // the chat is with this agent now.
+        self.astray = None;
         self.prompt(screen, slot, delivery)
     }
 }
@@ -621,6 +716,7 @@ impl Chat<'_> {
             recipient_session: to.session.id().to_string(),
             model: delivery.model.clone(),
             context: delivery.hand_over.clone(),
+            edited: delivery.changed,
             message: delivery.message.clone(),
             stage: Stage::Prepared,
             attempts: Vec::new(),
@@ -636,8 +732,8 @@ impl Chat<'_> {
     /// Shows what sending the last hand-off's message again would send, if
     /// nothing says its recipient has it, and asks whether to. ⚠ What goes
     /// before it is what the recipient's session now lacks: the one it was
-    /// first written for may be gone.
-    pub(super) fn retry(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    /// first written for may be gone. So is what the person was `changing`.
+    pub(super) fn retry(&mut self, screen: &mut Screen<'_, '_>, changing: bool) -> Result<()> {
         let last = self.record.change.clone().map(Change::standing);
         let Some(change) = last.filter(Change::cut_short) else {
             return screen.aside("(no interrupted handoff to retry)");
@@ -650,13 +746,15 @@ impl Chat<'_> {
                 printable(id)
             ));
         }
-        let target = Target {
+        let mut target = Target {
             name: self.title_of(id),
             id: id.clone(),
             model: change.model.clone(),
         };
-        // What it lacks rests on whether it opens the session it had here.
-        if slot.is_none() && self.record.sessions.of(id).is_some() {
+        // What it lacks rests on whether it opens the session it had here, and
+        // whether it is told that first on what commands it says it has.
+        let command = change.message.starts_with('/');
+        if slot.is_none() && (command || self.record.sessions.of(id).is_some()) {
             let itself = Target {
                 name: target.name.clone(),
                 id: id.clone(),
@@ -666,29 +764,48 @@ impl Chat<'_> {
             if slot.is_none() {
                 return Ok(());
             }
+            // As it says it is called, now that it is here.
+            target.name = self.title_of(id);
         }
         // What changed in the files outside a turn is part of what it missed.
         self.look(screen)?;
         self.keeps_all_late(screen)?;
+        self.tells_unwatched(screen, id, true)?;
+        if let Some(slot) = slot.filter(|_| command) {
+            self.hear_commands(screen, slot)?;
+        }
         self.share(id);
         let seat = slot.and_then(|slot| self.seat(slot).ok());
         let seen = seat.map_or_else(Seen::default, |seat| seat.standing.seen.clone());
         let name = target.name.clone();
-        let edit = self.may_edit();
-        let delivery = Delivery {
-            hand_over: self.hand_over_to(id, &seen, change.attempts(), change.unknown()),
-            context_through: Some(self.record.entries.len()),
+        let missed = self.hand_over_to(id, &seen, change.attempts(), change.unknown());
+        let (hand_over, context_through) = self.before(id, seat, missed, &change.message);
+        let mut delivery = Delivery {
+            hand_over,
+            context_through,
             held_back: self.held_back(id, &seen),
             again: change.attempts().last().copied(),
             edited: None,
-            question: format!("? Send this to {name}? yes sends it; {edit}no cancels the retry"),
+            changed: false,
+            question: String::new(),
             model: change.model,
             message: change.message,
             moved: false,
             journaled: false,
         };
+        let edit = self.may_edit(&delivery);
+        delivery.question =
+            format!("? Send this to {name}? yes sends it; {edit}no cancels the retry");
         if let Some(model) = &delivery.model {
             screen.aside(&format!("Saved model: {}", printable(model)))?;
+        }
+        if (change.edited || changing) && delivery.hand_over.is_some() {
+            let kept = if change.edited {
+                ": /handoff shows that"
+            } else {
+                ""
+            };
+            screen.aside(&format!("({ANEW}{kept})"))?;
         }
         // The attempt that may have got through stays the last one recorded
         // until the person says yes to another.

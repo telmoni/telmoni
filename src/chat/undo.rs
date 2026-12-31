@@ -160,10 +160,13 @@ impl Files {
                 Some(paths) => paths.contains(&change.path),
                 None => !step.back.contains(&change.path),
             };
-            if !wanted {
+            let said = step.edited.contains(&change.path);
+            // ⚠ Nothing says who changed the others during a review: they are
+            // not among what it can put back.
+            if !wanted || step.review && !said {
                 continue;
             }
-            let unsaid = redo.is_none() && !step.edited.contains(&change.path);
+            let unsaid = redo.is_none() && !said;
             // One put back since is new, whatever it was as the turn ended.
             if unsaid && (step.older.contains(&change.path) || store.older(&change, step.since())) {
                 older.insert(change.path.clone());

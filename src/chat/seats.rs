@@ -70,6 +70,9 @@ pub(super) struct Seat {
     pub(super) reopens: Option<Reopens>,
     /// Whether its agent has said that there is no such session.
     pub(super) lost: bool,
+    /// Whether its agent has stopped, and is there only until another goes on
+    /// in its place: where none does the chat ends with it.
+    pub(super) stopped: bool,
     /// Whether a turn of its was stopped as its session rested, with no word
     /// that the work on that message had begun: it may yet.
     pub(super) stop_owed: bool,
@@ -96,6 +99,16 @@ impl Standing {
     /// Whether it knows the entry `index`, or may.
     pub(super) fn has(&self, index: usize) -> bool {
         self.seen.knows(index) || self.may.knows(index)
+    }
+
+    /// How a session stands that stood so and was then sent all it would have
+    /// `seen` with that, nothing saying what came of it: it is told it again, as
+    /// it may not have it. ⚠ That is written anew, with what the person took out
+    /// where they `changed` it: they never passed that.
+    pub(super) fn unsure(mut self, seen: &Seen, changed: bool) -> Self {
+        self.may.add(seen);
+        self.trusted &= !changed;
+        self
     }
 }
 
@@ -340,11 +353,12 @@ impl Chat<'_> {
         }
     }
 
-    /// The slot of the agent `id`, when the chat has started it.
+    /// The slot of the agent `id`, when the chat has started it. ⚠ One that has
+    /// stopped takes no message, and is started anew.
     pub(super) fn slot_of(&self, id: &str) -> Option<usize> {
         self.seats
             .iter()
-            .find(|seat| seat.id == id)
+            .find(|seat| seat.id == id && !seat.stopped)
             .map(|seat| seat.slot)
     }
 
@@ -354,7 +368,11 @@ impl Chat<'_> {
 
     /// The agent working now, signed with its model.
     pub(super) fn working(&self) -> String {
-        self.seat(self.current).map_or_default(Seat::signed)
+        self.seat(self.current)
+            .map_or_default(|seat| match seat.stopped {
+                true => format!("{}, which has stopped", seat.signed()),
+                false => seat.signed(),
+            })
     }
 
     /// The agent working now, with its mode where it has any.
@@ -458,7 +476,7 @@ impl Chat<'_> {
             // By its id: it may have been named otherwise.
             let seat = self.seat(slot)?;
             let model = target.model.as_ref().and(seat.model()).map(str::to_owned);
-            return self.send(screen, message, model.as_deref(), moved, again);
+            return self.send(screen, message, model.as_deref(), moved, again, None);
         }
         if moved {
             let now = self.working();
@@ -679,9 +697,10 @@ impl Chat<'_> {
             commands: Vec::new(),
             commands_by: None,
             standing: Standing::default(),
-            beside: Beside::default(),
+            beside: Beside::at(self.place.cwd),
             reopens: started.capabilities.reopens(),
             lost: false,
+            stopped: false,
             stop_owed: false,
             had_turn: false,
             said_late: Messages::default(),

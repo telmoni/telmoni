@@ -234,13 +234,59 @@ fn work_that_others_wait_for_can_be_ended_or_let_be() {
                 .to_owned()
         } else {
             format!(
-                "(\"{}\" may go on: nothing waits for it. What it changes is told as changed \
-                 outside a turn, or in ways the agent then at work did not report)\n",
+                "(\"{}\" may go on: nothing but a review waits for it. What it changes is told \
+                 as changed outside a turn, or in ways the agent then at work did not report)\n",
                 left.command
             )
         };
         assert!(hints.contains(&said), "{hints}");
         assert!(drawn.ends_with("TWO\n"), "{drawn}");
+    }
+}
+
+// ⚠ What was let be beside messages is asked about once more before a review,
+// whose findings are of what the files hold: let be there too, it is not again.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_is_let_be_is_asked_about_again_before_a_review() {
+    let left = Left::new();
+    let to = ["to-fake", "to-other"].map(|name| left.checkout.0.join(name));
+    let fake = turns(&to[0], opening(), vec![left.leaves()]);
+    let other = turns(
+        &to[1],
+        opening_as("Other", with_modes("plan")),
+        ["ONE", "TWO", "THREE"].map(|said| vec![chunk(said)]).into(),
+    );
+    let (held, _, hints, _) = chat_with_modes(
+        &left.checkout,
+        fake,
+        vec![("other-acp", "Other", other)],
+        vec![
+            typing("> ", "run it"),
+            typing("> ", "/other look at it"),
+            typing(WAITS, "/keep"),
+            typing("yes or no? ", "yes"),
+            typing("> ", "/reviewer @other check it"),
+            typing(WAITS, "/keep"),
+            typing("yes or no? ", "yes"),
+            typing("> ", "and the tests"),
+            then("> ", || {
+                assert!(left.runs());
+                vec![Event::InputClosed]
+            }),
+        ],
+        Some(&review::configured()),
+    );
+    held.unwrap_or_else(|why| panic!("{why:#}\n{hints}"));
+    let sent = support::prompts(&to[1]);
+    let sent: Vec<_> = sent.iter().map(|sent| sent.last().unwrap()).collect();
+    assert_eq!(sent, ["look at it", "check it", "and the tests"], "{hints}");
+    assert_eq!(hints.matches(WAITS).count(), 2, "{hints}");
+    for said in [
+        "may go on: nothing but a review waits for it. What it changes",
+        "may go on: nothing waits for it. What it changes",
+    ] {
+        assert_eq!(hints.matches(said).count(), 1, "{said}\n{hints}");
     }
 }
 
@@ -278,8 +324,9 @@ fn what_work_that_is_let_be_changes_is_told_as_nothing_the_agent_at_work_did() {
         ],
     );
     held.unwrap();
-    let kept = "(\"./watch.sh &\" may go on: nothing waits for it. What it changes is told as \
-                changed outside a turn, or in ways the agent then at work did not report)\n";
+    let kept = "(\"./watch.sh &\" may go on: nothing but a review waits for it. What it changes \
+                is told as changed outside a turn, or in ways the agent then at work did not \
+                report)\n";
     assert!(hints.contains(kept), "{hints}");
     let told = "(1 file changed in this turn in ways Other did not report; ";
     assert!(hints.contains(told), "{hints}");
@@ -659,7 +706,7 @@ fn leaving(
 /// Waits until the agent that keeps `said` has told all it was to, and the
 /// chat has that. ⚠ The chat itself waits meanwhile: a line typed behind this
 /// comes behind all of it.
-fn told_by_now(said: &Path) {
+pub(super) fn told_by_now(said: &Path) {
     let until = Instant::now() + Duration::from_secs(15);
     while !said.exists() {
         assert!(Instant::now() < until, "the agent never said it all");
@@ -817,7 +864,8 @@ fn what_a_v2_agent_left_running_is_told_to_end_once() {
 }
 
 // ⚠ An agent that is gone has nothing going on, whatever one it started had
-// left running: a message that waited for that goes on, by itself.
+// left running: a message that waited for that goes on, by itself. What the one
+// that is gone said is shown before the other is told it all the same.
 #[test]
 fn a_message_that_waited_for_an_agent_that_is_gone_goes_on() {
     for lists in [true, false] {
@@ -844,6 +892,7 @@ fn a_message_that_waited_for_an_agent_that_is_gone_goes_on() {
                     std::fs::write(&ends_it, "").unwrap();
                     vec![]
                 }),
+                typing("yes or no? ", "yes"),
                 ends(),
             ],
         );
@@ -853,7 +902,8 @@ fn a_message_that_waited_for_an_agent_that_is_gone_goes_on() {
         assert_eq!(hints.matches(&waits).count(), 1, "{all}");
         let gone = "(Second stopped; naming it again starts it anew)\n";
         assert!(drawn.contains(gone), "{all}");
-        let over = "(nothing goes on in the background now: going on)\n";
+        let over = "(nothing goes on in the background now: going on)\n\
+                    Before your message, Fake would be sent this to catch it up:\n";
         assert!(hints.contains(over), "{all}");
         let sent = support::prompts(&to);
         assert_eq!(sent.len(), 2, "{all}");
@@ -905,8 +955,8 @@ fn the_command_a_started_agent_left_running_can_be_ended_or_let_be() {
         let said = if says == "/stop" {
             "(ending Fake with what it has going, and starting it again)\n"
         } else {
-            "(\"make serve\" may go on: nothing waits for it. What it changes is told as \
-             changed outside a turn, or in ways the agent then at work did not report)\n"
+            "(\"make serve\" may go on: nothing but a review waits for it. What it changes is \
+             told as changed outside a turn, or in ways the agent then at work did not report)\n"
         };
         assert!(hints.contains(said), "{all}");
         assert_eq!(support::prompts(&to).len(), 1, "{all}");

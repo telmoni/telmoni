@@ -2,11 +2,11 @@
 //! nothing else is at work here until it is over: neither another agent of this
 //! chat nor, by the folder this chat then holds, one of another chat.
 //!
-//! ⚠ Not every agent can say what goes on. On Linux the commands it ran are
-//! looked for among all that still runs below it: elsewhere only its word
-//! counts.
+//! ⚠ Not every agent can say what goes on. On Linux the commands it ran, and
+//! what those left behind, are looked for among all that still runs below it:
+//! elsewhere only its word counts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use super::seats::Seat;
 use super::shell::started;
 use super::{Chat, Event};
 use crate::acp::Goes;
-use crate::keeper::{Below, below};
+use crate::keeper::Below;
 
 /// How often what goes on is looked at again.
 const LOOK: Duration = Duration::from_millis(250);
@@ -45,15 +45,28 @@ struct Ran {
 /// What an agent ran, and what of it the person lets be.
 #[derive(Default)]
 pub(super) struct Beside {
+    /// The folder it works in.
+    folder: PathBuf,
     /// The commands it ran, the last of them last, each once.
     ran: Vec<Ran>,
-    /// What the person has said may go on beside anything, by its name.
+    /// What the person has said may go on beside messages, by its name, and
+    /// what of that beside a review too.
     kept: Vec<String>,
+    kept_in_review: Vec<String>,
     /// What it was last said to have going, each by its name.
     said: Vec<String>,
 }
 
 impl Beside {
+    /// That of an agent which has yet to run anything in `folder`.
+    pub(super) fn at(folder: &Path) -> Self {
+        let whole = folder.canonicalize();
+        Self {
+            folder: whole.unwrap_or_else(|_| folder.to_owned()),
+            ..Self::default()
+        }
+    }
+
     /// It was said to have `named` going, as its turn ended or since.
     pub(super) fn said(&mut self, named: &[String]) {
         self.said = named.to_vec();
@@ -63,6 +76,7 @@ impl Beside {
     /// it is over, the next of its name is new.
     pub(super) fn lets_be_only(&mut self, going: &[String]) {
         self.kept.retain(|name| going.contains(name));
+        self.kept_in_review.retain(|name| going.contains(name));
     }
 
     /// Keeps that its agent ran `command`.
@@ -77,11 +91,18 @@ impl Beside {
 
 impl Seat {
     /// What goes on beside its turns, each by its name as that is shown: what
-    /// its agent says does, and the commands it ran that still run.
+    /// its agent says does, and the commands it ran that still run, or left
+    /// something running here. ⚠ What a script started goes on once that is
+    /// over, and no command says it; what the agent has for itself is still its
+    /// own, and a program that serves all of the computer works elsewhere.
     pub(super) fn goes_on(&self) -> Vec<String> {
         let mut all = named(&self.session.background());
         if !self.beside.ran.is_empty() {
-            let still = still_run(&self.beside.ran, &below(self.agent.id()));
+            let left = |one: &Below| {
+                let here = |at: PathBuf| at.starts_with(&self.beside.folder);
+                self.agent.is_left(one) && one.folder().is_some_and(here)
+            };
+            let still = still_run(&self.beside.ran, &self.agent.below(), left);
             for name in still.iter().map(|command| quoted(command)) {
                 if !all.contains(&name) {
                     all.push(name);
@@ -105,11 +126,15 @@ impl Seat {
         self.goes_on()
     }
 
-    /// What of [`Self::goes_on`] keeps others waiting: all that the person has
-    /// not said may go on, where it can change files.
-    pub(super) fn keeps_waiting(&self) -> Vec<String> {
+    /// What of [`Self::goes_on`] keeps others waiting, or a `review`: all that
+    /// the person has not said may go on beside that, where it can change files.
+    pub(super) fn keeps_waiting(&self, review: bool) -> Vec<String> {
         let mut all = self.goes_on();
-        all.retain(|name| !self.beside.kept.contains(name));
+        let kept = match review {
+            true => &self.beside.kept_in_review,
+            false => &self.beside.kept,
+        };
+        all.retain(|name| !kept.contains(name));
         all
     }
 }
@@ -144,23 +169,26 @@ fn quoted(name: &str) -> String {
     }
 }
 
-/// Which of the commands `ran` still run, by what `runs` below their agent.
-fn still_run<'r>(ran: &'r [Ran], runs: &[Below]) -> Vec<&'r str> {
+/// Which of the commands `ran` still run, by what `runs` below their agent, and
+/// what one that is over `left` running, by what that was started as.
+fn still_run(ran: &[Ran], runs: &[Below], left: impl Fn(&Below) -> bool) -> Vec<String> {
     let is = |one: &Below| {
         let said: Vec<Vec<String>> = one.args.iter().map(|arg| words(arg)).collect();
         let whole = said.concat();
-        let its = ran.iter().rev().find(|ran| ran.is(one, &said, &whole))?;
-        Some((one.id, its.command.as_str()))
+        let its = ran.iter().rev().find(|ran| ran.is(one, &said, &whole));
+        let name = its.map(|ran| ran.command.clone());
+        let name = name.or_else(|| left(one).then(|| one.args.join(" ")));
+        Some((one.id, name?))
     };
-    let found: Vec<(u32, &str)> = runs.iter().filter_map(is).collect();
+    let found: Vec<(u32, String)> = runs.iter().filter_map(is).collect();
     let above = |id: u32| runs.iter().find(|one| one.id == id).map(|one| one.parent);
     let mut still = Vec::new();
-    for &(id, command) in &found {
+    for (id, command) in &found {
         // What a command started is part of it, whatever it is called.
-        let mut parents = std::iter::successors(above(id), |&id| above(id));
+        let mut parents = std::iter::successors(above(*id), |&id| above(id));
         let part = parents.any(|parent| found.iter().any(|(one, _)| *one == parent));
-        if !part && !still.contains(&command) {
-            still.push(command);
+        if !part && !still.contains(command) {
+            still.push(command.clone());
         }
     }
     still
@@ -288,7 +316,9 @@ impl Chat<'_> {
     }
 
     /// Waits until no other agent has work going beside its turns. False if
-    /// the person stopped waiting or the agent stopped.
+    /// the person stopped waiting or the agent stopped. ⚠ What they let be
+    /// before is waited for again where the one in `slot` is to review: what it
+    /// finds is of files that nothing should change meanwhile.
     pub(super) fn alone(
         &mut self,
         screen: &mut Screen<'_, '_>,
@@ -302,8 +332,10 @@ impl Chat<'_> {
                 Some(_) => {}
                 None => self.hear_deferred(screen, true)?,
             }
+            let its = slot.and_then(|slot| self.seat(slot).ok());
+            let review = its.is_some_and(|seat| self.reviews(&seat.id));
             let others = self.seats.iter().filter(|seat| Some(seat.slot) != slot);
-            let going = others.map(|seat| (seat.title.clone(), seat.keeps_waiting()));
+            let going = others.map(|seat| (seat.title.clone(), seat.keeps_waiting(review)));
             let going: Vec<_> = going.filter(|(_, all)| !all.is_empty()).collect();
             if going.is_empty() {
                 if !said.is_empty() {
@@ -323,7 +355,11 @@ impl Chat<'_> {
             }
             match self.says_of_it() {
                 Some(Says::Stop) => self.stop_beside(screen, slot)?,
-                Some(Says::Keep) => self.keep_beside(screen, slot)?,
+                Some(Says::Keep) => {
+                    self.keep_beside(screen, slot, review)?;
+                    // It is not over: that is not said of it.
+                    said.clear();
+                }
                 None if self.waits(screen, LOOK, wait)? => {}
                 None => return Ok(false),
             }
@@ -427,27 +463,37 @@ impl Chat<'_> {
     }
 
     /// Lets what agents have going on beside their turns, but for the one in
-    /// `but`, go on beside anything: nobody waits for it from here on.
+    /// `but`, go on beside messages, and beside a `review` where one waited for
+    /// it: that is not waited for from here on.
     pub(super) fn keep_beside(
         &mut self,
         screen: &mut Screen<'_, '_>,
         but: Option<usize>,
+        review: bool,
     ) -> Result<()> {
         let mut kept = Vec::new();
         for seat in &mut self.seats {
             let going = seat.goes_on();
             // Of what is over nothing is kept: the next of that name is new.
-            seat.beside.kept.retain(|name| going.contains(name));
+            seat.beside.lets_be_only(&going);
             if Some(seat.slot) != but {
                 kept.extend(going.iter().cloned());
+                if review {
+                    seat.beside.kept_in_review.clone_from(&going);
+                }
                 seat.beside.kept = going;
             }
         }
         if kept.is_empty() {
             return screen.aside(NOTHING);
         }
+        let waits = if review {
+            "nothing"
+        } else {
+            "nothing but a review"
+        };
         screen.aside(&format!(
-            "({} may go on: nothing waits for it. What it changes is told as changed outside a \
+            "({} may go on: {waits} waits for it. What it changes is told as changed outside a \
              turn, or in ways the agent then at work did not report)",
             kept.join(", ")
         ))
@@ -490,7 +536,7 @@ mod tests {
                 (11, 10, args),
                 (12, 11, &["node", "vite.js"]),
             ]);
-            still_run(&[Ran::new(command.to_owned())], &runs).len()
+            still_run(&[Ran::new(command.to_owned())], &runs, |_| false).len()
         };
         for (command, args) in [
             ("npm run dev", &["/bin/bash", "-c", "npm run dev"][..]),
@@ -555,8 +601,29 @@ mod tests {
             (12, 11, &["npm run dev"]),
             (13, 12, &["sh", "-c", "vite"]),
         ]);
-        assert_eq!(still_run(&ran, &runs), ["npm run dev"]);
-        assert_eq!(still_run(&ran, &runs[3..]), ["sh -c vite"]);
-        assert!(still_run(&ran, &runs[..1]).is_empty());
+        let still = |runs: &[Below]| still_run(&ran, runs, |_| false);
+        assert_eq!(still(&runs), ["npm run dev"]);
+        assert_eq!(still(&runs[3..]), ["sh -c vite"]);
+        assert!(still(&runs[..1]).is_empty());
+    }
+
+    /// What a script left behind is named by what it was started as, but where a
+    /// command says it; what it started is part of it.
+    #[test]
+    fn what_outlives_the_command_that_started_it_is_found() {
+        let ran = ["./start.sh", "python3 b.py &"].map(|one| Ran::new(one.to_owned()));
+        let runs = runs(&[
+            (10, 1, &["agent"]),
+            (11, 1, &["python3", "a.py", "--port", "80"]),
+            (12, 11, &["python3", "worker.py"]),
+            (13, 1, &["python3", "b.py"]),
+            (14, 10, &["helper"]),
+        ]);
+        let left = |one: &Below| one.parent == 1 && one.id != 10;
+        assert_eq!(
+            still_run(&ran, &runs, left),
+            ["python3 a.py --port 80", "python3 b.py &"]
+        );
+        assert_eq!(still_run(&ran, &runs, |_| false), ["python3 b.py &"]);
     }
 }

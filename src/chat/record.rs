@@ -105,6 +105,8 @@ pub(super) struct Told {
     pub(super) unnamed: String,
     /// The number of the message it names a turn by, where it does.
     pub(super) asked: Option<usize>,
+    /// It is what an agent said once its turn was over.
+    pub(super) late: bool,
 }
 
 /// The chat as it happened, for catching agents up and reopening it. ⚠ It
@@ -415,6 +417,7 @@ fn entries(rows: &[Value]) -> Vec<Entry> {
                     names: read_paths(line.get("names")),
                     unnamed: text(line, "unnamed").unwrap_or(told).to_owned(),
                     asked: asked(line),
+                    late: line.get("late").is_some(),
                 }));
             }
             let said = text(line, "text")?.to_owned();

@@ -376,12 +376,19 @@ impl Told {
     pub(crate) fn answered(&mut self, id: &Value, refuses: Option<bool>) -> Option<Vec<Happened>> {
         let its = |open: &Open| open.request.id == *id;
         let mut calls = self.calls.iter_mut();
-        let Some(held) = calls.find(|held| held.open.iter().any(its)) else {
+        let asked = calls.find_map(|held| {
+            let at = held.open.iter().position(its)?;
+            let open = held.open.remove(at);
+            Some((held, open.request.call))
+        });
+        let Some((held, asked)) = asked else {
             // It was about no call, or none that is still held.
             return (refuses == Some(true)).then(Vec::new);
         };
-        held.open.retain(|open| !its(open));
-        held.no = refuses.unwrap_or(held.no);
+        if let Some(refuses) = refuses {
+            held.no = refuses;
+            Arc::make_mut(&mut held.call).answered(&asked, refuses);
+        }
         if !held.no || !held.open.is_empty() {
             return None;
         }

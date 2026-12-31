@@ -61,10 +61,11 @@ pub(super) struct Turn {
     work: Option<Work>,
     /// Which entry of the record its message is.
     entry: usize,
-    /// How the agent stood before it was sent that, and whether it was caught
-    /// up with it.
+    /// How the agent stood before it was sent that, whether it was caught up
+    /// with it, and whether the person changed what caught it up.
     stood: Standing,
     caught_up: bool,
+    changed: bool,
     pending_handoff: bool,
     /// Whether the agent has begun on it: it then has what it was sent.
     pub(super) begun: bool,
@@ -78,6 +79,8 @@ pub(super) struct Turn {
     said: Messages,
     /// Its tool calls that said they change files, in the order they began.
     calls: Vec<Reported>,
+    /// Those that have begun and are not done, each with whose it is.
+    going: Vec<(Source, Arc<Call>)>,
     /// What its agent has said its model calls used, added up; and what the
     /// answer that ended it said it used in all.
     used: Option<Tokens>,
@@ -165,7 +168,7 @@ impl Turn {
     pub(super) fn called(&mut self, source: &Source, call: &Call, begins: bool) {
         // ⚠ What it prints meanwhile parts nothing that is said around it:
         // that is drawn with its end.
-        if begins || call.status.is_over() && !call.output().running {
+        if begins || call.is_done() {
             self.said.breaks();
         }
         if call.status.is_undone() && !call.is_given_up() {
@@ -209,6 +212,16 @@ impl Turn {
         }
     }
 
+    /// Keeps `call`, of `source`, as one that has begun, until it is done: as it
+    /// was last told of, or asked for.
+    pub(super) fn goes_on(&mut self, source: &Source, call: &Arc<Call>) {
+        let its = |held: &(Source, Arc<Call>)| held.0 == *source && held.1.id == call.id;
+        self.going.retain(|held| !its(held));
+        if call.has_begun() && !call.is_done() {
+            self.going.push((source.clone(), Arc::clone(call)));
+        }
+    }
+
     /// The call `id` of `session` is not to be made, or was not: what it said
     /// it changes is no change.
     pub(super) fn unmade(&mut self, session: &str, id: &str) {
@@ -224,7 +237,10 @@ impl Turn {
             AgentEvent::Text(message) if own => {
                 self.said.hear(message, false);
             }
-            AgentEvent::ToolCall(ToolCall { begins, call }) => self.called(source, call, *begins),
+            AgentEvent::ToolCall(ToolCall { begins, call }) => {
+                self.goes_on(source, call);
+                self.called(source, call, *begins);
+            }
             AgentEvent::Agent(started) if started.status.is_over() => self.said.breaks(),
             _ => {}
         }
@@ -301,6 +317,8 @@ impl Chat<'_> {
         }
         let moved = delivery.moved || slot != self.current;
         self.select(slot);
+        // One that stopped was there only until another had its place.
+        self.seats.retain(|seat| !seat.stopped);
         let hand_over = delivery.hand_over.as_deref();
         let caught_up = hand_over.map(|text| count(text.chars().count() as u64));
         let notice = match (moved, caught_up) {
@@ -313,15 +331,11 @@ impl Chat<'_> {
             )),
             (false, None) => None,
         };
+        // ⚠ Nothing else goes with the message: the person is shown the one, and
+        // the other is theirs.
+        let sent = hand_over.into_iter().chain([delivery.message.as_str()]);
         let block = |text: &str| json!({ "type": "text", "text": text });
-        let mut prompt: Vec<Value> = hand_over.into_iter().map(block).collect();
-        // ⚠ The agent reads the message before the chat has said anything of
-        // it. Nothing goes before a command of its own.
-        let again = delivery
-            .context_through
-            .and(self.says_again(&id, &delivery.message));
-        prompt.extend(again.as_deref().map(block));
-        prompt.push(block(&delivery.message));
+        let prompt: Vec<Value> = sent.map(block).collect();
         if let Some(hand_over) = hand_over {
             self.record
                 .write(&json!({ "handOver": id, "text": hand_over }));
@@ -335,6 +349,7 @@ impl Chat<'_> {
         let row = with(row, "snapshot", seen);
         let row = with(row, "notes", self.files.noted(seen));
         let row = with(row, "began", seen.map(|_| millis()));
+        let row = with(row, "review", self.reviews(&id).then_some(true));
         let row = with(row, "attempt", self.record.attempt(handoff, index));
         self.files.heed(&row);
         if let Some(live) = screen.live {
@@ -356,15 +371,20 @@ impl Chat<'_> {
         let source = self.source(slot, Arc::from(session.as_str()), Some(number))?;
         screen.begin_turn(&source);
         let seat = self.seat_mut(slot)?;
-        let request = seat.agent.request(
-            "session/prompt",
-            json!({ "sessionId": session, "prompt": prompt }),
-        );
         if let Some(through) = delivery.context_through {
             seat.standing.trusted = true;
             seat.standing.seen.caught_up(through, delivery.held_back);
         }
         seat.standing.seen.spoke(index);
+        // ⚠ Kept before it goes: where this program is ended in the turn, no
+        // later row says what is in the session.
+        let unsure = stood.clone().unsure(&seat.standing.seen, delivery.changed);
+        self.keep_session(slot, unsure);
+        let seat = self.seat_mut(slot)?;
+        let request = seat.agent.request(
+            "session/prompt",
+            json!({ "sessionId": session, "prompt": prompt }),
+        );
         (seat.stop_owed, seat.had_turn) = (false, true);
         let work = seat.session.turn(number);
         let title = seat.title.clone();
@@ -389,6 +409,7 @@ impl Chat<'_> {
             entry: index,
             stood,
             caught_up: delivery.hand_over.is_some(),
+            changed: delivery.changed,
             pending_handoff: handoff,
             begun: false,
             cancelling: false,
@@ -396,6 +417,7 @@ impl Chat<'_> {
             asks: VecDeque::new(),
             said: Messages::default(),
             calls: Vec::new(),
+            going: Vec::new(),
             used: None,
             in_all: None,
         }))
@@ -598,28 +620,17 @@ impl Chat<'_> {
         }
         let closed = self.close(screen, &mut turn, &result);
         let after = self.snapshot(screen);
-        let reviewed = self.seat(slot).is_ok_and(|seat| self.reviews(&seat.id));
-        let before = self.files.begun.as_ref();
-        let before = before.and_then(|begun| begun.before.clone());
-        // A snapshot cannot say who changed a file during a review.
-        // Keep those changes separate from the reviewer's undo history.
-        let files = if reviewed {
-            before.as_deref()
-        } else {
-            after.as_ref().ok().and_then(Option::as_deref)
-        };
-        let (changed, kept) = self.ended(&turn, &result, files);
+        let review = self.files.begun.clone().filter(|begun| begun.review);
+        let seen = after.as_ref().ok().and_then(Option::as_deref);
+        let (changed, kept) = self.ended(&turn, &result, seen);
         let used = turn.used;
         self.stood(turn, failed, &result);
         let after = closed.and(after)?;
-        self.missed(screen)?;
-        if reviewed && after.is_some() && before != after {
+        if let Some(review) = review {
             let title = self.seat(slot)?.title.clone();
-            screen.note(&format!(
-                "(⚠ files here changed while {title} reviewed them. Check the findings against the current files.)"
-            ))?;
-            self.look_during_review(screen)?;
+            self.reviewed(screen, &title, review.before, after.as_deref())?;
         }
+        self.missed(screen)?;
         self.tell_kept(screen, &kept)?;
         self.shared_again(screen)?;
         if let Some(line) = self.back_after(&result) {
@@ -690,7 +701,9 @@ impl Chat<'_> {
         self.reports(turn.slot, given_up)?;
         self.report(&source, &AgentEvent::TurnEnded(result.clone()));
         let ended = screen.end_turn(&source, result, keeps_refused, &title, &goes_on, &named);
-        said.and(refused).and(heard).and(ended)
+        let mut going = turn.going.iter();
+        let left = going.try_for_each(|(source, call)| screen.leaves(source, call, &title));
+        said.and(refused).and(heard).and(ended).and(left)
     }
 
     /// Hears what the agent of `turn` says just behind the answer that ended
@@ -734,15 +747,14 @@ impl Chat<'_> {
             return;
         };
         let received = turn.received();
-        let mut before = turn.stood;
         let refused = matches!(result, Ok(Stop::Refusal));
+        let mut sent = seat.standing.seen.clone();
+        sent.spoke(index);
+        let before = turn.stood.unsure(&sent, turn.changed);
         if failed || refused {
             // ⚠ Whatever is sent again: its session may have all of this, for as
             // long as there is one.
-            let mut sent = seat.standing.seen.clone();
-            sent.spoke(index);
             seat.standing.may.add(&sent);
-            before.may.add(&sent);
         }
         if turn.caught_up && failed && !received {
             // It took nothing in: all of it goes again, shown first again.
@@ -753,6 +765,7 @@ impl Chat<'_> {
                 // what went with it goes again, without what was refused.
                 seat.standing.seen = before.seen.clone();
                 seat.standing.seen.spoke(turn.entry);
+                seat.standing.trusted &= !turn.changed;
             }
             seat.standing.seen.spoke(index);
         }
@@ -828,8 +841,11 @@ impl Chat<'_> {
             .as_ref()
             .and_then(|account| all_saved(&account.older));
         let row = with(row, "older", older);
-        // Keep the actual paths so a later hand-over can check them again.
+        // Keep the actual paths so a later hand-over can check them again. ⚠ None
+        // of a review: nothing says they are of its agent's turn.
+        let review = self.files.begun.as_ref().is_some_and(|begun| begun.review);
         let unsaid: Vec<_> = account
+            .filter(|_| !review)
             .into_iter()
             .flat_map(|account| account.others)
             .map(|change| (change.how(), change.path))

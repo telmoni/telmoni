@@ -559,6 +559,7 @@ fn what_is_excluded_reaches_its_agent_by_no_way() {
             "yes",
             "/include 2 @other",
             "and with it",
+            "yes",
         ]),
     );
     let [without, with] = came.other.as_slice() else {
@@ -582,6 +583,89 @@ fn what_is_excluded_reaches_its_agent_by_no_way() {
     }
     assert!(!told.contains("look into it"), "{told}");
     assert!(!free(&read()), "{}", read());
+}
+
+// What another agent was asked and said is shown before the one that goes on is
+// told it. Kept from that one, it is no reason to ask: all it is told then is
+// what the person did.
+#[test]
+fn nothing_is_asked_over_what_an_agent_is_not_told() {
+    for kept in [false, true] {
+        let mut lines = vec!["plan it", "/other build it", "yes"];
+        if kept {
+            lines.extend(["/exclude 3", "/exclude 4"]);
+        }
+        lines.extend(["/note constraint: use tabs", "go on"]);
+        if !kept {
+            lines.push("yes");
+        }
+        let came = between(
+            &Checkout::new(),
+            vec![vec![chunk("a plan")], vec![chunk("so")]],
+            // It is gone in its first turn, and the chat is back with Fake.
+            vec![vec![chunk("half"), Step::Exit(1)]],
+            in_turn(&lines),
+        );
+        let asks = came.hints.matches("? Send it to Fake? yes").count();
+        assert_eq!(asks, usize::from(!kept), "{}", came.hints);
+        let [_, last] = came.fake.as_slice() else {
+            panic!("{:?}\n{}", came.fake, came.hints);
+        };
+        assert_eq!(last[1], "go on");
+        assert!(last[0].contains("use tabs"), "{last:?}");
+        assert_eq!(last[0].contains("> half\n"), !kept, "{last:?}");
+    }
+}
+
+// ⚠ An agent is told a long answer of another in short, and all of it once that
+// is pinned: that is shown first too, also where the agent has passed a hand-over
+// before. A pin of its own words, an instruction, and a pin that is kept from it
+// or taken off again tell it nothing of another's.
+#[test]
+fn what_a_pin_tells_of_another_agent_is_shown_first() {
+    let filler = "It walks through the parser once more.\n".repeat(200);
+    let long = format!("I read it.\n{filler}BURIED\n{filler}{filler}{filler}The end.");
+    let told = |pins: &[&'static str], asks: bool| {
+        let mut lines = vec!["plan it", "/other build it", "yes"];
+        lines.extend(pins);
+        lines.push("go on");
+        if asks {
+            lines.push("yes");
+        }
+        let came = between(
+            &Checkout::new(),
+            vec![vec![chunk(&long)]],
+            vec![vec![chunk("built")], vec![chunk("so")]],
+            in_turn(&lines),
+        );
+        let [first, last] = came.other.as_slice() else {
+            panic!("{pins:?}: {:?}\n{}", came.other, came.hints);
+        };
+        assert!(!first.concat().contains("BURIED"), "{pins:?}: {first:?}");
+        assert_eq!(last.last().unwrap(), "go on", "{pins:?}");
+        let asked = came.hints.matches("? Send it to Other? yes").count();
+        assert_eq!(asked, 1 + usize::from(asks), "{pins:?}: {}", came.hints);
+        let whole = pins == ["/pin 2"];
+        assert_eq!(
+            last.concat().contains("BURIED"),
+            whole,
+            "{pins:?}: {last:?}"
+        );
+        assert_eq!(came.hints.contains("BURIED"), whole, "{pins:?}");
+    };
+    std::thread::scope(|scope| {
+        for (pins, asks) in [
+            (&["/pin 2"][..], true),
+            (&["/pin 1"], true),
+            (&["/pin 4"], false),
+            (&["/pin never push"], false),
+            (&["/pin 2", "/unpin 2"], false),
+            (&["/exclude 2 @other", "/pin 2"], false),
+        ] {
+            let told = &told;
+            scope.spawn(move || told(pins, asks));
+        }
+    });
 }
 
 // A message is not told as the chat's task to one it is kept from, though it
@@ -644,6 +728,54 @@ fn excluding_says_what_it_cannot_do() {
     }
 }
 
+// ⚠ An answer that is told in short is kept from an agent like any: neither the
+// lines picked from it, nor what the chat kept of them, nor the whole of it is in
+// what the agent would be sent, is sent, or can read of the chat. Also where the
+// message is tried again, and in a chat reopened. An agent it is not kept from is
+// told those lines each time, and has all of it to read.
+#[test]
+fn a_long_answer_that_is_excluded_is_in_no_summary_and_no_copy() {
+    let filler = |from: usize| -> String {
+        let lines = (from..from + 900).map(|n| format!("Row {n} walks through the parser.\n"));
+        lines.collect()
+    };
+    let long = format!(
+        "I read all of it.\n{}We decided on the key SECRET-ONE.\nDecision: use SECRET-TWO\n\
+         Rejected: SECRET-THREE, as it is slow\n{}That is the plan.",
+        filler(0),
+        filler(900)
+    );
+    let fails = || vec![vec![shell("[ -e ../ran ] || { : >../ran; exit 1; }")]];
+    for excluded in [true, false] {
+        let checkout = Checkout::new();
+        let mut lines = vec!["look into it"];
+        lines.extend(excluded.then_some("/exclude 2 @other"));
+        lines.extend(["/brief other", "/other review it", "yes", "/retry", "yes"]);
+        let mut read = Vec::new();
+        for (first, lines) in [
+            (vec![vec![chunk(&long)]], lines),
+            (vec![], vec!["/brief other", "/other once more", "yes"]),
+        ] {
+            let came = between(&checkout, first, fails(), in_turn(&lines));
+            assert_eq!(came.other.len(), if read.is_empty() { 2 } else { 1 });
+            read.push(part(&came.hints, "Other would be sent:\n", "\n> ").to_owned());
+            read.extend(came.other.concat());
+            read.push(copy_of_other(&checkout));
+        }
+        // The messages themselves are the person's own words.
+        read.retain(|text| !["review it", "once more"].contains(&text.as_str()));
+        assert_eq!(read.len(), 7);
+        for text in &read {
+            for secret in ["SECRET-ONE", "SECRET-TWO", "SECRET-THREE"] {
+                assert_eq!(text.contains(secret), !excluded, "{secret} in {text}");
+            }
+            let short = text.contains("answered, in short (");
+            assert_eq!(short, !excluded && !text.contains("Row 1799 "), "{text}");
+        }
+        assert_eq!(copy_of_other(&checkout).contains("Row 1799 "), !excluded);
+    }
+}
+
 // What an agent would be sent can be changed before it goes, for an agent that
 // comes back to the chat too: it is shown again as it was changed, and only
 // that is sent.
@@ -685,6 +817,8 @@ fn a_hand_over_can_be_changed_before_it_is_sent() {
     );
     assert_eq!(came.other, [["only this\n", "two"]]);
     assert_eq!(came.fake, [vec!["one"], vec!["three"]]);
+    // Each that was changed got through: none is written anew.
+    assert!(!came.hints.contains("written anew"), "{}", came.hints);
     assert!(!file.exists());
     for said in [
         &*format!(
@@ -718,6 +852,502 @@ fn a_hand_over_can_be_changed_before_it_is_sent() {
             &json!({ "change": 2, "context": null }),
         ]
     );
+
+    // Nor does a chat that ends with the question open.
+    let mut thens = in_turn(&["/other four", "edit"]);
+    thens.pop();
+    thens.push(then("yes or no? ", || {
+        assert!(file.exists());
+        vec![Event::InputClosed]
+    }));
+    let came = between(&checkout, vec![], vec![], thens);
+    let said = "(the message shown for a yes was not sent)\n";
+    assert!(came.hints.contains(said), "{}", came.hints);
+    assert!(!file.exists());
+}
+
+/// What was quoted under `heading`, line by line.
+fn quoted(shown: &str, heading: &str) -> String {
+    let lines = part(shown, &format!("{heading}\n"), "\nYour message:\n").lines();
+    lines
+        .map(|line| format!("{}\n", line.strip_prefix("  | ").unwrap()))
+        .collect()
+}
+
+// ⚠ All that goes before a message is one text, which the person is shown and
+// can change: also the word that their message says again what no longer stands.
+// Nothing goes that they were not shown.
+#[test]
+fn all_that_goes_before_a_message_is_shown_and_can_be_changed() {
+    let heading = "Before your message, Other would be sent this to catch it up:";
+    let warned = "says decision 1 again, which no longer stands: 2 took its place";
+    let lines = [
+        "start",
+        "/note decision: use C++",
+        "/note 1: use Rust",
+        "/other Decision: use C++",
+    ];
+    let checkout = Checkout::new();
+    let answers = || vec![vec![chunk("ok")], vec![chunk("fine")]];
+    let came = between(
+        &checkout,
+        answers(),
+        vec![vec![chunk("b")]],
+        in_turn(&[&lines[..], &["yes"]].concat()),
+    );
+    let [sent] = came.other.as_slice() else {
+        panic!("{:?}", came.other);
+    };
+    let [before, message] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(message, "Decision: use C++");
+    assert!(before.contains(warned), "{before}");
+    assert_eq!(*before, quoted(&came.hints, heading));
+    // What is kept of it is what went.
+    let rows = lines_of_record(&came.record);
+    let of = |key: &str| rows.iter().find_map(|row| row.get(key).cloned()).unwrap();
+    assert_eq!(of("handoff")["context"], json!(before));
+    let went = rows.iter().find(|row| row.get("handOver").is_some());
+    assert_eq!(went.unwrap()["text"], json!(before));
+
+    // Taken out, none of it goes.
+    let checkout = Checkout::new();
+    let file = checkout.0.join("chats/one.handover.md");
+    let mut thens = in_turn(&[&lines[..], &["edit"]].concat());
+    thens.pop();
+    thens.push(then("yes or no? ", || {
+        let there = std::fs::read_to_string(&file).unwrap();
+        assert!(there.contains(warned), "{there}");
+        std::fs::write(&file, "").unwrap();
+        vec![line("yes")]
+    }));
+    thens.extend([typing("yes or no? ", "yes"), ends()]);
+    let came = between(&checkout, answers(), vec![vec![chunk("b")]], thens);
+    assert_eq!(came.other, [["Decision: use C++"]], "{}", came.hints);
+}
+
+// Before a command of an agent's own goes nothing at all, whatever its lines
+// say again: only where a message begins with it does the agent take it.
+#[test]
+fn nothing_goes_before_an_agents_own_command() {
+    let checkout = Checkout::new();
+    let commands = json!({ "availableCommands": [{ "name": "compact", "description": "x" }] });
+    let command = "/compact\nDecision: use C++";
+    let came = between(
+        &checkout,
+        vec![
+            vec![update("available_commands_update", commands), chunk("ok")],
+            vec![chunk("noted")],
+            vec![chunk("smaller")],
+        ],
+        vec![],
+        in_turn(&[
+            "start",
+            "/note decision: use C++",
+            "/note 1: use Rust",
+            "go on",
+            command,
+        ]),
+    );
+    assert_eq!(came.fake.last().unwrap(), &[command], "{}", came.hints);
+
+    // Nor where it is tried again, nothing having said what became of it: there
+    // is nothing to change then, and what the agent missed waits.
+    let checkout = Checkout::new();
+    let kept = checkout.0.join("to-other");
+    let commands = json!({ "availableCommands": [{ "name": "compact", "description": "x" }] });
+    let mut second = vec![Step::Keep(kept.clone())];
+    second.extend(opening_as("Other", serde_json::Value::Null));
+    let asked = || expect(r#""method":"session/prompt""#);
+    second.extend([
+        asked(),
+        update("available_commands_update", commands),
+        done(3, "end_turn"),
+        asked(),
+        Step::Send(json!({ "jsonrpc": "2.0", "id": 4, "result": {} })),
+        asked(),
+        done(5, "end_turn"),
+        asked(),
+        done(6, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let first = vec![vec![chunk("ok")], vec![chunk("FROM FAKE")]];
+    let first = turns(&checkout.0.join("to-fake"), opening(), first);
+    let (held, _, hints, _) = chat_in_among(
+        &checkout,
+        first,
+        vec![("other-acp", "Other", second)],
+        in_turn(&[
+            "one",
+            "/other two",
+            "yes",
+            "/fake three",
+            "yes",
+            "/other /compact",
+            "/retry",
+            "yes",
+            "and now",
+            "yes",
+        ]),
+    );
+    held.unwrap();
+    let sent = support::prompts(&kept);
+    assert_eq!(sent[1..3], [["/compact"], ["/compact"]], "{hints}");
+    assert!(sent[3][0].contains("> FROM FAKE\n"), "{sent:?}");
+    let asked = "Saved message:\n  | /compact\n? Send this to Other? yes sends it; no cancels the \
+                 retry\n";
+    assert!(hints.contains(asked), "{hints}");
+}
+
+// What is sent once more is written anew, without what the person changed in it
+// before: they are told so, however it was changed and also in a chat reopened,
+// and can change it there too.
+#[test]
+fn a_hand_over_tried_again_says_that_it_is_without_what_was_changed() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("chats/one.handover.md");
+    let edited = |text: &'static str| {
+        let file = file.clone();
+        then("yes or no? ", move || {
+            std::fs::write(&file, text).unwrap();
+            vec![line("yes")]
+        })
+    };
+    // Its first two processes end in their first turn.
+    let twice = "[ -e ../twice ] || { [ -e ../once ] && : >../twice; : >../once; exit 1; }";
+    let fails = || vec![vec![shell(twice), chunk("d")]];
+    let told = "(this is written anew, without what you changed in it before: /handoff shows \
+                that)\n";
+    // Changed as it was first sent, and as it was tried again in the chat
+    // reopened: then too in the same chat, and in one reopened.
+    for (text, first, lines, times) in [
+        (
+            "first\n",
+            vec![vec![chunk("a")]],
+            &["one", "/other two", "edit"][..],
+            1,
+        ),
+        ("second\n", vec![], &["/retry", "edit"], 2),
+    ] {
+        let mut thens = in_turn(lines);
+        thens.pop();
+        thens.extend([edited(text), typing("yes or no? ", "yes")]);
+        thens.extend([typing("> ", "/retry"), typing("yes or no? ", "no"), ends()]);
+        let came = between(&checkout, first, fails(), thens);
+        assert_eq!(came.other, [[text, "two"]]);
+        assert_eq!(came.hints.matches(told).count(), times, "{}", came.hints);
+    }
+
+    let again = in_turn(&["/handoff", "/retry", "yes"]);
+    let came = between(&checkout, vec![], fails(), again);
+    assert!(
+        came.hints.contains("Saved context:\n  | second\n"),
+        "{}",
+        came.hints
+    );
+    assert_eq!(came.hints.matches(told).count(), 1, "{}", came.hints);
+    let [sent] = came.other.as_slice() else {
+        panic!("{:?}", came.other);
+    };
+    assert!(sent[0].contains("- #2 Fake answered"), "{sent:?}");
+}
+
+// ⚠ What goes with a message goes again where the agent refused that, and the
+// person passed it already. Not as they changed it: what they took out is in what
+// is written anew, so that is shown first, and that it is without their changes.
+#[test]
+fn what_was_taken_out_of_a_refused_hand_over_never_goes_unseen() {
+    for changes in [true, false] {
+        let checkout = Checkout::new();
+        let (file, to) = (
+            checkout.0.join("chats/one.handover.md"),
+            checkout.0.join("to-other"),
+        );
+        let mut other = vec![Step::Keep(to.clone())];
+        other.extend(opening_as("Other", serde_json::Value::Null));
+        other.extend([
+            expect(r#""method":"session/prompt""#),
+            done(3, "refusal"),
+            expect(r#""method":"session/prompt""#),
+            chunk("ok"),
+            done(4, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        let mut thens = vec![typing("> ", "one"), typing("> ", "/other two")];
+        if changes {
+            thens.push(typing("yes or no? ", "edit"));
+            thens.push(then("yes or no? ", || {
+                std::fs::write(&file, "only this\n").unwrap();
+                vec![line("yes")]
+            }));
+        }
+        thens.extend([typing("yes or no? ", "yes"), typing("> ", "again")]);
+        if changes {
+            thens.push(typing("yes or no? ", "yes"));
+        }
+        thens.push(ends());
+        let fake = turns(
+            &checkout.0.join("to-fake"),
+            opening(),
+            vec![vec![chunk("SECRET")]],
+        );
+        let (held, _, hints, _) =
+            chat_in_among(&checkout, fake, vec![("other-acp", "Other", other)], thens);
+        held.unwrap_or_else(|why| panic!("{why:#}: {hints}"));
+        let sent = support::prompts(&to);
+        let [first, second] = sent.as_slice() else {
+            panic!("{sent:?}\n{hints}");
+        };
+        assert_eq!(first[0].contains("SECRET"), !changes, "{first:?}");
+        assert!(second[0].contains("> SECRET\n"), "{second:?}");
+        assert_eq!(second[1], "again");
+        let anew = "(this is written anew, without what you changed in it before)\n\
+                    Before your message, Other would be sent this to catch it up:\n";
+        assert_eq!(hints.matches(anew).count(), usize::from(changes), "{hints}");
+        assert_eq!(
+            hints.matches("\n  | > SECRET\n").count(),
+            1 + usize::from(changes),
+            "{hints}"
+        );
+    }
+}
+
+// ⚠ What is kept from an agent, or kept in the chat, while its message is shown for
+// a yes holds for that message: what would go is shown again as it is by then, and
+// asked about again, also where nothing is left to go before it. No line that says
+// so waits for the yes: typed ahead of the question, in the turn before it or behind
+// another message, on a retry, or in the place of a changed text.
+#[test]
+fn what_is_kept_while_a_message_is_shown_holds_for_that_message() {
+    let asks = "? Send it to Other? yes";
+    let anew = "(this is written anew, without what you changed in it before)\n";
+    // A line behind a `?` is typed as a question stands, each behind a `+` at once
+    // with the one before it.
+    let holds = |lines: &[&'static str], fails: bool| {
+        let checkout = Checkout::new();
+        let mut thens: Vec<Then<'_>> = Vec::new();
+        let mut lines = lines.iter().peekable();
+        while let Some(text) = lines.next() {
+            let (cue, text) = match text.strip_prefix('?') {
+                Some(text) => ("yes or no? ", text),
+                None => ("> ", *text),
+            };
+            let mut typed = vec![text];
+            while let Some(ahead) = lines.next_if(|next| next.starts_with('+')) {
+                typed.push(&ahead[1..]);
+            }
+            thens.push(then(cue, move || typed.iter().copied().map(line).collect()));
+        }
+        thens.push(ends());
+        let mut second = vec![vec![chunk("B")], vec![chunk("D")]];
+        if fails {
+            second[0].insert(0, shell("[ -e ../ran ] || { : >../ran; exit 1; }"));
+        }
+        let first = vec![vec![chunk("SECRET-ONE")], vec![chunk("SECRET-TWO")]];
+        let came = between(&checkout, first, second, thens);
+        let left = checkout.0.join("chats/one.handover.md");
+        assert!(!left.exists(), "{}", came.hints);
+        came
+    };
+    std::thread::scope(|scope| {
+        for (lines, times) in [
+            (&["one", "/other go", "?/exclude 2 @other", "?yes"][..], 2),
+            (&["one", "/other go", "+/exclude 2 @other", "?yes"], 2),
+            (&["one", "+/other go", "+/exclude 2 @other", "?yes"], 2),
+            (
+                &["one", "/other go", "+more", "+/exclude 2 @other", "?yes"],
+                2,
+            ),
+            (
+                &["one", "+/other go", "+more", "+/exclude 2 @other", "?yes"],
+                2,
+            ),
+            (
+                &["one", "/other go", "?edit", "?/exclude 2 @other", "?yes"],
+                3,
+            ),
+        ] {
+            let holds = &holds;
+            scope.spawn(move || {
+                let came = holds(lines, false);
+                let [sent, more @ ..] = came.other.as_slice() else {
+                    panic!("{lines:?}: nothing was sent\n{}", came.hints);
+                };
+                assert!(free(&sent.concat()), "{lines:?}: {sent:?}");
+                assert_eq!(sent.last().unwrap(), "go", "{lines:?}");
+                let behind: &[Vec<String>] = match lines.contains(&"+more") {
+                    true => &[vec!["more".to_owned()]],
+                    false => &[],
+                };
+                assert_eq!(more, behind, "{lines:?}");
+                assert_eq!(came.hints.matches(asks).count(), times, "{}", came.hints);
+                let last = came.hints.rsplit("Before your message, ").next().unwrap();
+                assert!(free(last), "{lines:?}: {last}");
+                let edited = lines.contains(&"?edit");
+                assert_eq!(came.hints.contains(anew), edited, "{}", came.hints);
+            });
+        }
+        scope.spawn(|| {
+            let lines = [
+                "one",
+                "/other go",
+                "?/note constraint: tabs",
+                "?/pin 2",
+                "?yes",
+            ];
+            let came = holds(&lines, false);
+            let told = &came.other[0][0];
+            for said in [
+                "): tabs\n",
+                "Pinned:\n- 2: #2, by Fake, whole:\n> SECRET-ONE\n",
+            ] {
+                assert!(told.contains(said), "{told}");
+            }
+        });
+        for edits in [false, true] {
+            let holds = &holds;
+            scope.spawn(move || {
+                let mut lines = vec!["one", "/other go", "?yes", "/retry"];
+                lines.extend(edits.then_some("?edit"));
+                lines.extend(["?/exclude 2 @other", "?yes"]);
+                let came = holds(&lines, true);
+                let [_, again] = came.other.as_slice() else {
+                    panic!("{:?}\n{}", came.other, came.hints);
+                };
+                assert!(free(&again.concat()), "{again:?}");
+                assert_eq!(again.last().unwrap(), "go");
+                assert_eq!(came.hints.contains(anew), edits, "{}", came.hints);
+            });
+        }
+        // Nothing is left to tell: no line but a yes sends the message.
+        for (answer, sent) in [("?no", 1), ("?yes", 2)] {
+            let holds = &holds;
+            scope.spawn(move || {
+                let before = ["one", "/other go", "?yes", "/fake two", "?yes"];
+                let then = ["/other more", "?/exclude 5 6 @other", answer];
+                let came = holds(&[&before[..], &then].concat(), false);
+                assert_eq!(came.other.len(), sent, "{:?}\n{}", came.other, came.hints);
+                assert_eq!(came.hints.matches(asks).count(), 3, "{}", came.hints);
+                let nothing = "(nothing goes before your message by now)\n";
+                assert_eq!(came.hints.matches(nothing).count(), 1, "{}", came.hints);
+                if let Some(more) = came.other.get(1) {
+                    assert_eq!(more[..], ["more"], "{}", came.hints);
+                }
+            });
+        }
+        // Nor is what was shown first there to send again once the message went.
+        scope.spawn(|| {
+            let lines = [
+                "one",
+                "/other go",
+                "?yes",
+                "/pin 2",
+                "more",
+                "?/exclude 2 @other",
+                "?yes",
+                "/retry",
+            ];
+            let came = holds(&lines, false);
+            let [_, more] = came.other.as_slice() else {
+                panic!("{:?}\n{}", came.other, came.hints);
+            };
+            assert_eq!(more[..], ["more"], "{}", came.hints);
+            let none = "(no interrupted handoff to retry)\n";
+            assert!(came.hints.contains(none), "{}", came.hints);
+        });
+    });
+}
+
+// The lines of a pipe are taken as they stand: what one of them keeps from an agent
+// behind the yes is kept from there on alone.
+#[test]
+fn the_lines_of_a_pipe_hold_in_their_order() {
+    for (lines, kept) in [
+        (["one", "/other go", "/exclude 2 @other", "yes"], true),
+        (["one", "/other go", "yes", "/exclude 2 @other"], false),
+    ] {
+        let checkout = Checkout::new();
+        let to = ["to-fake", "to-other"].map(|name| checkout.0.join(name));
+        let fake = turns(&to[0], opening(), vec![vec![chunk("SECRET-ONE")]]);
+        let other = opening_as("Other", serde_json::Value::Null);
+        let other = turns(&to[1], other, vec![vec![chunk("B")]]);
+        let among = Among {
+            seconds: vec![("other-acp", "Other", other)],
+            others: &Vec::new,
+            recorded: true,
+        };
+        let typed = lines.map(line).into_iter();
+        let typed = typed.chain([Event::InputClosed]).collect();
+        let at_once = (Duration::ZERO, false);
+        let (held, drawn, ..) = chat_among(fake, among, typed, vec![], None, at_once);
+        held.unwrap();
+        let sent = support::prompts(&to[1]);
+        assert_eq!(sent.len(), 1, "{lines:?}\n{drawn}");
+        assert_eq!(free(&sent[0].concat()), kept, "{lines:?}: {sent:?}");
+    }
+}
+
+// A hand-over that was changed and then not sent is written anew for the next
+// message: that what was changed in it is gone is said with it.
+#[test]
+fn what_was_changed_in_a_hand_over_that_was_never_sent_is_said_to_be_gone() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("chats/one.handover.md");
+    let mut thens = in_turn(&["one", "/other two", "edit"]);
+    thens.pop();
+    thens.push(then("yes or no? ", || {
+        std::fs::write(&file, "only this\n").unwrap();
+        vec![line("yes")]
+    }));
+    thens.extend([typing("yes or no? ", "no"), typing("> ", "/other three")]);
+    thens.extend([typing("yes or no? ", "no"), typing("> ", "/other four")]);
+    thens.extend([typing("yes or no? ", "yes"), ends()]);
+    let came = between(
+        &checkout,
+        vec![vec![chunk("SECRET")]],
+        vec![vec![chunk("ok")]],
+        thens,
+    );
+    let anew = "(this is written anew, without what you changed in it before)\n";
+    let (_, two) = came.hints.split_once("Your message:\n  | two\n").unwrap();
+    let (two, three) = two.split_once("  | three\n").unwrap();
+    let (three, four) = three.split_once("  | four\n").unwrap();
+    // Said once: the one after it was never changed.
+    assert_eq!(two.matches(anew).count(), 1, "{}", came.hints);
+    assert!(
+        !three.contains(anew) && !four.contains(anew),
+        "{three}{four}"
+    );
+    assert!(came.other[0][0].contains("> SECRET\n"), "{:?}", came.other);
+}
+
+// One that arrived as it was changed is not said to be gone, as its agent is
+// told more: here, what was kept from it until now.
+#[test]
+fn what_was_changed_in_a_hand_over_that_arrived_is_not_said_to_be_gone() {
+    let checkout = Checkout::new();
+    let file = checkout.0.join("chats/one.handover.md");
+    let mut thens = in_turn(&["one", "/exclude 1 @other", "/other two", "edit"]);
+    thens.pop();
+    thens.push(then("yes or no? ", || {
+        std::fs::write(&file, "only this\n").unwrap();
+        vec![line("yes")]
+    }));
+    thens.push(typing("yes or no? ", "yes"));
+    thens.extend(in_turn(&["/include 1 @other", "three", "yes"]));
+    let came = between(
+        &checkout,
+        vec![vec![chunk("a")]],
+        vec![vec![chunk("b")], vec![chunk("c")]],
+        thens,
+    );
+    let [first, second] = came.other.as_slice() else {
+        panic!("{:?}\n{}", came.other, came.hints);
+    };
+    assert_eq!(first, &["only this\n", "two"]);
+    assert!(second[0].contains("- #1 The developer, to Fake: one\n"));
+    assert!(!came.hints.contains("written anew"), "{}", came.hints);
 }
 
 // How much of its context an agent has left is said before a hand-over is sent
@@ -950,6 +1580,65 @@ fn what_was_corrected_stands_for_no_agent_that_may_not_know_by_what() {
         ),
         "{told}"
     );
+}
+
+// ⚠ A note that an agent may be told is told without what is kept from it: what
+// it took the place of, what took its place, and which message said that it was
+// done. An agent they are not kept from is told each of them.
+#[test]
+fn a_note_is_told_without_what_is_excluded_beside_it() {
+    for excluded in [true, false] {
+        let checkout = Checkout::new();
+        let mut lines = vec![
+            "look into it",
+            "go on",
+            "/note todo: run the tests",
+            "/note 1: use Rust (#4)",
+            "/note decision: tabs",
+            "check it",
+            "/note 4: SECRET-TWO (#9)",
+        ];
+        lines.extend(excluded.then_some("/exclude 2, 9 @other"));
+        lines.extend(["/other Decision: tabs", "yes"]);
+        let came = between(
+            &checkout,
+            vec![
+                vec![chunk("Decision: use SECRET-ONE")],
+                vec![chunk("fine")],
+                vec![chunk("Done 2: as SECRET-THREE says")],
+            ],
+            vec![vec![chunk("d")]],
+            in_turn(&lines),
+        );
+        let told = &came.other[0][0];
+        let copy = copy_of_other(&checkout);
+        for text in [told, &copy] {
+            assert_eq!(free(text), excluded, "{text}");
+            for (alone, with) in [
+                (
+                    "- 3 (#4): use Rust\n",
+                    "  It took the place of 1, said by Fake (#2): use SECRET-ONE\n",
+                ),
+                ("- 2 (#4): run the tests", " (done, says Fake in #9)\n"),
+                (
+                    "keeps a decision (note 4, from #4): tabs\n  (⚠ Its decision 4 no longer \
+                     stands",
+                    ": 5 took its place.)\n",
+                ),
+            ] {
+                assert!(text.contains(alone), "{alone} in {text}");
+                let whole = text.contains(&format!("{alone}{with}"));
+                assert_eq!(whole, !excluded, "{alone}{with} in {text}");
+            }
+        }
+        let again = "says decision 4 again, which no longer stands";
+        let by = if excluded {
+            ". "
+        } else {
+            ": 5 took its place. "
+        };
+        assert!(told.contains(&format!("{again}{by}")), "{told}");
+    }
 }
 
 // ⚠ An agent gives itself and its model any name: none of them reads as word of
@@ -1261,6 +1950,33 @@ fn a_pinned_note_goes_with_the_message_it_came_from() {
         "{}",
         copy_of_other(&checkout)
     );
+}
+
+// ⚠ An agent can read its copy of the chat at any time, so what is excluded is
+// out of that as soon as the person says so, with no message sent after it. It is
+// back in it as soon as they say that.
+#[test]
+fn what_is_excluded_is_out_of_the_copy_at_once() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk(
+            "The key is SECRET-ONE\nDecision: use SECRET-TWO",
+        )]],
+        vec![vec![chunk("seen")]],
+        in_turn(&["look into it", "/other review it", "yes"]),
+    );
+    let copy = copy_of_other(&checkout);
+    assert!(
+        copy.contains("SECRET-ONE") && copy.contains("SECRET-TWO"),
+        "{copy}"
+    );
+    for (line, out) in [("/exclude 2 @other", true), ("/include 2 @other", false)] {
+        between(&checkout, vec![], vec![], in_turn(&[line]));
+        let copy = copy_of_other(&checkout);
+        assert_eq!(free(&copy), out, "{line}\n{copy}");
+        assert!(copy.contains("look into it"), "{line}\n{copy}");
+    }
 }
 
 // ⚠ Whether something was said before goes by what it is and what it says, its

@@ -1,7 +1,7 @@
 //! A chat reopened, or an agent started again in it: each agent goes on in the
 //! session it had where it can, and is sent what it needs where it cannot.
 
-use super::notes::{ends, in_turn};
+use super::notes::{ends, in_turn, part};
 use super::*;
 
 /// How a stand-in opens a session again that it had.
@@ -127,6 +127,17 @@ fn held_once(can: Can) -> Checkout {
     let (held, _, _, _) = chat_in(&checkout, steps, in_turn(&["the first question"]));
     held.unwrap();
     checkout
+}
+
+/// Leaves only the start of the first line of the chat's record that holds
+/// `what`.
+fn damages(checkout: &Checkout, what: &str) {
+    let record = checkout.0.join("chats/one.jsonl");
+    let rows = std::fs::read_to_string(&record).unwrap();
+    let mut rows: Vec<&str> = rows.lines().collect();
+    let at = rows.iter().position(|row| row.contains(what)).unwrap();
+    rows[at] = "{\"at\":";
+    std::fs::write(&record, rows.join("\n") + "\n").unwrap();
 }
 
 /// An agent's words, in the shape of its version.
@@ -255,6 +266,35 @@ fn a_session_that_cannot_be_opened_is_followed_by_one_with_the_history() {
     }
 }
 
+// ⚠ One that could not be opened is not asked for again, also where the new one
+// has its id and the chat ended before anything was sent there: its agent would be
+// taken to know what it was never told.
+#[test]
+fn a_session_that_could_not_be_opened_is_not_asked_for_again() {
+    let can = Can::Resume;
+    let checkout = held_once(can);
+    let gone = json!({ "code": -32002, "message": "Resource not found" });
+    let refuses = vec![
+        can.starts("Fake").into(),
+        can.asked_again(gone),
+        opens(3).into(),
+    ];
+    let refuses = all(checkout.0.join("refuses"), refuses);
+    let (held, ..) = chat_in(&checkout, refuses, vec![ends()]);
+    held.unwrap();
+    let to = checkout.0.join("again");
+    let answers = vec![
+        can.starts("Fake").into(),
+        opens(2).into(),
+        can.turn(3, vec![chunk("SECOND ANSWER")]),
+    ];
+    let lines = in_turn(&["the second question", "yes"]);
+    let (held, ..) = chat_in(&checkout, all(to.clone(), answers), lines);
+    held.unwrap();
+    let sent = support::prompts(&to);
+    assert!(sent[0][0].contains("> FIRST ANSWER\n"), "{sent:?}");
+}
+
 // ⚠ An agent that stops as it opens its old session would do so each time: it
 // is started once more, for a new one, and that is the one opened from then on.
 #[test]
@@ -297,11 +337,17 @@ fn an_agent_that_stops_over_its_old_session_is_started_again_for_a_new_one() {
         .iter()
         .filter(|row| row.get("knows").is_some())
         .collect();
+    // Before each turn what it may have by its end, and after it what it has.
+    let may = |through: usize| json!({ "through": through });
     assert_eq!(
         knows,
         [
+            &json!({ "knows": "fake", "session": "s1", "through": 0, "may": may(1),
+                     "passed": true }),
             &json!({ "knows": "fake", "session": "s1", "through": 2, "passed": true }),
             &json!({ "knows": "fake" }),
+            &json!({ "knows": "fake", "session": "s1", "through": 0, "may": may(3),
+                     "passed": false }),
             &json!({ "knows": "fake", "session": "s1", "through": 4, "passed": true }),
         ]
     );
@@ -381,6 +427,51 @@ fn each_agent_comes_back_in_its_own_session() {
     assert!(!fake[0].contains("- #6 "), "{fake:?}");
 }
 
+// ⚠ A chat can be opened again with another agent than the one that had the
+// last turn there. What others were asked and said since is shown before that
+// one is told it, though it goes on in its session and passed such a yes before.
+#[test]
+fn who_comes_back_to_a_chat_opened_again_is_not_told_of_others_unseen() {
+    let can = Can::Resume;
+    let checkout = Checkout::new();
+    let plays = |name: &str, title: &str, opened: Vec<Step>, says: &str| {
+        let parts = vec![
+            can.starts(title).into(),
+            opened,
+            can.turn(3, vec![chunk(says)]),
+        ];
+        all(checkout.0.join(name), parts)
+    };
+    let other = plays("other-1", "Other", opens(2).into(), "OTHER ONE");
+    let (held, _, _, _) = chat_in_among(
+        &checkout,
+        plays("fake-1", "Fake", opens(2).into(), "FAKE ONE"),
+        vec![("other-acp", "Other", other)],
+        in_turn(&["first", "/other second", "yes"]),
+    );
+    held.unwrap();
+
+    let (held, drawn, hints, _) = chat_in(
+        &checkout,
+        plays("fake-2", "Fake", can.asked_again(json!({})), "FAKE TWO"),
+        in_turn(&["never", "no", "third", "yes"]),
+    );
+    held.unwrap();
+    let shown = "Before your message, Fake would be sent this to catch it up:\n";
+    assert_eq!(hints.matches(shown).count(), 2, "{hints}");
+    assert!(hints.contains("\n  | > OTHER ONE\n"), "{hints}");
+    let asks = "\n? Send it to Fake? yes sends it with your message; edit lets you change it \
+                first; no sends nothing\n";
+    assert_eq!(hints.matches(asks).count(), 2, "{hints}");
+    assert!(drawn.ends_with("FAKE TWO\n"), "{drawn}");
+    let sent = support::prompts(&checkout.0.join("fake-2"));
+    let [told] = sent.as_slice() else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(told[1], "third");
+    assert!(told[0].contains("\n> OTHER ONE\n"), "{told:?}");
+}
+
 // ⚠ A turn that nothing says the end of, its agent or the chat having ended in
 // it, is told of again in the session opened again: that may not have it.
 #[test]
@@ -433,6 +524,231 @@ fn a_message_cut_short_is_told_again_in_the_session_opened_again() {
     assert!(!told.contains("- #2 "), "{told}");
 }
 
+/// What a stand-in does in a turn for the chat of `checkout` to be as if killed
+/// there, and what makes it so once that is over: only what its record held by
+/// then is left.
+fn as_if_killed(checkout: &Checkout) -> (Step, impl FnOnce()) {
+    let [record, left] = ["chats/one.jsonl", "killed"].map(|name| checkout.0.join(name));
+    let copies = shell(&format!("cp '{}' '{}'", record.display(), left.display()));
+    (copies, move || std::fs::rename(left, record).unwrap())
+}
+
+/// A chat that was killed as Other had begun on its message `at`, one, two or
+/// three: Other was asked "second" and "fourth", with what Fake had said before
+/// each, and "fifth".
+fn killed_in(at: usize) -> Checkout {
+    let can = Can::Resume;
+    let checkout = Checkout::new();
+    let fake = vec![
+        can.starts("Fake").into(),
+        opens(2).into(),
+        can.turn(3, vec![chunk("ONE")]),
+        can.turn(4, vec![chunk("THREE")]),
+    ];
+    let (copies, back) = as_if_killed(&checkout);
+    let mut turns = [(); 3].map(|()| vec![chunk("done")]);
+    turns[at - 1].insert(0, copies);
+    let mut other = vec![can.starts("Other").into(), opens(2).into()];
+    other.extend((3..).zip(turns).map(|(id, did)| can.turn(id, did)));
+    let lines = ["first", "/other second", "yes", "/fake third", "yes"];
+    let more = ["/other fourth", "yes", "fifth"];
+    let (held, ..) = chat_in_among(
+        &checkout,
+        all(checkout.0.join("fake"), fake),
+        vec![("other-acp", "Other", all(checkout.0.join("other"), other))],
+        in_turn(&[&lines[..], &more[..]].concat()),
+    );
+    held.unwrap();
+    back();
+    checkout
+}
+
+/// The chat of `killed_in` for `at`, opened again and gone on with in Other,
+/// which had been sent `text` last: that is then kept from it by `exclude`,
+/// where there is one.
+fn goes_on_after_a_kill(at: usize, text: &str, exclude: Option<&'static str>) {
+    let (can, checkout) = (Can::Resume, killed_in(at));
+    let to = checkout.0.join("again");
+    let opened = match exclude {
+        Some(_) => opens(2).into(),
+        None => can.asked_again(json!({})),
+    };
+    let turn = can.turn(3, vec![chunk("ok")]);
+    let other = vec![can.starts("Other").into(), opened, turn];
+    let fake = vec![can.starts("Fake").into(), can.asked_again(json!({}))];
+    let lines: Vec<_> = exclude.into_iter().chain(["/other go on", "yes"]).collect();
+    let (held, _, hints, _) = chat_in_among(
+        &checkout,
+        all(checkout.0.join("fake-again"), fake),
+        vec![("other-acp", "Other", all(to.clone(), other))],
+        in_turn(&lines),
+    );
+    held.unwrap_or_else(|why| panic!("{at}: {why:#}\n{hints}"));
+    let told = &support::prompts(&to)[0][0];
+    assert_eq!(told.contains(text), exclude.is_none(), "{at}: {told}");
+    let said = "(Other had some of that in the session it had here: it gets a new one, without \
+                it)\n";
+    assert_eq!(hints.contains(said), exclude.is_some(), "{at}: {hints}");
+}
+
+// ⚠ A chat that is killed in a turn says no more of it, and the session has what
+// went with the message all the same. Its agent goes on in that, told once more
+// of what it may not have; and in a new one where some of it is excluded since.
+#[test]
+fn what_was_sent_as_a_chat_was_killed_is_known_to_be_in_the_session() {
+    std::thread::scope(|cases| {
+        for (at, text, exclude) in [
+            (1, "ONE", "/exclude 2 @other"),
+            (2, "THREE", "/exclude 6 @other"),
+            (3, "fifth", "/exclude 9 @other"),
+        ] {
+            for exclude in [None, Some(exclude)] {
+                cases.spawn(move || goes_on_after_a_kill(at, text, exclude));
+            }
+        }
+    });
+}
+
+// ⚠ All that went with it is told again too, and as it is written, not as the
+// person had changed it: what they took out is shown before it goes. The same
+// where the chat itself was killed.
+#[test]
+fn what_was_taken_out_of_a_message_cut_short_is_shown_before_it_is_told_again() {
+    for killed in [false, true] {
+        let can = Can::Resume;
+        let checkout = Checkout::new();
+        let file = checkout.0.join("chats/one.handover.md");
+        let (copies, back) = as_if_killed(&checkout);
+        let fake = vec![
+            can.starts("Fake").into(),
+            opens(2).into(),
+            can.turn(3, vec![chunk("ONE")]),
+            vec![
+                expect(r#""method":"session/prompt""#),
+                copies,
+                Step::Exit(1),
+            ],
+        ];
+        let other = vec![
+            can.starts("Other").into(),
+            opens(2).into(),
+            can.turn(3, vec![chunk("SECRET")]),
+        ];
+        let mut thens = in_turn(&["first", "/other second", "yes", "/fake third", "edit"]);
+        thens.pop();
+        thens.push(then("yes or no? ", || {
+            std::fs::write(&file, "only this\n").unwrap();
+            vec![line("yes")]
+        }));
+        thens.extend([typing("yes or no? ", "yes"), ends()]);
+        let before = checkout.0.join("before");
+        let (held, ..) = chat_in_among(
+            &checkout,
+            all(before.clone(), fake),
+            vec![("other-acp", "Other", all(checkout.0.join("other"), other))],
+            thens,
+        );
+        held.unwrap();
+        assert_eq!(support::prompts(&before)[1], ["only this\n", "third"]);
+        if killed {
+            back();
+        }
+
+        let to = checkout.0.join("again");
+        let steps = all(
+            to.clone(),
+            vec![
+                can.starts("Fake").into(),
+                can.asked_again(json!({})),
+                can.turn(3, vec![chunk("ok")]),
+            ],
+        );
+        let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go on", "yes"]));
+        held.unwrap_or_else(|why| panic!("{killed}: {why:#}\n{hints}"));
+        let told = &support::prompts(&to)[0][0];
+        assert!(told.contains("> SECRET\n"), "{told}");
+        for said in [
+            "(this is written anew, without what you changed in it before)\n",
+            "\n  | > SECRET\n",
+        ] {
+            assert_eq!(hints.matches(said).count(), 1, "{killed} {said}\n{hints}");
+        }
+    }
+}
+
+// An agent's own command that is tried again goes alone in the session opened
+// again too, or in the new one of an agent that can open none again: it has said
+// there what its commands are. What it missed goes with the next message.
+#[test]
+fn a_command_tried_again_goes_alone_in_the_session_opened_again() {
+    for can in [Can::Resume, Can::No] {
+        let checkout = Checkout::new();
+        let commands = json!({ "availableCommands": [{ "name": "compact", "description": "x" }] });
+        let commands = || update("available_commands_update", commands.clone());
+        let fake = vec![
+            can.starts("Fake").into(),
+            opens(2).into(),
+            can.turn(3, vec![chunk("ONE")]),
+            can.turn(4, vec![chunk("THREE")]),
+        ];
+        let other = vec![
+            can.starts("Other").into(),
+            opens(2).into(),
+            vec![commands()],
+            can.turn(3, vec![chunk("TWO")]),
+            vec![expect(r#""text":"/compact""#), Step::Exit(1)],
+        ];
+        let (held, _, _, _) = chat_in_among(
+            &checkout,
+            all(checkout.0.join("fake-1"), fake),
+            vec![("other-acp", "Other", all(checkout.0.join("other-1"), other))],
+            in_turn(&[
+                "one",
+                "/other two",
+                "yes",
+                "/fake three",
+                "yes",
+                "/other /compact",
+            ]),
+        );
+        held.unwrap();
+
+        let to = checkout.0.join("other-2");
+        let again = || match can {
+            Can::No => opens(2).into(),
+            _ => can.asked_again(json!({})),
+        };
+        let other = vec![
+            can.starts("Other").into(),
+            again(),
+            vec![commands()],
+            can.turn(3, vec![chunk("smaller")]),
+            can.turn(4, vec![chunk("FOUR")]),
+        ];
+        let (held, _, hints, _) = chat_in_among(
+            &checkout,
+            all(
+                checkout.0.join("fake-2"),
+                vec![can.starts("Fake").into(), again()],
+            ),
+            // Known by this until it says itself what it is called.
+            vec![("other-acp", "other", all(to.clone(), other))],
+            in_turn(&["/retry", "yes", "four", "yes"]),
+        );
+        held.unwrap_or_else(|why| panic!("{can:?}: {why:#}\n{hints}"));
+        let asked = "? Send this to Other? yes sends it; no cancels the retry\n";
+        assert!(hints.contains(asked), "{can:?}: {hints}");
+        let sent = support::prompts(&to);
+        assert_eq!(sent[0], ["/compact"], "{can:?}: {hints}");
+        let [missed, message] = sent[1].as_slice() else {
+            panic!("{can:?}: {sent:?}");
+        };
+        assert_eq!(message, "four");
+        assert!(missed.contains("> THREE\n"), "{can:?}: {missed}");
+        assert_eq!(missed.contains("> TWO\n"), can == Can::No, "{missed}");
+    }
+}
+
 // ⚠ What is excluded for an agent that is not here now would come back with the
 // session it had: it gets a new one, without that. Where it may have it again by
 // then it goes on in the old one.
@@ -476,8 +792,12 @@ fn an_agent_away_gets_a_new_session_where_its_old_one_has_what_is_excluded() {
     let lines = ["/exclude 1 @other", "/include 1 @other", "/other go on"];
     let (asked, told, _) = again("other-2", all(checkout.0.join("other-2"), parts), &lines);
     assert_eq!(asked, ["session/resume", "session/prompt"], "{told}");
-    let lines = ["/exclude 1 @other", "/other go on", "yes"];
+    let lines = ["/exclude 1 @other", "/brief other", "/other go on", "yes"];
     let (asked, told, shown) = again("other-3", once("other-3", "Other"), &lines);
+    // What it would be told by then is what the new one lacks, not the old.
+    let brief = part(&shown, "Other would be sent:\n", "Before your message");
+    assert!(brief.contains("- #2 Fake answered, in full:"), "{brief}");
+    assert!(!brief.contains("SECRET"), "{brief}");
     assert_eq!(asked, ["session/new", "session/prompt"]);
     assert!(!told.contains("SECRET"), "{told}");
     assert!(
@@ -513,18 +833,7 @@ fn a_damaged_record_tells_no_agent_what_may_have_been_excluded() {
     let (held, _, _, _) = chat_in_among(&checkout, steps, never, lines);
     held.unwrap();
     // The first message's line is lost: what was the fourth is the third now.
-    let record = checkout.0.join("chats/one.jsonl");
-    let rows = std::fs::read_to_string(&record).unwrap();
-    let rows: Vec<&str> = rows.lines().collect();
-    let first = rows
-        .iter()
-        .position(|row| row.contains(r#""text":"first""#));
-    let damaged: Vec<&str> = rows
-        .iter()
-        .enumerate()
-        .map(|(at, row)| if Some(at) == first { "{\"by" } else { row })
-        .collect();
-    std::fs::write(&record, damaged.join("\n") + "\n").unwrap();
+    damages(&checkout, r#""text":"first""#);
 
     let to = checkout.0.join("other");
     let fake = all(
@@ -548,6 +857,7 @@ fn a_damaged_record_tells_no_agent_what_may_have_been_excluded() {
             "/other go on",
             "/include 1-3",
             "/other and now",
+            "yes",
             "/brief other",
         ]),
     );
@@ -559,8 +869,8 @@ fn a_damaged_record_tells_no_agent_what_may_have_been_excluded() {
         ),
         "{drawn}"
     );
-    // There is nothing to show for a yes, then, and what is let through again
-    // goes with the next message.
+    // There is nothing to show for a yes, then; what is let through again is
+    // shown with the next message, and goes with it.
     let prompts = support::prompts(&to);
     assert_eq!(prompts[0], ["go on"]);
     assert!(prompts[1][0].contains("> the SECRET"), "{prompts:?}");
@@ -568,6 +878,50 @@ fn a_damaged_record_tells_no_agent_what_may_have_been_excluded() {
         hints.contains("(#1, #2 and #3 can go to every agent again"),
         "{hints}"
     );
+}
+
+// ⚠ A message whose line is lost leaves its number to the one behind it, and how
+// much a session knows is counted by those. So none is opened again, also where
+// the person lets all be told before its agent is back: a new one is told that.
+#[test]
+fn a_damaged_record_has_no_session_opened_again() {
+    let can = Can::Resume;
+    let checkout = Checkout::new();
+    let kept = |name: &str| checkout.0.join(name);
+    let plays = |name: &str, title: &str, says: &[&str]| {
+        let mut parts = vec![can.starts(title).into(), opens(2).into()];
+        parts.extend(
+            (3..)
+                .zip(says)
+                .map(|(id, says)| can.turn(id, vec![chunk(says)])),
+        );
+        all(kept(name), parts)
+    };
+    let holds = |fake, other, lines: &[&'static str]| {
+        let others = vec![("other-acp", "Other", other)];
+        let (held, _, hints, _) = chat_in_among(&checkout, fake, others, in_turn(lines));
+        held.unwrap();
+        hints
+    };
+    holds(
+        plays("fake-1", "Fake", &["ONE", "THREE"]),
+        plays("other-1", "Other", &["TWO"]),
+        &["first", "/other second", "yes", "/fake third", "yes"],
+    );
+    damages(&checkout, r#""text":"first""#);
+    let hints = holds(
+        plays("fake-2", "Fake", &[]),
+        plays("other-2", "Other", &["FOUR"]),
+        &["/include 1-5", "/other go on", "yes"],
+    );
+    // An agent that is asked for one all the same, and stops, gets a new one
+    // too: that is said.
+    assert!(hints.contains("(starting Other)"), "{hints}");
+    assert!(!hints.contains("the session it had here"), "{hints}");
+    let sent = support::prompts(&kept("other-2"));
+    for said in ["> ONE\n", "> TWO\n", "> THREE\n"] {
+        assert!(sent[0][0].contains(said), "{said}\n{sent:?}");
+    }
 }
 
 // ⚠ Nor is one opened again that holds what was excluded while its agent was
@@ -730,20 +1084,7 @@ fn a_line_that_cannot_be_read_may_have_been_what_was_excluded() {
         (drawn, hints, to.concat().concat())
     };
     holds("1", &["the SECRET", "/exclude 1 @other"], (1, 0));
-    let record = checkout.0.join("chats/one.jsonl");
-    let rows = std::fs::read_to_string(&record).unwrap();
-    let damaged: Vec<&str> = rows
-        .lines()
-        .map(|row| {
-            if row.contains(r#""hide""#) {
-                "{\"at\":"
-            } else {
-                row
-            }
-        })
-        .collect();
-    assert_ne!(damaged.join("\n") + "\n", rows);
-    std::fs::write(&record, damaged.join("\n") + "\n").unwrap();
+    damages(&checkout, r#""hide""#);
 
     let warns = "(⚠ line 5 of this chat's record is damaged";
     let (drawn, _, told) = holds("2", &["/other go on"], (0, 1));

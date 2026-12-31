@@ -39,7 +39,7 @@ impl Chat<'_> {
         self.record.reviewers.contains(id)
     }
 
-    fn review_mode(&self, id: &str) -> Option<&str> {
+    pub(super) fn review_mode(&self, id: &str) -> Option<&str> {
         self.place
             .reviews?
             .get(id)
@@ -58,7 +58,12 @@ impl Chat<'_> {
             })
     }
 
-    fn unavailable(&self, screen: &mut Screen<'_, '_>, id: &str, title: &str) -> Result<()> {
+    pub(super) fn unavailable(
+        &self,
+        screen: &mut Screen<'_, '_>,
+        id: &str,
+        title: &str,
+    ) -> Result<()> {
         let id = printable(id);
         screen.aside(&format!("({NOT_SENT}no provider review mode configured for {title}. If it enforces read-only access, use telmoni agent review-mode {id} <mode-id> before opening the chat.)"))
     }
@@ -262,13 +267,31 @@ impl Chat<'_> {
             "({name} reviews in provider mode {mode}. Read-only access depends on the provider. /reviewer off @{} ends the requirement.)",
             printable(id)
         ))?;
-        if !self.files.open() {
-            let why = self.files.why();
-            screen.aside(&format!(
-                "(⚠ nothing here tells whether files change during the review: {why})"
-            ))?;
-        }
         Ok(true)
+    }
+
+    /// Says that nothing will tell whether files change during the review that a
+    /// message to the agent `id` asks for, where it does and no snapshot shows
+    /// what they are now: of each message `anew`, and as it is passed where that
+    /// was not so before.
+    pub(super) fn tells_unwatched(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        id: &str,
+        anew: bool,
+    ) -> Result<()> {
+        if !self.reviews(id) {
+            return Ok(());
+        }
+        let unwatched = self.files.quiet().is_none();
+        let said = std::mem::replace(&mut self.unwatched, unwatched) && !anew;
+        if said || !unwatched {
+            return Ok(());
+        }
+        let why = self.files.why();
+        screen.aside(&format!(
+            "(⚠ nothing here tells whether files change during the review: {why})"
+        ))
     }
 
     /// Never raise permissions as a side effect of ending a review.

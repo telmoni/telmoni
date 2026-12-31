@@ -28,8 +28,9 @@ pub(super) enum Asked {
     /// Whether to require the provider's mode for an ordinary review request.
     Review(Target, String, Option<usize>),
     /// A message, the one of that entry, that an agent at the limit of its plan
-    /// did not answer: which of the others goes on with it, if any.
-    Instead(String, usize, Vec<Target>),
+    /// did not answer: which of the others goes on with it, if any, and whether
+    /// that is to be a review.
+    Instead(String, usize, Vec<Target>, bool),
     /// Files shown to them, to be put back as a snapshot has them.
     PutBack(Plan),
 }
@@ -41,6 +42,18 @@ impl Asked {
             Self::Instead(..) => "a number, or no? ",
             _ => "yes or no? ",
         }
+    }
+
+    /// Whether `line` has something kept in the chat, or from whom, while a
+    /// message is shown for a yes: what would go with that is another by then.
+    fn is_changed_by(&self, line: &str) -> bool {
+        let keeps = |command| {
+            matches!(
+                command,
+                Command::Exclude | Command::Include | Command::Pin | Command::Unpin | Command::Note
+            )
+        };
+        matches!(self, Self::Send(..)) && command(line).is_some_and(|(command, _)| keeps(command))
     }
 
     /// Whether `line` reads as an answer to it.
@@ -113,14 +126,24 @@ impl Chat<'_> {
     }
 
     /// The next line to take, nothing being in hand. What was typed before
-    /// the question now shown waits for its answer, but for a word to leave.
+    /// the question now shown waits for its answer, but for a word to leave and
+    /// what changes that question, whatever that was typed behind.
     pub(super) fn next_line(&mut self) -> Option<Line> {
-        let waits = self.pending.is_some()
-            && self
-                .held
-                .front()
-                .is_some_and(|line| line.at.is_some() && !quits(&line.text));
+        let changes = |line: &Line| line.at.is_some() && self.changes_what_goes(&line.text);
+        if let Some(at) = self.held.iter().position(changes) {
+            return self.held.remove(at);
+        }
+        let waits = |line: &Line| line.at.is_some() && !quits(&line.text);
+        let waits = self.pending.is_some() && self.held.front().is_some_and(waits);
         if waits { None } else { self.held.pop_front() }
+    }
+
+    /// Whether `line` changes what would go with the message shown for a yes. ⚠
+    /// Held until that is answered, it would come too late: what it keeps from an
+    /// agent has gone to it by then.
+    fn changes_what_goes(&self, line: &str) -> bool {
+        let pending = self.pending.as_ref();
+        pending.is_some_and(|pending| pending.asked.is_changed_by(line))
     }
 
     /// Takes `line` as it comes: the answer to the question shown, where it
@@ -149,6 +172,10 @@ impl Chat<'_> {
             && let Some(turn) = turn.as_mut().filter(|turn| !turn.cancelling)
         {
             return self.stops(screen, turn);
+        }
+        if turn.is_none() && self.leaving.is_none() && self.changes_what_goes(&line.text) {
+            *turn = self.take(screen, line)?;
+            return Ok(());
         }
         let permission = turn.as_ref().and_then(|turn| turn.asks.front());
         let shown = match (permission, &self.pending) {
@@ -328,6 +355,9 @@ impl Chat<'_> {
             self.edit(screen, pending.asked)?;
             return Ok(None);
         }
+        if pending.asked.is_changed_by(&line.text) {
+            return self.shown_anew(screen, pending.asked, line);
+        }
         if matches!(pending.asked, Asked::Instead(..)) {
             return self.goes_on_with(screen, pending, line);
         }
@@ -396,6 +426,9 @@ impl Chat<'_> {
         let asked = self.pending.take().map(|pending| pending.asked);
         if asked.is_some() {
             screen.settle()?;
+        }
+        if let Some(Asked::Send(_, delivery)) = &asked {
+            delivery.dropped();
         }
         match asked {
             Some(Asked::Send(..) | Asked::AsItIs(..) | Asked::Review(..)) => {

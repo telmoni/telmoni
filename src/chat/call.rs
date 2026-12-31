@@ -56,6 +56,14 @@ impl Call {
         self.commanded().map(|(_, command)| command)
     }
 
+    /// [`Self::command`], or its title where it is to run one and says none: an
+    /// agent may name it there alone.
+    pub(super) fn line(&self) -> Option<String> {
+        let title = self.title.trim().trim_matches('`');
+        let named = self.kind == Kind::Execute && !title.is_empty();
+        self.command().or_else(|| named.then(|| title.to_owned()))
+    }
+
     /// [`Self::command`], and the name it has in the call's input.
     fn commanded(&self) -> Option<(&str, String)> {
         let input = self.input.as_ref()?.as_object()?;

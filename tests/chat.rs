@@ -2015,7 +2015,7 @@ fn a_v2_failure_is_told_and_goes_back_without_a_retry() {
             others: &Vec::new,
             recorded: true,
         };
-        let typed = ["/other review", "/retry", "/fake go on"].map(line);
+        let typed = ["/other review", "/retry", "/fake go on", "yes"].map(line);
         let (held, drawn, _, record) = chat_among(
             first,
             among,
@@ -9936,7 +9936,8 @@ fn a_model_its_agent_tells_of_only_in_a_session_is_named_behind_it() {
 }
 
 // An agent moved to whose first turn fails leaves the chat with the agent
-// that worked before, which the next line goes to, with how the turn ended.
+// that worked before, which the next line goes to, with how the turn ended:
+// that is shown for a yes, as any word of another agent's is.
 #[test]
 fn a_first_turn_that_fails_goes_back_to_the_agent_before() {
     let mut first = opening();
@@ -9969,6 +9970,7 @@ fn a_first_turn_that_fails_goes_back_to_the_agent_before() {
             line("/other try it"),
             line("and more"),
             line("/fake then you"),
+            line("yes"),
             Event::InputClosed,
         ],
         vec![],
@@ -9977,14 +9979,26 @@ fn a_first_turn_that_fails_goes_back_to_the_agent_before() {
     );
     held.unwrap();
     // What was written for the other agent does not go to the one before it.
+    let drawn = counted(&drawn);
+    let (went, asked) = drawn.split_at(drawn.find("Before your message").unwrap());
     assert_eq!(
-        counted(&drawn),
+        went,
         "Fake 1.0\n(starting Other)\n(now Other)\n\
          (the agent could not answer: over its limit)\n\
          (back to Fake: Other's turn failed)\n\
          (not sent: \"and more\". It was for Other, and Fake works here; \
-         a line that names an agent goes on)\n\
-         (Fake was sent N characters to catch it up)\nstill here\n"
+         a line that names an agent goes on)\n"
+    );
+    assert!(
+        asked.contains("\n  | - #2 Other said nothing (its turn ended: error: over its limit)\n"),
+        "{asked}"
+    );
+    assert!(
+        asked.ends_with(
+            "\n? Send it to Fake? yes sends it with your message; no sends nothing\n\
+             (Fake was sent N characters to catch it up)\nstill here\n"
+        ),
+        "{asked}"
     );
 }
 
@@ -10277,6 +10291,7 @@ fn choosing_agents_without_a_turn_keeps_the_last_confirmed_writer() {
             line("/middle"),
             line("/last try"),
             line("/fake continue"),
+            line("yes"),
             Event::InputClosed,
         ],
         vec![],
@@ -10972,8 +10987,9 @@ fn an_agent_with_no_keeper_has_its_signals_too() {
 }
 
 // An agent that joins and stops in its first turn leaves the chat with the
-// one before, which is told what it said and how that ended; whether it took
-// the message is not known, and the message can be tried again.
+// one before, which is told what it said and how that ended, once the person
+// has seen that; whether it took the message is not known, and the message can
+// be tried again.
 #[test]
 fn an_agent_that_stops_in_its_first_turn_sends_the_chat_back() {
     let mut first = opening();
@@ -11003,6 +11019,7 @@ fn an_agent_that_stops_in_its_first_turn_sends_the_chat_back() {
             line("/other try it"),
             line("and more"),
             line("/fake go on"),
+            line("yes"),
             line("/handoff"),
             Event::InputClosed,
         ],
@@ -11013,6 +11030,7 @@ fn an_agent_that_stops_in_its_first_turn_sends_the_chat_back() {
     held.unwrap();
     let drawn = counted(&drawn);
     let (went, handoff) = drawn.split_at(drawn.rfind("(last handoff").unwrap());
+    let (went, asked) = went.split_at(went.find("Before your message").unwrap());
     assert_eq!(
         went,
         "Fake 1.0\n(starting Other)\n(now Other)\nhalf\n\
@@ -11022,8 +11040,15 @@ fn an_agent_that_stops_in_its_first_turn_sends_the_chat_back() {
          /retry previews a possible duplicate and asks before sending)\n\
          (Other stopped; naming it again starts it anew)\n\
          (not sent: \"and more\". It was for Other, and Fake works here; \
-         a line that names an agent goes on)\n\
-         (Fake was sent N characters to catch it up)\nstill here\n"
+         a line that names an agent goes on)\n"
+    );
+    assert!(asked.contains("\n  | > half\n"), "{asked}");
+    assert!(
+        asked.ends_with(
+            "\n? Send it to Fake? yes sends it with your message; no sends nothing\n\
+             (Fake was sent N characters to catch it up)\nstill here\n"
+        ),
+        "{asked}"
     );
     // What one agent is sent of its own chat comes from no other.
     assert!(

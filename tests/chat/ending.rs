@@ -3,6 +3,8 @@
 //! its agent answers then is drawn, kept and told to the next agent, whatever
 //! else the agent has going, and in whatever order it says so.
 
+use super::beside::told_by_now;
+use super::notes::ends;
 use super::*;
 
 /// What became of the message "one", which Fake, a v2 agent, tells of in
@@ -288,4 +290,60 @@ fn what_an_agent_says_once_its_turn_is_over_is_kept_and_told_to_the_next() {
             all()
         );
     }
+}
+
+// ⚠ It can come between two turns of another agent, the chat having gone back to
+// the one that says it for no message: the other goes on as the last that had a
+// turn, and is shown to be told that before it is.
+#[test]
+fn what_an_agent_says_between_the_turns_of_another_is_shown_before_that_is_told_it() {
+    let checkout = Checkout::new();
+    let [now, said, to] = ["now", "said", "to-other"].map(|name| checkout.0.join(name));
+    let mut fake = begun(false);
+    fake.extend([
+        chunk("On it.\n"),
+        done(3, "end_turn"),
+        shell(&format!(
+            "until [ -e '{}' ]; do /bin/sleep 0.05; done",
+            now.display()
+        )),
+        chunk("The answer is 42.\n"),
+        shell(&format!(": >'{}'", said.display())),
+        Step::UntilInputCloses,
+    ]);
+    let other = keeping(&to, opening_as("Other", serde_json::Value::Null), 2);
+    let (held, drawn, hints, _) = chat_in_among(
+        &checkout,
+        fake,
+        vec![("other-acp", "Other", other)],
+        vec![
+            typing("> ", "go"),
+            typing("> ", "/other review it"),
+            typing("yes or no? ", "yes"),
+            typing("> ", "/fake"),
+            then("> ", || {
+                std::fs::write(&now, "").unwrap();
+                told_by_now(&said);
+                vec![line("/other and now")]
+            }),
+            typing("yes or no? ", "yes"),
+            ends(),
+        ],
+    );
+    held.unwrap_or_else(|why| panic!("{why:#}: {drawn}\n{hints}"));
+    let (_, asked) = hints
+        .rsplit_once("Before your message, Other would be sent this to catch it up:\n")
+        .unwrap();
+    assert!(
+        asked.contains("Fake said this after its turn had ended:")
+            && asked.contains("The answer is 42.")
+            && !asked.contains("On it."),
+        "{hints}"
+    );
+    let sent = support::prompts(&to);
+    let [_, last] = sent.as_slice() else {
+        panic!("{hints}\n{sent:?}");
+    };
+    assert_eq!(last[1], "and now");
+    assert!(last[0].contains("The answer is 42."), "{last:?}");
 }

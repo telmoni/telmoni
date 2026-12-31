@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::message::{Incoming, METHOD_NOT_FOUND, RpcError};
 use crate::keeper;
-use crate::keeper::{GRACE, Hold};
+use crate::keeper::{Below, GRACE, Hold};
 
 /// How many messages wait for an agent that is not reading them: one that
 /// has not read so many takes no more.
@@ -150,6 +150,18 @@ impl Process {
     /// keeper, or itself where it has none.
     pub(crate) fn id(&self) -> u32 {
         self.id
+    }
+
+    /// All that runs of what it started, as [`keeper::below`] has it.
+    pub(crate) fn below(&self) -> Vec<Below> {
+        keeper::below(self.id)
+    }
+
+    /// Whether `one` of those has outlived what started it: that is then its
+    /// keeper's, as it is itself. ⚠ Not known where it has none.
+    pub(crate) fn is_left(&self, one: &Below) -> bool {
+        let agent = self.hold.as_ref().and_then(Hold::kept);
+        agent.is_some_and(|agent| one.parent == self.id && one.id != agent)
     }
 
     /// Sends a request and returns the id its response will carry.

@@ -1957,6 +1957,98 @@ fn a_chat_an_earlier_version_kept_is_opened_again() {
     assert!(after.starts_with(&before) && after.len() > before.len());
 }
 
+/// One in which all that a chat keeps was used: notes, corrections and a pin,
+/// messages kept from an agent, a reviewer, an undo, sessions opened again, and
+/// a hand-over that was changed by hand and that its agent stopped over. ⚠ The
+/// program of that day wrote this one too: nobody changes it.
+const KEPT_WHOLE: &str = include_str!("records/2026-12-31.jsonl");
+
+// All that an earlier version kept of a chat still counts there: what stands,
+// what is kept from whom, who reviews, the session of each agent, and the
+// hand-over that came to nothing.
+#[test]
+fn what_an_earlier_version_kept_of_a_chat_still_counts() {
+    use support::prompts;
+    let sandbox = Sandbox::new();
+    let record = plant_chat(&sandbox, "1798698333-1", KEPT_WHOLE);
+    let before = std::fs::read_to_string(&record).unwrap();
+    let kept = |name: &str| sandbox.root.join(format!("to-{name}"));
+    let path = added_agent(&sandbox, &hello_agent());
+    for (id, title) in [("one", "One"), ("two", "Two"), ("three", "Checker")] {
+        let again = Speaks::V1.script(&kept(id), title, true, &[(":", None, "Heard.\n")]);
+        another_agent(&sandbox, &path, id, &again);
+    }
+    let resumed = |typed_there: &str| {
+        let args = ["resume", "1798698333-1", "--agent", "one"];
+        let out = typed(&sandbox, &args, &path, typed_there.as_bytes());
+        assert!(out.status.success(), "{}", stderr(&out));
+        (stdout(&out), stderr(&out))
+    };
+
+    let found = stdout(&sandbox.run(&["search", "SOURCE UNKNOWN"], &[]));
+    assert!(
+        found.contains("    #20 told: Files changed during review, source unknown: added c.txt\n"),
+        "{found}"
+    );
+    let (drawn, beside) =
+        resumed("/note\n/handoff\n/retry\nno\n@three look again\n@one go on\nyes\n");
+    for said in [
+        "Constraints\n  4. keep the old command as it is (#2)\n",
+        "  6. the columns are id, name and created_at (#6)\nPinned\n  7. #1, whole: plan an export\n",
+        "To do\n  9. write the help text (#14, 1 file changed)\nDone\n  8. the export writes",
+        " [note 5 took its place]\n  3. the columns are id, name and created (#2) [note 6 took its \
+         place]\n",
+        "  | Another line that the developer added.\nSaved message:\n  | write the help text\n",
+        "(retry cancelled; still One)\n",
+    ] {
+        assert!(drawn.contains(said), "{said}\n{drawn}");
+    }
+    for said in [
+        "(this is written anew, without what you changed in it before: /handoff shows that)\n",
+        "(nothing was sent; no provider review mode configured for Checker.",
+    ] {
+        assert!(beside.contains(said), "{said}\n{beside}");
+    }
+    // One goes on in the session it had, told what came after its last answer.
+    let all = support::kept(&kept("one"));
+    assert_eq!(all[1]["params"]["sessionId"], "s1", "{all:?}");
+    let sent = prompts(&kept("one"));
+    let [[told, message]] = &sent.iter().map(|sent| &sent[..]).collect::<Vec<_>>()[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(message, "go on");
+    assert!(
+        told.contains(
+            "\n\nWhat happened since you last spoke, in order:\n- #23 The developer, to Two: write \
+             the help text\n- #24 Two said nothing (its turn ended: error: the agent stopped)\n\n"
+        ),
+        "{told}"
+    );
+    for name in ["two", "three"] {
+        assert_eq!(prompts(&kept(name)), Vec::<Vec<String>>::new(), "{name}");
+    }
+
+    // What is kept from the one who reviews stays so, with what came of it.
+    configure_review(&sandbox, "three", "locked");
+    let (_, beside) = resumed("@three look again\nyes\n");
+    let sent = prompts(&kept("three"));
+    assert_eq!(sent.len(), 1, "{beside}");
+    assert_eq!(sent[0].last().unwrap(), "look again");
+    let copy = sandbox.telmoni_dir().join("shared/three/1798698333-1.md");
+    let copy = std::fs::read_to_string(copy).unwrap();
+    for (all, known) in [
+        (&sent[0][0], "order:\n- #20 Files changed during review"),
+        (&copy, "Then it is created_at."),
+    ] {
+        assert!(all.contains(known), "{known}\n{all}");
+        for private in ["The columns, in order", "which time zone", "keep the old"] {
+            assert!(!all.contains(private), "{private}\n{all}");
+        }
+    }
+    let after = std::fs::read_to_string(&record).unwrap();
+    assert!(after.starts_with(&before) && after.len() > before.len());
+}
+
 // One that a later version keeps in a way this one does not know is neither
 // opened nor deleted, and says why: this one would misread it.
 #[test]
@@ -3670,6 +3762,42 @@ fn a_message_tried_again_is_no_part_of_what_the_agent_is_told() {
     assert_eq!(sent[4], ["follow up"]);
 }
 
+// ⚠ What a pipe sends behind a message that did not get to its agent is for that
+// one, and goes to no other. Once the message is tried again and gets there, what
+// follows goes there too.
+#[test]
+fn what_follows_a_message_tried_again_goes_to_its_agent() {
+    use support::{Step, chunk, done, expect, opening, opening_as, prompts, shell};
+    let sandbox = Sandbox::new();
+    let [first, second] = ["to-first", "to-second"].map(|name| sandbox.root.join(name));
+    let path = added_agent(&sandbox, &answering(&first, opening(), &["a plan"]));
+    let mut steps = vec![Step::Keep(second.clone())];
+    steps.extend(opening_as("Other", serde_json::Value::Null));
+    steps.extend([
+        expect(r#""method":"session/prompt""#),
+        // Its first process ends in its first turn.
+        shell("[ -e ../ran ] || { : >../ran; exit 1; }"),
+        chunk("looked"),
+        done(3, "end_turn"),
+        expect(r#""method":"session/prompt""#),
+        chunk("that too"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    another_agent(&sandbox, &path, "other", &steps);
+    let lines = b"task\n/other look\nyes\nfor Other alone\n/retry\nyes\nand this\n";
+    let out = typed(&sandbox, &["chat"], &path, lines);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let said = stderr(&out);
+    assert_eq!(said.matches("(not sent: ").count(), 1, "{said}");
+    let kept_back = "(not sent: \"for Other alone\". It was for Other, and Fake works here;";
+    assert!(said.contains(kept_back), "{said}");
+    let sent = prompts(&second);
+    let messages: Vec<&str> = sent.iter().map(|sent| &**sent.last().unwrap()).collect();
+    assert_eq!(messages, ["look", "look", "and this"], "{said}");
+    assert_eq!(prompts(&first), [["task"]]);
+}
+
 // ⚠ What an agent rejected, or refused, it does not have: what went with it
 // goes again with the next message, the last answer there was still whole,
 // and is shown for a yes again where the agent took nothing in.
@@ -4529,6 +4657,83 @@ fn a_chat_killed_at_work_in_a_folder_keeps_nobody_out_of_it() {
     let prompts = support::prompts(&to_second);
     assert_eq!(prompts.len(), 1);
     assert!(prompts[0][0].contains(told), "{prompts:?}");
+}
+
+// ⚠ What a script starts can go on once that is over, and is in none of the words
+// that its agent told: a message waits for it by where it works, whether the
+// agent told the command as one or in a title alone. Nothing waits for what the
+// agent has going for itself, nor for what works elsewhere.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_waits_for_what_a_script_left_behind() {
+    use serde_json::json;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
+    use support::{Step, chunk, done, expect, opening, opening_as, shell, update};
+    for told in [json!({ "command": "./start.sh" }), json!(null)] {
+        let sandbox = Sandbox::new();
+        let [ends_it, helper, elsewhere] = ["ends-it", "helper", "elsewhere"].map(|name| {
+            let path = sandbox.root.join(name);
+            support::fifo(&path);
+            path
+        });
+        let script = sandbox.work().join("start.sh");
+        let waits = |on: &Path| format!("/bin/cat '{}' >/dev/null &\n", on.display());
+        let away = format!(
+            "(cd / && exec {}) &\n",
+            waits(&elsewhere).replace(" &\n", "")
+        );
+        let starts = format!("#!/bin/sh\n{}{away}", waits(&ends_it));
+        std::fs::write(&script, starts).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut call = json!({ "toolCallId": "t1", "title": "./start.sh", "kind": "execute",
+            "status": "completed" });
+        if !told.is_null() {
+            (call["title"], call["rawInput"]) = (json!("Start it"), told);
+        }
+        let mut first = opening();
+        first.extend([
+            expect(r#""method":"session/prompt""#),
+            shell(&waits(&helper)),
+            shell("./start.sh"),
+            update("tool_call", call),
+            chunk("started\n"),
+            done(3, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        let path = added_agent(&sandbox, &first);
+        let sent = sandbox.root.join("to-other");
+        let other = opening_as("Other", serde_json::Value::Null);
+        another_agent(
+            &sandbox,
+            &path,
+            "other",
+            &answering(&sent, other, &["fine"]),
+        );
+        let mut chat = sandbox
+            .command(&["chat", "--agent", "opencode"], &[("PATH", &path)])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut keys = chat.stdin.take().unwrap();
+        keys.write_all(b"start it\n/other look\n").unwrap();
+        let hints = read_until(chat.stderr.as_ref().unwrap(), "Ctrl-C stops waiting)\n");
+        let goes = format!(
+            "(Fake still has this going in the background: \"/bin/cat {}\". That can change",
+            ends_it.display()
+        );
+        assert!(hints.contains(&goes), "{hints}");
+        std::fs::write(&ends_it, "\n").unwrap();
+        keys.write_all(b"yes\n").unwrap();
+        drop(keys);
+        let out = output_of(chat);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).ends_with("fine\n"), "{}", stdout(&out));
+        assert_eq!(support::prompts(&sent)[0].last().unwrap(), "look");
+    }
 }
 
 // One chat's messages, typed ahead, do not keep another waiting until the last

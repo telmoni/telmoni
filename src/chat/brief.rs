@@ -74,6 +74,37 @@ impl Chat<'_> {
             .collect()
     }
 
+    /// Whether the agent of `seat` is to be told something now that another was
+    /// asked or said, and that it was never sent: its own it knows, or may.
+    pub(super) fn tells_of_others(&self, seat: &Seat) -> bool {
+        let missed = self.record.entries.iter().enumerate();
+        let mut missed = missed.filter(|(index, _)| {
+            !seat.standing.has(*index) && !self.record.hides(index + 1, &seat.id)
+        });
+        missed.any(|(index, entry)| match entry {
+            Entry::Developer { .. } | Entry::Agent { .. } => true,
+            Entry::Told(told) => told.late || self.pins_of_another(seat, index + 1),
+        })
+    }
+
+    /// Whether the line `number` of the chat, which is not kept from the agent of
+    /// `seat`, pins what another was asked or said. ⚠ It may know that message by
+    /// its beginning alone, and is told it whole from there on.
+    fn pins_of_another(&self, seat: &Seat, number: usize) -> bool {
+        let mut notes = self.record.notes.all().iter();
+        notes.any(|note| {
+            let pins = note.kept == number && note.is_message() && note.stands();
+            let entry = self.record.entries.get(note.source().wrapping_sub(1));
+            let another = match entry {
+                Some(Entry::Developer { to: name, .. } | Entry::Agent { by: name, .. }) => {
+                    *name != seat.title
+                }
+                _ => false,
+            };
+            pins && another
+        })
+    }
+
     /// What the agent `id`, which knows `seen` of the chat, would be sent to
     /// catch up, the message of the entries `again` then being sent to it once
     /// more: it may have it already where that is `uncertain`. ⚠ Printable as it
@@ -390,9 +421,34 @@ impl Chat<'_> {
         }
     }
 
+    /// All that goes before `message`, the developer's, to the agent `id`, whose
+    /// `seat` it is where it has one: in one text what it `missed`, and what it
+    /// is told of the message itself. And how much of the record it knows with
+    /// that: none where what it missed waits for another message. ⚠ An agent
+    /// takes a command of its own only where a message begins with it: nothing
+    /// goes before one.
+    pub(super) fn before(
+        &self,
+        id: &str,
+        seat: Option<&Seat>,
+        missed: Option<String>,
+        message: &str,
+    ) -> (Option<String>, Option<usize>) {
+        let through = Some(self.record.entries.len());
+        if seat.is_some_and(|seat| seat.takes(message)) {
+            return (None, through.filter(|_| missed.is_none()));
+        }
+        let Some(again) = self.says_again(id, message) else {
+            return (missed, through);
+        };
+        let missed = missed.map(|missed| format!("{missed}\n"));
+        let before = format!("{}{again}\n", missed.unwrap_or_default());
+        (Some(before), through)
+    }
+
     /// What the agent `id` is told before `message`, the developer's, where
     /// that says again what no longer stands: the chat keeps none of it.
-    pub(super) fn says_again(&self, id: &str, message: &str) -> Option<String> {
+    fn says_again(&self, id: &str, message: &str) -> Option<String> {
         let notes = &self.record.notes;
         let again = notes.found(message, true).again;
         let again = again.iter().filter_map(|old| notes.get(*old));
@@ -618,9 +674,9 @@ impl Chat<'_> {
                 (seat.id.clone(), seen, seat.title.clone())
             }
             // Not started yet: it would be told of all that the session it
-            // had here lacks, or of everything.
+            // had here lacks, or of everything where that is not opened again.
             None => {
-                let kept = self.record.sessions.of(&id);
+                let kept = self.record.to_open(&id);
                 let seen = kept.map_or_else(Seen::default, |kept| kept.standing.seen.clone());
                 (id, seen, called)
             }
@@ -916,6 +972,7 @@ mod tests {
                 names: BTreeSet::new(),
                 unnamed: String::new(),
                 asked: None,
+                late: false,
             })
         };
         let told = |entries: &[Entry], budget: usize| -> String {

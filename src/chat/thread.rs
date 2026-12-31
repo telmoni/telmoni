@@ -530,6 +530,7 @@ impl Chat<'_> {
             line,
             names: BTreeSet::new(),
             asked: None,
+            late: false,
         };
         self.record.push(Entry::Told(told), row);
         self.lasts(screen)
@@ -556,6 +557,7 @@ impl Chat<'_> {
             line,
             names: BTreeSet::new(),
             asked: None,
+            late: true,
         };
         // Its own words: it is not told them again.
         let index = self.record.entries.len();

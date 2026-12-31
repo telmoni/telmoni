@@ -237,8 +237,10 @@ pub(super) struct Step {
     pub(super) turn: u64,
     /// The agent that worked in it, with its model when it said.
     pub(super) by: String,
-    /// What the person asked of it.
+    /// What the person asked of it, and whether that was for a review: ⚠ who
+    /// changed a file in one is known only of what its agent reported.
     asked: String,
+    pub(super) review: bool,
     /// The snapshots before and after it: none where either is missing.
     pub(super) sides: Option<(String, String)>,
     /// What those could not hold, by the names it is kept under.
@@ -263,7 +265,7 @@ pub(super) struct Step {
 impl Step {
     /// Whose turn it was and what was asked, as a line names it.
     pub(super) fn name(&self) -> String {
-        format!("{}'s turn ({})", as_name(&self.by), quoted(&self.asked))
+        named(&self.by, &self.asked, self.review)
     }
 
     /// The snapshots either side, where the files differ between them.
@@ -287,6 +289,12 @@ impl Step {
     }
 }
 
+/// How a line names the turn of the agent `by` that was `asked` for that.
+fn named(by: &str, asked: &str, review: bool) -> String {
+    let what = if review { "review" } else { "turn" };
+    format!("{}'s {what} ({})", as_name(by), quoted(asked))
+}
+
 /// What a turn that `began` then, in milliseconds since 1970, dates what it
 /// makes after. ⚠ Files are dated by a clock that ticks coarsely and so is
 /// behind, never ahead: rounded up, this takes nothing that was there before
@@ -302,13 +310,20 @@ pub(super) struct Begun {
     pub(super) turn: u64,
     /// The agent it went to, by its id.
     pub(super) to: String,
-    pub(super) asked: String,
+    asked: String,
+    /// Whether that is to review.
+    pub(super) review: bool,
     pub(super) before: Option<String>,
     notes: Option<String>,
     began: Option<u64>,
 }
 
 impl Begun {
+    /// Whose turn it is, its agent called `by`, and what was asked.
+    pub(super) fn name(&self, by: &str) -> String {
+        named(by, &self.asked, self.review)
+    }
+
     /// It as a turn that is over: its agent signed `by`, the files after it
     /// as the snapshot `after` has them.
     pub(super) fn over(self, by: &str, after: Option<String>) -> Step {
@@ -316,6 +331,7 @@ impl Begun {
             turn: self.turn,
             by: by.to_owned(),
             asked: self.asked,
+            review: self.review,
             sides: self.before.zip(after),
             notes: (self.notes, None),
             began: self.began,
@@ -413,6 +429,7 @@ impl Files {
                 turn: self.turns,
                 to: text(row, "to").unwrap_or_default().to_owned(),
                 asked: text(row, "text").unwrap_or_default().to_owned(),
+                review: row.get("review") == Some(&Value::Bool(true)),
                 before: snapshot.clone(),
                 notes,
                 began: row.get("began").and_then(Value::as_u64),
@@ -473,9 +490,11 @@ impl Files {
 
     /// Keeps `step` as the last turn that ended, and as one to put back if
     /// it changed a file: whether it did. What was put back before it can no
-    /// longer be taken back, the files having moved on.
+    /// longer be taken back, the files having moved on. ⚠ A review did only
+    /// where its agent said so: what else changed meanwhile is of nobody's turn.
     fn turned(&mut self, step: Step) -> bool {
-        let changed = step.changed().is_some();
+        let its = !step.review || !step.edited.is_empty();
+        let changed = its && step.changed().is_some();
         if changed {
             self.steps.push(step.clone());
             self.undone.clear();

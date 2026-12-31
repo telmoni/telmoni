@@ -470,7 +470,7 @@ impl<'a, 'b> Screen<'a, 'b> {
         let tool = self.tools.entry(key).or_default();
         // ⚠ What a terminal prints behind the end of its call is drawn once,
         // when that has exited.
-        let done = call.status.is_over() && !call.output().running;
+        let done = call.is_done();
         if !now && (tool.over || !done) {
             return Ok(());
         }
@@ -495,10 +495,10 @@ impl<'a, 'b> Screen<'a, 'b> {
                 drawn.extend(end[drawn_of_it..].iter().cloned());
                 tool.end = end;
             }
-            // ⚠ Nothing can hold up what its agent does without asking: that it
-            // did not is said, once, under what it did.
+            // ⚠ Nothing can hold up what its agent does without a yes: that it had
+            // none is said, once, under what it did.
             let first = !std::mem::replace(&mut tool.over, true);
-            if first {
+            if first && !tool.warned {
                 unasked = warning(call, by, self.cwd);
             }
         }
@@ -517,6 +517,24 @@ impl<'a, 'b> Screen<'a, 'b> {
         }
         drawn.insert(0, self.own(&finished(by)));
         self.draw_beside_turn(&drawn)
+    }
+
+    /// Says that nobody allowed `call`, of `source` and the agent called `by`,
+    /// where that can destroy work and its turn leaves it with no word of its end.
+    /// ⚠ It may be done by then, or done in part.
+    pub(super) fn leaves(&mut self, source: &Source, call: &Call, by: &str) -> Result<()> {
+        let Some((how, can)) = unallowed(call, "this", self.cwd) else {
+            return Ok(());
+        };
+        if let Some(tool) = self.tools.get_mut(&(whose(source), call.id.clone())) {
+            tool.warned = true;
+        }
+        let command = call.runs().then(|| call.command()).flatten();
+        let heading = Tool::default().heading(call, command.as_deref(), true, true);
+        self.note(&format!(
+            "(⚠ {by} {how}, and nothing says that it ended: it can {can})\n{}",
+            heading.unwrap_or_default()
+        ))
     }
 
     /// An agent that the one called `by` started: drawn as it begins and,
@@ -767,7 +785,7 @@ pub(super) fn question(request: &Permission, by: &str) -> String {
 pub(super) fn tool_row(call: &Call, by: &str, cwd: &Path) -> String {
     let mut tool = Tool::default();
     let command = call.runs().then(|| call.command()).flatten();
-    let done = call.status.is_over() && !call.output().running;
+    let done = call.is_done();
     let heading = tool.heading(call, command.as_deref(), done, true);
     let state = if call.output().running {
         "running"
@@ -796,12 +814,29 @@ fn output_lines(call: &Call) -> Vec<String> {
     }
 }
 
+/// What `call`, told of as `that`, can destroy, seen from `cwd`, where nobody
+/// allowed it: how its agent came to do it, and what that is. ⚠ That one failed,
+/// or no more, is how most agents tell that it was not allowed: only where it is
+/// said to be done was that all the same.
+fn unallowed(call: &Call, that: &str, cwd: &Path) -> Option<(String, &'static str)> {
+    let all = || danger::of(call, cwd).map(|danger| danger.can);
+    Some(match call.allowed() {
+        _ if call.status == Status::Cancelled => return None,
+        None if !call.was_asked_for() => (format!("did not ask before {that}"), all()?),
+        None if call.status == Status::Completed => {
+            (format!("did {that} without a yes here"), all()?)
+        }
+        None => return None,
+        Some(allowed) => {
+            let can = danger::beyond(call, allowed, cwd)?;
+            (format!("did not say {that} as it asked"), can)
+        }
+    })
+}
+
 fn warning(call: &Call, by: &str, cwd: &Path) -> Option<String> {
-    if call.was_asked_for() || call.status == Status::Cancelled {
-        return None;
-    }
-    let can = danger::by_command(call, cwd)?;
-    Some(format!("  (⚠ {by} did not ask before that: it can {can})"))
+    let (how, can) = unallowed(call, "that", cwd)?;
+    Some(format!("  (⚠ {by} {how}: it can {can})"))
 }
 
 /// What a v2 agent says of its asking, `request`: in a few words, then at
@@ -825,6 +860,8 @@ struct Tool {
     over: bool,
     /// Whether it was said to go on beside the turns of its agent.
     beside: bool,
+    /// Whether it was said, before its end, that its agent did not ask.
+    warned: bool,
     /// What it was last named by.
     heading: Option<String>,
     changes: Vec<FileChange>,

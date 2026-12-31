@@ -3,6 +3,8 @@
 //! shell would come to them. ⚠ That is no list of all: a script, or a program
 //! that is not here, can do as much, and is asked about as any command is.
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
@@ -202,17 +204,37 @@ const QUERIES: &[&str] = &[
 pub(super) fn of(call: &Call, cwd: &Path) -> Option<Danger> {
     let deletes = || (call.kind == Kind::Delete).then_some(FILES);
     Some(Danger {
-        can: by_command(call, cwd).or_else(deletes)?,
+        can: by_command(call, cwd, &|_| true).or_else(deletes)?,
         folder: on_one_line(&runs_in(call, cwd).to_string_lossy()),
     })
 }
 
-/// What the command that `call` runs can destroy, seen from `cwd`. ⚠ An agent
-/// may name it in the title alone, or under a name of its own.
-pub(super) fn by_command(call: &Call, cwd: &Path) -> Option<&'static str> {
+/// What `call` can destroy, seen from `cwd`, that was not there to be read as
+/// it was `allowed`. A command is the same where its words are, whatever starts
+/// it or stands beside it: an agent may ask for `rm a`, and tell of
+/// `bash -lc 'cd b && rm a'`. ⚠ Two deletions by a tool of its own are not told
+/// apart.
+pub(super) fn beyond(call: &Call, allowed: &Call, cwd: &Path) -> Option<&'static str> {
+    if call.kind == Kind::Delete && allowed.kind == Kind::Delete {
+        return None;
+    }
+    let read = RefCell::new(HashSet::new());
+    by_command(allowed, cwd, &|words| {
+        read.borrow_mut().insert(words.to_vec());
+        false
+    });
+    let by_a_tool = || call.kind == Kind::Delete && call.command().is_none();
+    by_command(call, cwd, &|words| !read.borrow().contains(words))
+        .or_else(|| by_a_tool().then_some(FILES))
+}
+
+/// What the command that `call` runs can destroy, seen from `cwd`, by the first
+/// that `counts` of those in it. ⚠ An agent may name it in the title alone, or
+/// under a name of its own.
+fn by_command(call: &Call, cwd: &Path, counts: &Counts<'_>) -> Option<&'static str> {
     let folder = runs_in(call, cwd);
     if let Some(command) = call.command() {
-        return can(&command, &folder);
+        return can(&command, &folder, counts);
     }
     if call.kind != Kind::Execute {
         return None;
@@ -220,9 +242,9 @@ pub(super) fn by_command(call: &Call, cwd: &Path) -> Option<&'static str> {
     let fields = call.input.as_ref().and_then(Value::as_object);
     let texts = fields.into_iter().flat_map(|fields| fields.values());
     let texts = texts.filter_map(Value::as_str);
-    let title = call.title.trim().trim_matches('`');
-    let mut lines = [title].into_iter().chain(texts);
-    lines.find_map(|line| can(line, &folder))
+    let title = call.line();
+    let mut lines = title.as_deref().into_iter().chain(texts);
+    lines.find_map(|line| can(line, &folder, counts))
 }
 
 /// The folder that `call` says it runs in, or `cwd`.
@@ -236,8 +258,12 @@ fn runs_in(call: &Call, cwd: &Path) -> PathBuf {
     said.map_or_else(|| cwd.to_owned(), |said| cwd.join(said))
 }
 
-/// What `line`, run in `folder`, can destroy, as a shell would read it.
-fn can(line: &str, folder: &Path) -> Option<&'static str> {
+/// Whether a command that can destroy something, by its words, is looked for.
+type Counts<'c> = dyn Fn(&[String]) -> bool + 'c;
+
+/// What `line`, run in `folder`, can destroy, as a shell would read it, by the
+/// first that `counts` of the commands in it.
+fn can(line: &str, folder: &Path, counts: &Counts<'_>) -> Option<&'static str> {
     let whole = line.split_whitespace().collect::<Vec<_>>().join(" ");
     let whole = whole.to_lowercase();
     // ⚠ Looked for once: a line can start thousands of programs.
@@ -246,6 +272,7 @@ fn can(line: &str, folder: &Path) -> Option<&'static str> {
         calls: says(CALLS),
         queries: says(QUERIES),
         folder,
+        counts,
     };
     line_of.by(&read(line, 0), folder, 0)
 }
@@ -258,6 +285,7 @@ struct Line<'l> {
     queries: bool,
     /// The folder that it runs in.
     folder: &'l Path,
+    counts: &'l Counts<'l>,
 }
 
 impl Line<'_> {
@@ -266,8 +294,9 @@ impl Line<'_> {
     fn by(&self, commands: &[Vec<String>], folder: &Path, deep: usize) -> Option<&'static str> {
         let mut folder = folder.to_owned();
         commands.iter().find_map(|words| {
-            let (program, rest) = led(words).split_first()?;
-            if let Some(can) = self.alone(program, rest, &folder) {
+            let words = led(words);
+            let (program, rest) = words.split_first()?;
+            if let Some(can) = self.alone(words, &folder) {
                 return Some(can);
             }
             let program = name(program);
@@ -280,26 +309,33 @@ impl Line<'_> {
                 return None;
             }
             if program == "find" || program == "fd" {
-                return self.found(rest, &folder, deep);
+                return self.found(words, &folder, deep);
             }
             // What one that runs a text is given as one is no line of a shell's.
             if RUNTIMES.contains(&program.as_str()) {
-                let mut starts = rest.iter().take(WORDS).enumerate();
-                return starts.find_map(|(at, word)| self.alone(word, &rest[at + 1..], &folder));
+                let mut starts = 0..rest.len().min(WORDS);
+                return starts.find_map(|at| self.alone(&rest[at..], &folder));
             }
             // Wherever among its options the other begins.
             begins(&program, rest).into_iter().find_map(|words| {
-                let (word, rest) = words.split_first()?;
+                let word = words.first()?;
                 if word.contains(char::is_whitespace) {
                     return self.by(&read(word, deep + 1), &folder, deep + 1);
                 }
-                self.alone(word, rest, &folder)
+                self.alone(words, &folder)
             })
         })
     }
 
-    /// What `program` itself can destroy with `rest` as its words, in `folder`.
-    fn alone(&self, program: &str, rest: &[String], folder: &Path) -> Option<&'static str> {
+    /// What the program that `words` begin with can destroy itself, given the
+    /// others, in `folder`.
+    fn alone(&self, words: &[String], folder: &Path) -> Option<&'static str> {
+        let can = self.known(words, folder)?;
+        (self.counts)(words).then_some(can)
+    }
+
+    fn known(&self, words: &[String], folder: &Path) -> Option<&'static str> {
+        let (program, rest) = words.split_first()?;
         let program = &*name(program);
         let is = |word: &str, known: &str| match known.strip_suffix('*') {
             Some(start) => word.starts_with(start),
@@ -330,9 +366,9 @@ impl Line<'_> {
         (self.calls && RUNTIMES.contains(&program)).then_some(FILES)
     }
 
-    /// What `find` can destroy with `rest` as its words: by itself, or by what
-    /// it starts for each file.
-    fn found(&self, rest: &[String], folder: &Path, deep: usize) -> Option<&'static str> {
+    /// What `find`, as `words` have it, can destroy: by itself, or by what it
+    /// starts for each file.
+    fn found(&self, words: &[String], folder: &Path, deep: usize) -> Option<&'static str> {
         let starts = |word: &String| {
             let known = [
                 "-exec",
@@ -346,10 +382,10 @@ impl Line<'_> {
             ];
             known.contains(&word.as_str())
         };
-        if rest.iter().any(|word| word == "-delete") {
+        if words.iter().any(|word| word == "-delete") && (self.counts)(words) {
             return Some(FILES);
         }
-        let started: Vec<Vec<String>> = rest.split(starts).skip(1).map(<[_]>::to_vec).collect();
+        let started: Vec<Vec<String>> = words.split(starts).skip(1).map(<[_]>::to_vec).collect();
         self.by(&started, folder, deep + 1)
     }
 }
@@ -431,6 +467,8 @@ mod tests {
 
     use super::*;
 
+    const ALL: &Counts<'_> = &|_| true;
+
     /// What destroys work is found wherever a shell would come to it.
     #[test]
     fn what_can_destroy_work_is_known_wherever_it_stands() {
@@ -506,7 +544,7 @@ mod tests {
             ("pnpm dlx rimraf dist", FILES),
             ("yarn rimraf dist", FILES),
         ] {
-            assert_eq!(can(line, Path::new("/")), Some(what), "{line}");
+            assert_eq!(can(line, Path::new("/"), ALL), Some(what), "{line}");
         }
     }
 
@@ -528,7 +566,7 @@ mod tests {
             ("git checkout main", false),
             ("git checkout -b a.txt", false),
         ] {
-            assert_eq!(can(line, &at), loses.then_some(WORK), "{line}");
+            assert_eq!(can(line, &at, ALL), loses.then_some(WORK), "{line}");
         }
         std::fs::remove_dir_all(at).unwrap();
     }
@@ -576,7 +614,7 @@ mod tests {
             "docker build -t image .",
             "docker exec db ls",
         ] {
-            assert_eq!(can(line, Path::new("/")), None, "{line}");
+            assert_eq!(can(line, Path::new("/"), ALL), None, "{line}");
         }
     }
 
@@ -605,11 +643,71 @@ mod tests {
             "a >".to_owned(),
             "a <<".to_owned(),
         ] {
-            let _ = can(&line, Path::new("/"));
+            let _ = can(&line, Path::new("/"), ALL);
         }
         let within = "$(".repeat(50) + "rm a";
-        assert_eq!(can(&within, Path::new("/")), Some(FILES));
+        assert_eq!(can(&within, Path::new("/"), ALL), Some(FILES));
         assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
+    }
+
+    /// A yes is to the commands that were there to be read, whatever starts them
+    /// by now: any other that runs under it was not allowed.
+    #[test]
+    fn what_was_allowed_is_known_by_its_words() {
+        let call = |kind: Kind, title: &str, input: Value| {
+            let mut call = Call::default();
+            (call.kind, call.input) = (kind, Some(input));
+            title.clone_into(&mut call.title);
+            call
+        };
+        let runs = |command: Value| call(Kind::Execute, "x", json!({ "command": command }));
+        let within = |line: &str| runs(json!(["bash", "-lc", line]));
+        let line = |line: &str| runs(json!(line));
+        let titled = |title: &str| call(Kind::Execute, title, json!({}));
+        let deletes = |input: Value| call(Kind::Delete, "Tidy up", input);
+        let command = json!({ "command": "rm a" });
+        for (allowed, ran, what) in [
+            (line("rm a"), line("rm a"), None),
+            (within("rm 'my a'"), line("rm 'my a'"), None),
+            (line("rm 'my a'"), within("cd b && rm 'my a'"), None),
+            (line("rm a; rm b"), line("rm b"), None),
+            (line("sudo rm a"), line("rm a"), None),
+            (
+                line("find . -name a -delete"),
+                within("find . -name a -delete"),
+                None,
+            ),
+            (titled("`rm a`"), line("rm a"), None),
+            (line("rm a"), titled("rm a"), None),
+            (line("ls"), line("make"), None),
+            (line("ls"), line("rm a"), Some(FILES)),
+            (line("rm"), line("rm -rf a"), Some(FILES)),
+            (line("rm a"), line("rm a b"), Some(FILES)),
+            (line("rm a"), within("rm a; git reset --hard"), Some(WORK)),
+            (line("echo 'rm a'"), line("rm a"), Some(FILES)),
+            (
+                line("find . -name a -delete"),
+                line("find . -delete"),
+                Some(FILES),
+            ),
+            (
+                line("python -c 'print(1)'"),
+                line("python -c 'os.remove(1)'"),
+                Some(FILES),
+            ),
+            (titled("Tidy up"), line("rm a"), Some(FILES)),
+            // By a tool of its agent's own, or said to be one only as it ran.
+            (deletes(json!({})), deletes(json!({ "path": "a" })), None),
+            (line("rm a"), deletes(command.clone()), None),
+            (deletes(json!({})), deletes(command), None),
+            (titled("Tidy up"), deletes(json!({})), Some(FILES)),
+        ] {
+            assert_eq!(
+                beyond(&ran, &allowed, Path::new("/")),
+                what,
+                "{allowed:?}, then {ran:?}"
+            );
+        }
     }
 
     /// What a call says of itself that is no command, and where it runs.

@@ -9,7 +9,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::Duration;
 
@@ -43,14 +43,19 @@ impl Hold {
         }
     }
 
+    /// The agent, where a keeper stays beside it: its process and its group.
+    pub(crate) fn kept(&self) -> Option<u32> {
+        match self {
+            #[cfg(unix)]
+            Self::Keeper(_, agent) => Some(*agent),
+            Self::Group(_) => None,
+        }
+    }
+
     /// What is left to do once the process started has `ended`: a keeper
     /// that was killed has ended nothing.
     pub(crate) fn after(&self) -> impl FnOnce(io::Result<ExitStatus>) + Send + use<> {
-        let group = match self {
-            #[cfg(unix)]
-            Self::Keeper(_, group) => Some(*group),
-            Self::Group(_) => None,
-        };
+        let group = self.kept();
         move |ended| {
             if let Some(group) = group
                 && ended.is_ok_and(|status| status.code().is_none())
@@ -117,6 +122,13 @@ pub(crate) struct Below {
     pub(crate) id: u32,
     pub(crate) parent: u32,
     pub(crate) args: Vec<String>,
+}
+
+impl Below {
+    /// The folder it works in, where that can be told.
+    pub(crate) fn folder(&self) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{}/cwd", self.id)).ok()
+    }
 }
 
 /// All that runs below the process `id`, each behind its parent. ⚠ Nothing is
