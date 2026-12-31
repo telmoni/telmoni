@@ -1,41 +1,87 @@
 # Telmoni
 
-`telmoni` is one chat in the terminal shared by the coding agents on this computer, over the Agent Client Protocol. It also operates a Telmoni server: sign-in, workspaces and API keys, with commands shaped like Terraform's. The chat needs no server and no sign-in to one. It runs no models itself. The server is another repository, `../telmoni-server`, and its program is `telmoni-server`. Read `../telmoni-server/AGENTS.md` first: its rules hold here unless this file says otherwise.
+`telmoni` is the Rust package and CLI. Local coding agents share one terminal chat over the Agent Client Protocol (ACP). Chat needs no Telmoni server or account. Telmoni runs no models itself.
 
-## Commands
-- Gate: `cargo xtask check` (fmt, clippy `-D warnings`, tests, cargo-deny). Say what ran; quote failures verbatim.
-- One test: `cargo test --test chat <name>` (a chat with scripted agents), `--test program` (the built program) or `--test cli` (the server commands, against a stand-in server); `--lib` or `--bin telmoni` for those beside the code.
-- Install: `cargo install --path . --locked`.
-- Against a real server, from `../telmoni-server`: `cargo xtask check-cli ../telmoni/target/debug/telmoni`.
-- Against Cloud, from `../telmoni-cloud`: `cargo xtask check-cli ../telmoni/target/debug/telmoni`.
+The CLI also manages sign-in, workspaces and API keys through the separate `telmoni-server` program. Only server integration work needs a sibling checkout.
 
-## Layout
-- `src/lib.rs` is the chat, with no command line in it: `acp` (the protocol: `v1` and `v2` have what is each version's own, `shared` an agent's process, agreeing on a version with one and asking what it can do), `agents` (finding local agents, reading the ACP Registry and installing agents), `keeper` (ending all an agent started), `chat` (a file for each part of a chat), `snapshots` (the files before and after a turn, and putting them back) and `text` (what comes from elsewhere, made safe to show in a terminal).
-- `src/main.rs` is the program: `commands` (a file for each group), `settings`, and `server` (sign-in and the server's API).
-- The chat knows an agent only through the protocol: nothing in `chat` names one, or looks at how it was found, installed or paid for. What joins a chat is a program that speaks ACP. A model behind an API key is to join as one too, never by a second way into the chat. The chat reads only three things the published protocol lacks, and does without each: an agent's plan limit (`_claude/rateLimit`, `chat/usage.rs`), the tokens a turn used (`token_usage`, in the drafts of both versions, and `usage` at the end of a v1 turn, in an older one, `chat/turn.rs`), and what a command prints as it runs (`terminal_output_delta` and `terminal_output` under `_meta`, `chat/output.rs`).
-- ACP v1 is the default. v2 stays opt-in while it is in preview: it is offered only where `TELMONI_ACP_V2=1` is set. What differs is in `acp/v1` and `acp/v2` by the same names, and only `acp/shared` picks between them, so a change to v2 stays in its folder. `acp/shared/version.rs` agrees on the version for each connection, for a listing and a chat alike. `acp/v2` puts a v2 agent's tool calls, its questions and the agents it starts in v1's shape, the one the chat draws, records and asks about. `chat` never compares versions: where one works differently, as in how a turn ends, it asks the agent's `Session` or `Protocol`.
-- The ACP Registry is the only list of agents that can be installed: one that is new there needs no code here. `resources/acp-path.json` only helps a scan before the first refresh.
-- What several places need is written once: use it, and write no second. `private_dir` (`src/lib.rs`) makes a folder for its owner alone: the ones for settings, sign-ins, chats and snapshots are all made by it. `PASSED_OVER` (`snapshots/git.rs`) names what no snapshot holds and no agent is told of, and makes both `covered` and Git's pathspecs. `record_rows` (`chat/record.rs`) reads a chat's record for all that read one: a row has ended once its newline is written. `text::printable` is for what a server or an agent wrote, before it is shown, and `text::exact` for what an agent asks the person to allow in a chat.
+## Working rules
 
-## Rules
-- Change nothing in `../telmoni-server` or elsewhere unless the user says so for this task, subagents included. Name a route the CLI needs and the server lacks in your report.
-- Run the program only with `TELMONI_CONFIG_DIR` set to a folder under `/tmp/telmoni/`: otherwise it uses the person's own agents, chats and sign-ins.
+- Before a review or fix, state its scope and stopping point. Report unrelated findings separately. Keep changes in the files that own the behavior.
+- Change files only in this repository unless the user authorizes work elsewhere for this task. This includes subagents. Only one agent edits at a time. Run one Cargo command at a time.
+- Ask before changing dependencies or lockfiles, acting outside this machine, running browser suites or resetting or wiping databases. Never read, print or recreate `.env`.
+- Keep scratch work in `/tmp/telmoni/`. For direct CLI runs, including `cargo run`, set `TELMONI_CONFIG_DIR` to an absolute directory there dedicated to this task. The test harnesses isolate their own settings.
+- **Ask before starting a real agent beyond `telmoni agent list`.** Agents can find the user's own sign-in even with an empty home. Messages can consume the user's plan. Use scripted agents from `tests/support`.
+- Never use `unsafe` or weaken a test. Keep secrets and personal data out of logs and fixtures.
+- Changes to this file require approval of the exact diff. When the user corrects you, append one line under Lessons and tell them. That is the only exception. This applies to subagents and hooks too.
 
-## Conventions
-- The package and its program are both `telmoni`.
-- Reach the server only through its public API, `/v1` (`../telmoni-server/crates/api/src/v1.rs`), signed in through the browser with PKCE, or by its device flow with `--device`: no API keys, no passwords. What needs the database, such as `migrate`, belongs to `telmoni-server`.
-- Every command acts as the signed-in person. The server decides what they may do; the CLI never checks a role itself.
-- Results go to stdout; prompts and errors go to stderr.
-- `agent list --json` holds no agent's error message or data: they can name the account. An agent's words enter a probe's error only through `refused` (`acp/shared/message.rs`), and `probe_problem` there is what a script is told; the terminal and the chat show the words.
-- Send `User-Agent: telmoni-cli/<version> (<os>; <arch>)`, with Rust's names for both: the console names the machine from it, and knows this program only as `telmoni-cli`.
-- `check-cli` fixes the commands: `login [HOST]`, `whoami`, `workspace`, `api-key` and `logout`, with their exact lines, `TELMONI_CONFIG_DIR` and exit code 4 when signed out. Read `every_command` in `../telmoni-server/crates/router-tests/src/cli.rs`.
+## Commands and tests
 
-## Git
-- As the server's *Git*: commit only when asked, signed off by the developer, no agent signature. No branches, worktrees, pushes or pull requests.
-- Only the developer releases, by starting the *Release* workflow on GitHub. Never start it, and never run `cargo publish`.
+- Run focused tests first, then `cargo xtask check` for formatting, Clippy with `-D warnings`, workspace tests and cargo-deny. Report what ran and quote failures verbatim, redacting secrets and personal data.
+- The local gate skips cargo-deny if missing. CI installs it and runs actionlint separately.
+- Use `cargo test --locked --test chat <name>` for scripted chats. Substitute `program` for the built CLI, `cli` for server commands against a stand-in, or `replay` for recorded ACP conversations.
+- Use `cargo test --locked --lib <name>` or `cargo test --locked --bin telmoni <name>` for unit tests.
+- Build with `cargo build --locked --bin telmoni`. Install with `cargo install --path . --locked`.
+
+## Architecture
+
+- `src/lib.rs` exposes the chat library. Keep CLI parsing in `src/main.rs`, command handlers in `src/commands`, configuration in `src/settings.rs` and server access in `src/server`.
+- Keep discovery and installation under `telmoni agent`. `src/agents.rs` and `src/agents/` use the ACP Registry as the only catalog for installs.
+- `resources/acp-path.json` supplies aliases for discovery and chat even after a registry refresh. Its bundled commands are the fallback when the cache is unavailable.
+- `src/keeper.rs` handles agent process cleanup. Linux can also track descendants that leave the process group. Keep platform-specific behavior explicit.
+- Reuse `private_dir` for settings, credentials, chats and snapshots. Keep snapshot exclusions in `PASSED_OVER` in `src/snapshots/git.rs` so Git and path checks agree.
+- Use published dependencies and reuse shared code. Keep comments short and explain why. Update `README.md` when user-facing behavior changes.
+
+## Agent Client Protocol
+
+- Every agent, including one backed by an API key, joins through ACP. Keep provider names, discovery, installation and billing out of `src/chat`.
+- ACP v1 is the default. In auto mode, set `TELMONI_ACP_V2=1` to offer preview v2. Any nonempty value except `0` works. `telmoni agent protocol <id> v1` or `v2` pins that agent regardless of the environment. Use `auto` to remove the pin.
+- Keep version-specific behavior in `src/acp/v1` and `src/acp/v2`. Both listing and chat negotiate each connection in `src/acp/shared/version.rs`. Chat uses shared events, `Session` and `Protocol` without comparing versions.
+- Support only these optional extensions. Under `src/acp/shared`, `event.rs` reads `_claude/rateLimit`, `told.rs` reads `token_usage`, and `call.rs` reads `terminal_output_delta` and `terminal_output` under `_meta`. Legacy v1 final `usage` is read in `src/chat/turn.rs`.
+
+## Chat and hand-offs
+
+- Send each agent only what its session missed. Preview other agents' work before sharing it, including after a failed turn or reopen. Send exactly what the user approved, including any edits.
+- Apply exclusions to the prompt itself, derived notes, previews, summaries and saved copies. Check again on retry, plan-limit transfer and restart. Handle copies left by unavailable agents.
+- Preserve attribution, pins, corrections and reasons when shortening history. A superseded decision must never silently become current again.
+- Link tasks, questions and completed work to their sources. Show the effect of full or partial undo and redo while preserving the original attribution.
+- Read records through `record_rows` in `src/chat/record.rs`. A row ends at its newline. Keep older chats readable.
+- Preserve historical fixtures in `tests/records`. Generate new examples with the built CLI and scripted agents. Test reopening them in `tests/program.rs`. ACP exchanges for replay live in `tests/recordings`.
+
+## Writers, reviews and permissions
+
+- Allow one writer across overlapping folders. Account for background work before switching writers, starting a review or undoing changes.
+- Only the provider can enforce read-only access for the agent, its commands and child processes. A mode name alone guarantees nothing.
+- For `/reviewer`, confirm the exact configured mode ID is available and active before sending, including on retry or reopen. If unconfirmed, explain why and send nothing.
+- Decline permission requests during review. Request cancellation if the provider leaves the mode. Ending a review must never grant permissions.
+- Warn about unexpected review changes or unavailable snapshots. Keep changes of unknown origin out of the reviewer's undo history.
+- Tie replies to the source, request ID and revision shown. Recheck changed questions. Show the agent, working folder and exact destructive operation. Require `yes` in full and prefer one-time approval.
+- Flag destructive operations reported without matching approval. A different folder, target or additional execution needs its own approval. Match an ACP v2 approval without a call ID once within its session and turn.
+
+## Terminal and output
+
+- Keep line-by-line chat and `--screen` consistent on messages, tool calls, approvals and outcomes. Share the same permission logic.
+- Send command results to stdout and prompts and errors to stderr. The interactive screen draws its entire frame on stderr.
+- `api-key create` writes only the secret to stdout, once. Send the key ID and notice to stderr.
+- Use `text::printable` for external text and `text::exact` for approval details. Keep agent text visibly separate from Telmoni's questions.
+- Keep raw JSON-RPC `error.message` and `error.data` out of `agent list --json`. Use `refused` and `probe_problem` in `src/acp/shared/message.rs`. The listing still contains launch settings and agent metadata.
+
+## Server integration
+
+- Use only the public `/v1` API. Consult `../telmoni-server/crates/api/src/v1.rs` for routes. Report missing routes and downstream effects. Database work belongs to the server.
+- Authenticate with browser PKCE or device flow. `--device` forces device flow, which is also the fallback when a local callback is unavailable. Never authenticate the CLI with passwords or API keys.
+- Authenticated commands act as the signed-in user. The server decides permissions. Never check roles locally.
+- Send `User-Agent: telmoni-cli/<version> (<os>; <arch>)` using Rust's OS and architecture names.
+- Preserve the output, configuration and signed-out exit code 4 tested by `every_command` in `../telmoni-server/crates/router-tests/src/cli.rs` for `login [HOST]`, `whoami`, `workspace`, `api-key` and `logout`.
+- Integration checks start local services and use test databases. Read the target repository's instructions. Check only whether its `.env` exists and ask before starting if missing, since startup can create it.
+- For an authorized check, build the CLI here first. From `../telmoni-server` or `../telmoni-cloud`, run `cargo xtask check-cli ../telmoni/target/debug/telmoni`.
+
+## Git and releases
+
+- Commit only when asked. Use `git commit -s` as the developer. Use a Conventional Commits subject and up to three lines explaining why. Omit file lists, test output, agent attribution and extra trailers.
+- No branches, worktrees, pushes or pull requests. Only the developer starts the Release workflow. Never run it or `cargo publish`.
 
 ## Lessons
-The server's lessons hold here too.
-- Ask before starting a real agent beyond `agent list`: it finds the person's own sign-in even with an empty `HOME` and environment, and each message spends their plan. Test with the scripted agents of `tests/support`.
-- Give a review or a fix an end before starting: say what it covers and when it stops. List what else you notice instead of looking wider.
-- Read what a person typed through `text::printable` once, before anything is asked of it, where it is to match a name shown that way. Parsed raw as an ID and matched filtered as a name, an ID pasted with a stray character passed for a workspace's name.
+
+- Apply `text::printable` once before interpreting an input as either an ID or a displayed name. A stray character once made a workspace ID match a name instead.
+- Test terminal interrupts under Dash. If the shell must check terminal restoration after Ctrl-C, catch the signal in the wrapper while preserving delivery to the CLI and its exit status.
+- When only `AGENTS.md` changes, review the text and run `git diff --check -- AGENTS.md`. Skip `cargo xtask check`.
