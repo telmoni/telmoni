@@ -205,7 +205,7 @@ Then ask for a review in the chat.
 /reviewer @agy Review the change against the plan.
 ```
 
-Telmoni sends nothing if the agent doesn't offer or confirm the configured mode. This requirement follows the reviewer across messages and reopened chats. Telmoni declines permission requests during a review and asks the agent to stop if it leaves the mode.
+Telmoni sends nothing if the agent doesn't offer or confirm the configured mode. This requirement follows the reviewer across messages and reopened chats. Telmoni declines permission requests during a review and asks the agent to stop if it leaves the mode. If `/stop` restarts a reviewer while your message is waiting for a mode check, Telmoni tells you the message was held back. Address the message to that reviewer again so Telmoni can check the new session.
 
 Telmoni also compares [snapshots](#see-and-undo-changes) and warns you if files changed during a review. They can't tell who changed a file, so `/undo` only puts back what the reviewer itself reported changing. If Telmoni can't take a snapshot before or after the review, it tells you. Files it never copies aren't watched.
 

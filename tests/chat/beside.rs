@@ -1153,3 +1153,82 @@ fn what_was_let_be_is_waited_for_when_it_begins_anew() {
     assert_eq!(support::prompts(&to).len(), 2, "{all}");
     assert!(drawn.ends_with("TWO\n"), "{all}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reviewer_restarted_after_mode_loss_reports_the_unsent_message() {
+    for switched in [false, true] {
+        let left = Left::new();
+        let opens = || opening_offering(with_modes("plan"));
+        let fake = turns(
+            &left.checkout.0.join("to-fake"),
+            opens(),
+            vec![left.leaves()],
+        );
+        let to = left.checkout.0.join("to-review");
+        let review = turns(&to, opens(), vec![vec![chunk("ok")]]);
+        let mut others = vec![("fake", "Fake", review)];
+        let mut thens = vec![
+            typing("> ", "/reviewer first"),
+            typing("yes or no? ", "yes"),
+        ];
+        if switched {
+            let other = turns(
+                &left.checkout.0.join("to-other"),
+                opening_as("Other", json!(null)),
+                vec![vec![chunk("ok")]],
+            );
+            others.insert(0, ("other-acp", "Other", other));
+            thens.extend([
+                typing("> ", "@other write"),
+                typing(WAITS, "/keep"),
+                typing("yes or no? ", "yes"),
+            ]);
+        }
+        thens.extend([
+        then("> ", move || {
+            let update =
+                json!({"sessionUpdate":"config_option_update","configOptions":with_modes("auto")});
+            vec![
+                Event::Agent(
+                    0,
+                    Incoming::Notification {
+                        method: "session/update".to_owned(),
+                        params: json!({"sessionId":"s1","update":update}),
+                    },
+                ),
+                line(if switched { "@fake next-review" } else { "next-review" }),
+            ]
+        }),
+        typing(WAITS, "/stop"),
+        typing("> ", if switched { "/reviewer @fake resend" } else { "resend" }),
+        typing("yes or no? ", "yes"),
+        ends(),
+    ]);
+        let (held, _, hints, record) = chat_with_modes(
+            &left.checkout,
+            fake,
+            others,
+            thens,
+            Some(&review::configured()),
+        );
+        held.unwrap_or_else(|why| panic!("{why:#}\n{hints}"));
+        assert!(!left.runs());
+        if switched {
+            assert!(
+                hints
+                    .contains("nothing was sent, still Other. Resend with /reviewer @fake MESSAGE"),
+                "{hints}"
+            );
+        } else {
+            assert!(
+                hints.contains("nothing was sent. Send the message again to check review mode"),
+                "{hints}"
+            );
+        }
+        assert!(!record.contains("next-review"));
+        let sent = support::prompts(&to);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].last().unwrap(), "resend");
+    }
+}

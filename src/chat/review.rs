@@ -103,7 +103,25 @@ impl Chat<'_> {
         if self.review_ready(self.seat(slot)?) {
             return Ok(true);
         }
-        if !self.may_end_its(screen, slot)? || self.seat(slot).is_err() {
+        let id = self.seat(slot)?.id.clone();
+        if !self.may_end_its(screen, slot)? {
+            return Ok(false);
+        }
+        // A yes for the old session cannot cover what a new one needs.
+        if self.seat(slot).is_err() {
+            if let Some(new) = self.slot_of(&id) {
+                let wanted = self.seat(new)?.signed();
+                self.back();
+                if self.current != new {
+                    self.strays(wanted, false);
+                    screen.aside(&format!(
+                        "(nothing was sent, still {}. Resend with /reviewer @{} MESSAGE to check review mode in the new session.)",
+                        self.working(), printable(&id)
+                    ))?;
+                } else {
+                    screen.aside("(nothing was sent. Send the message again to check review mode in the new session.)")?;
+                }
+            }
             return Ok(false);
         }
         self.require_mode(screen, slot)
