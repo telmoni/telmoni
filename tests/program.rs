@@ -5890,26 +5890,42 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
         Step::UntilInputCloses,
     ]);
     let path = added_agent(&sandbox, &steps);
-    let begin = "export TERM=xterm; /bin/stty rows 24 cols 92; before=$(/bin/stty -g)";
-    let checked = |command: &str| {
-        format!("{command} --screen && test \"$before\" = \"$(/bin/stty -g)\" && echo restored")
+    let start = |command: &str| {
+        // Dash also receives the terminal's Ctrl-C. Catch it in the shell so it
+        // can check the terminal afterwards. The chat inherits no signal trap.
+        let begin = "trap ':' INT; export TERM=xterm; /bin/stty rows 24 cols 92 || exit 1; \
+                     before=$(/bin/stty -g) || exit 1";
+        let line = format!(
+            "{command} --screen; status=$?; \
+             after=$(/bin/stty -g) || exit 1; \
+             printf '\\nexit=%s\\nbefore=%s\\nafter=%s\\n' \"$status\" \"$before\" \"$after\"; \
+             test \"$before\" = \"$after\" && echo restored; exit \"$status\""
+        );
+        at_a_terminal_after(&sandbox, &path, begin, &line)
     };
-    let mut chat = at_a_terminal_after(&sandbox, &path, begin, &checked("chat"));
+    let restored = |chat| {
+        let out = output_of(chat);
+        let end = stdout(&out);
+        assert!(out.status.success(), "{}\n{end}", out.status);
+        assert!(end.contains("\x1b[?1049l"), "{end}");
+        assert!(end.trim_end().ends_with("restored"), "{end}");
+    };
+    let mut chat = start("chat");
     let mut keys = chat.stdin.take().unwrap();
-    let screen = chat.stdout.take().unwrap();
-    let ready = read_until(&screen, "Fake 1.0");
+    let screen = chat.stdout.as_ref().unwrap();
+    let ready = read_until(screen, "Fake 1.0");
     assert!(ready.contains("\x1b[?1049h"), "{ready}");
     keys.write_all("cafex\x7f\x7fé\n".as_bytes()).unwrap();
-    let first = read_until(&screen, "Tab · next");
+    let first = read_until(screen, "Tab · next");
     assert!(
         first.contains("Checking[2J now") && !first.contains("\x1b[2J"),
         "{first}"
     );
-    read_until(&screen, "? $ make all");
+    read_until(screen, "? $ make all");
     keys.write_all(b"\t").unwrap();
-    read_until(&screen, "? $ rm -rf out");
+    read_until(screen, "? $ rm -rf out");
     // The row breaks where the folder's name, which differs by run, puts it.
-    let warned = read_until(&screen, "once)");
+    let warned = read_until(screen, "once)");
     let unbroken = warned.replace("\\\r\r\n\x1b[2K    ", "");
     assert!(
         unbroken.contains("only yes, in full, allows it"),
@@ -5917,32 +5933,28 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
     );
     std::thread::sleep(Duration::from_millis(600));
     keys.write_all(b"1\n").unwrap();
-    read_until(&screen, "Type yes in full");
+    read_until(screen, "Type yes in full");
     keys.write_all(b"yes\n").unwrap();
-    read_until(&screen, "Permission 12 · answered · Allow");
-    read_until(&screen, "? $ make all");
+    read_until(screen, "Permission 12 · answered · Allow");
+    read_until(screen, "? $ make all");
     std::thread::sleep(Duration::from_millis(600));
     keys.write_all(b"no\n").unwrap();
-    read_until(&screen, "Permission 11 · answered · Reject");
-    read_until(&screen, "Finished both.");
+    read_until(screen, "Permission 11 · answered · Reject");
+    read_until(screen, "Finished both.");
     keys.write_all(b"stop me\n").unwrap();
-    read_until(&screen, "Waiting to stop.");
+    read_until(screen, "Waiting to stop.");
     keys.write_all(b"\x03").unwrap();
-    read_until(&screen, "(stopped)");
+    read_until(screen, "(stopped)");
     keys.write_all(b"/quit\n").unwrap();
-    let end = read_until(&screen, "restored");
-    assert!(end.contains("\x1b[?1049l"), "{end}");
-    assert!(output_of(chat).status.success());
+    restored(chat);
 
     let mut reopened = opening();
     reopened.push(Step::UntilInputCloses);
     support::plant_agent(&sandbox.root.join("bin/opencode"), &reopened);
-    let again = checked(&format!("resume {}", sandbox.held()));
-    let mut chat = at_a_terminal_after(&sandbox, &path, begin, &again);
+    let mut chat = start(&format!("resume {}", sandbox.held()));
     let mut keys = chat.stdin.take().unwrap();
-    let screen = chat.stdout.take().unwrap();
-    read_until(&screen, "Finished both.");
+    let screen = chat.stdout.as_ref().unwrap();
+    read_until(screen, "Finished both.");
     keys.write_all(b"\x04").unwrap();
-    read_until(&screen, "restored");
-    assert!(output_of(chat).status.success());
+    restored(chat);
 }
