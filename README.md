@@ -151,7 +151,7 @@ Begin a message with `@` and an agent to choose who works next. Later messages s
 Before an agent is told what another was asked or said, you see all it would be sent to catch up, and nothing goes until you say `yes`. That includes an agent that comes back, also after another's turn failed or in a chat you reopen with it, and another agent's message that you pinned. `edit` lets you change it first: Telmoni names the file to edit, then shows you the result and asks again. `/exclude`, `/include`, `/note`, `/pin` and `/unpin` work at the question too, and show you what would go by then. If it has to go once more, because the agent refused the message or stopped, Telmoni writes it anew without your changes, says so and asks you first. The agent already at work is told of what you did yourself, such as a note or a file you edited, without a question, and `/handoff` shows what it was sent. Telmoni tells an agent each thing once:
 
 - What the chat [keeps](#keep-what-was-decided), and the task as you first put it.
-- What was said since that agent's last turn. A long answer is told in short, with up to 16 of the lines that settle, correct or rule something out.
+- What was said since that agent's last turn. A long answer is told in short, with up to 16 of the lines that settle, correct or rule something out. Long error messages are shortened too.
 - What changed in the files, by hand too, and which turns you undid.
 - Where it can read the whole chat, in a file written for that agent.
 

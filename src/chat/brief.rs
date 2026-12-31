@@ -591,9 +591,13 @@ impl Chat<'_> {
                         silent: true,
                         ..
                     },
-                    _,
+                    shape,
                 ) => {
-                    let how = on_one_line(said.trim());
+                    let how = match shape {
+                        Shape::Short(short, _) => on_one_line(short.trim()),
+                        Shape::Beginning => cut(&on_one_line(said.trim()), BEGINNING),
+                        _ => on_one_line(said.trim()),
+                    };
                     let nothing = format!("{} said nothing {how}", as_name(by));
                     text.push_str(&format!("{}\n", nothing.trim_end()));
                 }

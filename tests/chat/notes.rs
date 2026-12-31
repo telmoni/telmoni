@@ -2491,3 +2491,32 @@ fn including_a_pinned_reply_restores_the_pin_before_sending() {
     );
     assert_eq!(came.hints.matches("BURIED").count(), 1);
 }
+
+#[test]
+fn a_long_failure_is_shortened_in_a_hand_over_and_whole_in_the_copy() {
+    let checkout = Checkout::new();
+    let long = "x".repeat(50_000);
+    let mut first = opening();
+    first.extend([
+        prompt("start"),
+        Step::Send(json!({"jsonrpc":"2.0","id":3,
+        "error":{"code":-32603,"message":long}})),
+        Step::UntilInputCloses,
+    ]);
+    let to = checkout.0.join("to-other");
+    let other = turns(
+        &to,
+        opening_as("Other", serde_json::Value::Null),
+        vec![vec![chunk("ok")]],
+    );
+    let (held, _, _, _) = chat_in_among(
+        &checkout,
+        first,
+        vec![("other-acp", "Other", other)],
+        in_turn(&["start", "/other status", "yes"]),
+    );
+    held.unwrap();
+    let told = &support::prompts(&to)[0][0];
+    assert!(told.contains("Fake said nothing (its turn ended: error: xxx") && told.len() < 4000);
+    assert!(copy_of_other(&checkout).contains(&long));
+}
