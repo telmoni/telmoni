@@ -10,7 +10,8 @@ use super::Chat;
 use super::brief::{Changed, no_longer_stands};
 use super::changes::{quoted, some};
 use super::notes::{
-    About, Asks, Deed, Found, Kept, Note, Said, Standing, both_ends, marked, message, sourced,
+    About, Asks, Deed, Found, Kept, Note, Said, Standing, both_ends, explained, marked, message,
+    sourced,
 };
 use super::record::{Entry, Record, Told};
 use super::screen::{Screen, lines, plain};
@@ -379,7 +380,14 @@ impl Chat<'_> {
             );
         }
         let mut again = String::new();
-        match self.record.notes.said(about, text) {
+        let (body, why) = explained(about, text);
+        let mut replaces = replaces;
+        match self.record.notes.said(about, body) {
+            Said::Stands(note)
+                if note.new_reason(why) && replaces.is_none_or(|id| id == note.id) =>
+            {
+                replaces = Some(note.id);
+            }
             // What an agent said becomes theirs as they say it too.
             Said::Stands(note) if replaces.is_none() => {
                 return match note.by {
@@ -412,7 +420,7 @@ impl Chat<'_> {
             // ⚠ Kept as what it is now, it is no less what was put aside as
             // something else: that is said.
             Said::Over | Said::Never => {
-                if let Some(old) = self.record.notes.aside_as_another(about, text) {
+                if let Some(old) = self.record.notes.aside_as_another(about, body) {
                     again = format!("; {} {} said that, and no longer stands", old.one(), old.id);
                 }
             }
@@ -439,7 +447,8 @@ impl Chat<'_> {
         let kept = Kept {
             id,
             about,
-            text: printable(text),
+            text: body.to_owned(),
+            why: why.map(str::to_owned),
             from,
             replaces,
         };
@@ -691,7 +700,7 @@ impl Chat<'_> {
                 };
                 return format!("{}. #{from}, whole: {}{gone}", note.id, glimpse(said));
             }
-            _ => printable(&note.text),
+            _ => printable(&note.whole()),
         };
         // All of a long one is in the line that keeps it.
         let text = match both_ends(&text) {

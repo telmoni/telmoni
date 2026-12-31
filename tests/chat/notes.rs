@@ -192,6 +192,10 @@ fn what_an_agent_labels_is_kept_as_its_word_until_the_person_confirms_it() {
     let told = &came.other[0][0];
     // Each that joins is asked to label its own, and to say why there.
     assert!(
+        told.contains("`Constraint:`") && told.contains("`Reason:`"),
+        "{told}"
+    );
+    assert!(
         told.contains("`Open question:` or `To do:`, with the reason in that line"),
         "{told}"
     );
@@ -2716,5 +2720,112 @@ fn a_completion_can_link_the_edit_when_the_report_came_later() {
             text.contains("done by #3, 1 file changed; file changes undone, check the work"),
             "{text}"
         );
+    }
+}
+
+// A reason on the line below what it is the reason for is kept with that: in
+// the list, for the next agent, and once what it explains was corrected. It is
+// no decision of its own.
+#[test]
+fn a_reason_below_a_decision_is_kept_with_it() {
+    let checkout = Checkout::new();
+    let plan = "Decision: put commas between columns\n\
+                Reason: the importer reads nothing else\n\n\
+                ## Rejected\n\
+                - tabs\n\
+                \x20 - **Why:** they break the import\n\
+                - a stream\n\
+                \x20 - because the table is small";
+    let came = between(
+        &checkout,
+        vec![vec![chunk(plan)], vec![chunk(plan)]],
+        vec![vec![chunk("d")]],
+        in_turn(&[
+            "plan it",
+            "/note 1: put semicolons between columns",
+            "go on",
+            "/note",
+            "/other write it",
+            "yes",
+        ]),
+    );
+    assert!(
+        came.hints
+            .contains("(kept from this: decision 1, rejected approach 2, rejected approach 3; "),
+        "{}",
+        came.hints
+    );
+    assert!(
+        came.hints
+            .contains("this says note 1 again, which no longer stands"),
+        "{}",
+        came.hints
+    );
+    let told = &came.other[0][0];
+    let stands = part(told, "until the developer confirms it.\n", "\nThe task");
+    assert_eq!(
+        stands,
+        "Decisions:\n- 4 (#2): put semicolons between columns\n\
+         \x20 It took the place of 1, said by Fake (#2): put commas between columns (reason: the \
+         importer reads nothing else)\n\
+         Rejected:\n- 2, said by Fake (#2): tabs (reason: they break the import)\n\
+         - 3, said by Fake (#2): a stream (reason: the table is small)\n",
+        "{told}"
+    );
+}
+
+// A change of reason is a separate developer message. The old proposal
+// remains attributable to its author, even for a recipient that cannot see
+// the replacement.
+#[test]
+fn a_revised_reason_follows_its_own_exclusions_across_reopen() {
+    for command in [false, true] {
+        let checkout = Checkout::new();
+        let revision = if command {
+            "/note agreed decision: CSV (reason: SECRET-ONE)"
+        } else {
+            "Agreed decision: CSV (reason: SECRET-ONE)"
+        };
+        let mut first = vec![vec![chunk("Decision: CSV\nWhy: easy to parse")]];
+        if !command {
+            first.push(vec![chunk("ok")]);
+        }
+        let came = between(
+            &checkout,
+            first,
+            vec![vec![chunk("ok")]],
+            in_turn(&[
+                "plan",
+                revision,
+                "/note",
+                "/exclude 3 @other",
+                "/other look",
+                "yes",
+            ]),
+        );
+        assert!(
+            came.hints
+                .contains("Decisions\n  2. CSV (reason: SECRET-ONE)"),
+            "{}",
+            came.hints
+        );
+        for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+            assert!(!text.contains("SECRET-ONE"), "{text}");
+            assert!(!text.contains("Decisions:\n- 1"), "{text}");
+            assert!(
+                text.contains("1, said by Fake (#2): CSV (reason: easy to parse)"),
+                "{text}"
+            );
+        }
+        let resumed = between(
+            &checkout,
+            vec![],
+            vec![vec![chunk("ok")]],
+            in_turn(&["/include 3 @other", "/other go on", "yes"]),
+        );
+        for text in [&resumed.other[0][0], &copy_of_other(&checkout)] {
+            let source = if command { 2 } else { 3 };
+            assert!(text.contains(&format!("Decisions:\n- 2 (#{source}): CSV (reason: SECRET-ONE)\n  It took the place of 1, said by Fake (#2): CSV (reason: easy to parse)")), "{text}");
+        }
     }
 }

@@ -11,7 +11,7 @@ use super::call::on_one_line;
 use super::changes;
 use super::files::within;
 use super::names::as_name;
-use super::notes::{About, Note, Standing, both_ends};
+use super::notes::{About, Note, Standing};
 use super::record::Entry;
 use super::screen::{Screen, lines};
 use super::seats::{Seat, Seen};
@@ -52,11 +52,12 @@ const CORRECTED: usize = 3;
 const PRIVATE: &str = "a private or Git-ignored file, not named here";
 
 /// What an agent new to the chat is told of how to have something kept.
-const LABELS: &str = "Put a decision, an approach you reject, an open question or a to-do on a line \
-                      of its own that begins with `Decision:`, `Rejected:`, `Open question:` or \
-                      `To do:`, with the reason in that line where there is one, and work that is \
-                      finished on one with `Done:`. The chat keeps those lines for whoever works \
-                      next. `Decision 3:` corrects the one with that number.";
+const LABELS: &str = "Put a constraint, a decision, an approach you reject, an open question or a \
+                      to-do on a line of its own that begins with `Constraint:`, `Decision:`, \
+                      `Rejected:`, `Open question:` or `To do:`, with the reason in that line \
+                      or on a `Reason:` line below it. Mark finished work with `Done:`. The chat \
+                      keeps those lines for whoever works next. `Decision 3:` corrects \
+                      the one with that number. Only the developer sets the objective.";
 
 impl Chat<'_> {
     /// What `seat` would be sent to catch up on what it missed: built from
@@ -552,13 +553,9 @@ impl Chat<'_> {
             return format!("{}: #{}, whole\n", note.id, note.source());
         }
         let from = format!(" ({})", self.came_from(note.source()));
-        let text = on_one_line(&note.text);
+        let text = note.as_told(whole || note.by.is_none());
         let progress = self.progress(note, Some(id));
         if let Some(by) = &note.by {
-            let text = match both_ends(&text) {
-                short if whole || short == text => text,
-                short => format!("{short} (shortened: the copy of the chat has it whole)"),
-            };
             return format!(
                 "{}, said by {}{from}: {text}{progress}\n",
                 note.id,

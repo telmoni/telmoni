@@ -2049,6 +2049,83 @@ fn what_an_earlier_version_kept_of_a_chat_still_counts() {
     assert!(after.starts_with(&before) && after.len() > before.len());
 }
 
+// What the chat is for, what binds it, what was agreed and what was ruled out,
+// each with why, outlast the program: once the chat is opened again, two agents
+// that were never in it are told what stands now, and what it took the place of.
+#[test]
+fn what_stands_and_why_reaches_other_agents_once_the_chat_is_opened_again() {
+    use support::{opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let kept = |name: &str| sandbox.root.join(format!("to-{name}"));
+    let plan = "Constraint: add no crates\nReason: the build is slow\n\
+                Decision: put commas between columns\nReason: the importer needs them\n\
+                Rejected: a stream\nReason: the table is small";
+    let path = added_agent(&sandbox, &hello_agent());
+    for (id, title, says) in [
+        ("one", "One", plan),
+        ("two", "Two", "Heard."),
+        ("three", "Three", "Heard."),
+    ] {
+        let steps = answering(
+            &kept(id),
+            opening_as(title, serde_json::Value::Null),
+            &[says],
+        );
+        another_agent(&sandbox, &path, id, &steps);
+    }
+    let first = typed(
+        &sandbox,
+        &["chat", "--agent", "one"],
+        &path,
+        b"/note objective: an export, as support asks for one\n\
+          plan it\n\
+          /note objective: a CSV export, as support opens it in a sheet\n\
+          /note 3: put semicolons between columns, as names hold commas\n\
+          /note 2 keep\n",
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    let id = listed.lines().nth(1).unwrap();
+    let id = id.split_whitespace().next().unwrap();
+    let reopened = typed(
+        &sandbox,
+        &["resume", id, "--agent", "two"],
+        &path,
+        b"/note\nwrite it\nyes\n@three check it\nyes\n",
+    );
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    let shown = stdout(&reopened);
+    for said in [
+        "Objective\n  5. a CSV export, as support opens it in a sheet",
+        "Constraints\n  2. add no crates (reason: the build is slow)",
+        "Decisions\n  6. put semicolons between columns, as names hold commas",
+        "Rejected\n  4. a stream (reason: the table is small)",
+    ] {
+        assert!(shown.contains(said), "{said}\n{shown}");
+    }
+    for name in ["two", "three"] {
+        let sent = prompts(&kept(name));
+        assert_eq!(sent.len(), 1, "{name}: {}", stderr(&reopened));
+        let told = &sent[0][0];
+        let (_, stands) = told
+            .split_once("until the developer confirms it.\n")
+            .unwrap();
+        let (stands, _) = stands.split_once("\nWhat has happened").unwrap();
+        assert_eq!(
+            stands,
+            "Objective:\n- 5 (#3): a CSV export, as support opens it in a sheet\n\
+             \x20 It took the place of 1 (#1): an export, as support asks for one\n\
+             Constraints:\n- 2 (#3): add no crates (reason: the build is slow)\n\
+             Decisions:\n- 6 (#3): put semicolons between columns, as names hold commas\n\
+             \x20 It took the place of 3, said by One (#3): put commas between columns \
+             (reason: the importer needs them)\n\
+             Rejected:\n- 4, said by One (#3): a stream (reason: the table is small)\n",
+            "{name}: {told}"
+        );
+    }
+}
+
 // One that a later version keeps in a way this one does not know is neither
 // opened nor deleted, and says why: this one would misread it.
 #[test]
