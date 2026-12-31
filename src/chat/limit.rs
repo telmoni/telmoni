@@ -110,7 +110,7 @@ impl Chat<'_> {
             Err(why) => refused || why.code.is_some() && is_of_plan(&why.message),
         };
         let reached = used.reached(now, failed);
-        if !failed && reached.is_none() {
+        if self.leaving.is_some() || !failed && reached.is_none() {
             return Ok(());
         }
         let others = self.others_than(&id);

@@ -157,7 +157,7 @@ Before an agent is told what another was asked or said, you see all it would be 
 
 Agents' answers are quoted in it, so none can pass for your words. Telmoni names none of the [files it never copies](#see-and-undo-changes) there, though an agent's answer might. Where an agent says how much context it has left, you see that beside the question.
 
-If an agent reaches its plan's limit, Telmoni asks which of your other agents goes on with your message, even if that agent stops meanwhile. Nothing moves until you pick one. A review goes on only with an agent that has a review mode configured.
+If an agent reaches its plan's limit, Telmoni asks which of your other agents goes on with your message, even if that agent stops meanwhile. Nothing moves until you pick one. A review goes on only with an agent that has a review mode configured. If you choose `wait` after `/quit`, the chat ends when the turn finishes, even if the agent reaches its limit.
 
 `/handoff` shows the last hand-over and whether it was received. If the chat was cut short before the agent answered, `/retry` shows you the message again and sends it once you say yes. What goes before the message is written anew, without the changes you made to it before.
 

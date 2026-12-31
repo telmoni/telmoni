@@ -482,3 +482,29 @@ fn what_goes_to_the_one_that_is_picked_is_shown_first() {
     );
     assert_eq!(sent[1][1], "do the PLAN");
 }
+
+#[test]
+fn a_chat_ending_after_the_turn_does_not_ask_who_goes_on() {
+    let mut first = opening();
+    first.extend([
+        prompt("one"),
+        permission("p1", "run it"),
+        answered("p1", "selected", Some("allow")),
+        at_the_limit(3),
+        Step::UntilInputCloses,
+    ]);
+    let (held, drawn, hints, _) = chat_in_among(
+        &Checkout::new(),
+        first,
+        vec![("other-acp", "Other", opening())],
+        vec![
+            typing("> ", "one"),
+            typing("asks permission: \"run it\"", "/quit"),
+            typing("Still going", "wait"),
+            typing("the chat ends after", "1"),
+        ],
+    );
+    held.unwrap();
+    assert!(drawn.contains(SAYS), "{drawn}");
+    assert!(!hints.contains("which other agent"), "{hints}");
+}
