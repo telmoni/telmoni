@@ -35,6 +35,7 @@ mod usage;
 
 pub use handoff::EDITED;
 pub use names::Name;
+pub use permission::Answer;
 pub use record::{Rows, Said, WRITTEN_AS, from_person, now, record_rows, said};
 pub use seats::Other;
 pub use shared::{erase, unshare};
@@ -81,6 +82,9 @@ pub enum Event {
     /// A line typed at a terminal, without its newline, and when. ⚠ It
     /// answers only a question that was there to be read.
     Typed(String, Instant),
+    /// A response to the particular question a screen showed. A stale
+    /// answer can never become a message or answer a different question.
+    Answer(Answer),
     /// A line typed at a terminal that may be longer than it takes: what was
     /// past that is lost, and so it is no message.
     Cut,
@@ -206,6 +210,7 @@ pub fn run_with_events(
         seats: Vec::new(),
         current: 0,
         next_slot: 1,
+        revision: 0,
         deferred: VecDeque::new(),
         events,
         report,
@@ -344,6 +349,12 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn
         let line = match chat.next_event(turn.is_some())? {
             Event::Line(text) => Line { text, at: None },
             Event::Typed(text, at) => Line { text, at: Some(at) },
+            Event::Answer(answer) => {
+                if let Some(turn) = turn.as_mut().filter(|turn| !turn.cancelling) {
+                    chat.answer_by_id(screen, turn, answer)?;
+                }
+                continue;
+            }
             Event::Cut => {
                 prompted = false;
                 screen.aside(CUT)?;
@@ -385,6 +396,7 @@ struct Chat<'a> {
     /// The slot of the agent working now.
     current: usize,
     next_slot: usize,
+    revision: u64,
     /// What came while something else was waited for, in order.
     deferred: VecDeque<Event>,
     events: &'a Receiver<Event>,
@@ -595,8 +607,7 @@ impl Chat<'_> {
                     return Ok(());
                 };
                 ask.hear(request, self.place.cwd);
-                let asked = AgentEvent::PermissionRequest(ask.request.clone());
-                self.report(&source, &asked);
+                self.report_ask(ask);
                 return Ok(());
             }
             (Some(turn), event) if now || whole => turn.heard(&source, event, own),

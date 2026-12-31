@@ -6,18 +6,28 @@ use std::time::Instant;
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::Chat;
 use super::changes::quoted;
 use super::danger;
 use super::questions::{Line, permits};
 use super::screen::Screen;
 use super::turn::Turn;
+use super::{Chat, Event};
 use crate::acp::event::{
     Danger, Ending, OptionKind, Permission, PermissionEnded, PermissionOption, Source,
 };
 use crate::acp::{AgentEvent, Process, text};
 
 const PERMISSION: &str = "session/request_permission";
+
+/// An answer to one version of one request. The chat checks the person's
+/// actual words against the choices and warnings it gave that version.
+#[derive(Debug)]
+pub struct Answer {
+    pub source: Source,
+    pub id: Value,
+    pub revision: u64,
+    pub text: String,
+}
 
 /// The answer to a permission request nobody will answer.
 static CANCELLED: std::sync::LazyLock<Value> =
@@ -122,6 +132,17 @@ fn offered(all: &[PermissionOption], dangerous: bool) -> Vec<PermissionOption> {
 }
 
 impl Permission {
+    /// Address the person's answer to precisely the question they read.
+    #[must_use]
+    pub fn reply(&self, source: &Source, text: String) -> Event {
+        Event::Answer(Answer {
+            source: source.clone(),
+            id: self.id.clone(),
+            revision: self.revision,
+            text,
+        })
+    }
+
     /// The one answer of `kind`. ⚠ Where there are more of it, a word says
     /// nothing of which.
     fn only(&self, kind: &OptionKind) -> Option<&PermissionOption> {
@@ -208,6 +229,15 @@ impl Permission {
 }
 
 impl Chat<'_> {
+    pub(super) fn report_ask(&mut self, ask: &mut Ask) {
+        self.revision += 1;
+        ask.request.revision = self.revision;
+        self.report(
+            ask.source(),
+            &AgentEvent::PermissionRequest(ask.request.clone()),
+        );
+    }
+
     /// Takes a request of the agent in `slot`: only what it asks permission
     /// for in its own turn is put to the person.
     pub(super) fn asks(
@@ -230,6 +260,19 @@ impl Chat<'_> {
             turn_down(&mut seat.agent, &id, method);
             return Ok(());
         };
+        // RPC responses carry just the request id. Two open requests with
+        // that id on one connection cannot safely be told apart.
+        if let Some(at) = turn.asks.iter().position(|ask| ask.request.id == id)
+            && let Some(first) = turn.asks.remove(at)
+        {
+            self.gone = first.first_shown().or(self.gone);
+            self.end_ask(turn, first, Ending::Cancelled)?;
+            turn_down(self.agent(slot)?, &id, method);
+            if at == 0 {
+                screen.settle()?;
+            }
+            return screen.aside("(two open requests shared an id, so both were refused)");
+        }
         let asked = seat.session.asked(id, params);
         let request = asked.request;
         let source = self.source(slot, asked.session, asked.turn)?;
@@ -256,11 +299,8 @@ impl Chat<'_> {
         }
         // ⚠ Told as the person will be asked: what it can destroy, and the
         // answers that leaves, are the same to whoever shows it.
-        let ask = Ask::new(source, request, self.place.cwd);
-        self.report(
-            ask.source(),
-            &AgentEvent::PermissionRequest(ask.request.clone()),
-        );
+        let mut ask = Ask::new(source, request, self.place.cwd);
+        self.report_ask(&mut ask);
         turn.asks.push_back(ask);
         Ok(())
     }
@@ -273,15 +313,57 @@ impl Chat<'_> {
         turn: &mut Turn,
         line: &str,
     ) -> Result<()> {
-        let asked = turn.asks.front().map(|ask| &ask.request);
-        let Some(option) = asked.and_then(|asked| asked.chosen(line)).cloned() else {
-            let said = asked.map(Permission::unanswered);
-            return screen.aside(&said.unwrap_or_default());
+        self.choose(screen, turn, 0, line)
+    }
+
+    pub(super) fn answer_by_id(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: &mut Turn,
+        answer: Answer,
+    ) -> Result<()> {
+        let matches = |ask: &Ask| {
+            ask.source == answer.source
+                && ask.request.id == answer.id
+                && ask.request.revision == answer.revision
         };
-        if let Some(ask) = turn.asks.pop_front() {
+        let Some(at) = turn.asks.iter().position(matches) else {
+            return screen.aside("(answer ignored: that question changed or ended)");
+        };
+        self.choose(screen, turn, at, &answer.text)
+    }
+
+    fn choose(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        turn: &mut Turn,
+        at: usize,
+        line: &str,
+    ) -> Result<()> {
+        let Some(ask) = turn.asks.get_mut(at) else {
+            return Ok(());
+        };
+        // Another request may have been answered in the meantime, changing
+        // what this one would overwrite. Show the revised question first.
+        if ask.weigh(self.place.cwd) {
+            ask.earlier = ask.earlier.or(ask.shown.take());
+            ask.changed = true;
+            self.report_ask(ask);
+            return screen.aside("(please read the question again because the files have changed)");
+        }
+        let Some(option) = ask.request.chosen(line).cloned() else {
+            return screen.aside(&ask.request.unanswered());
+        };
+        if ask.offers.iter().filter(|one| one.id == option.id).count() != 1 {
+            return screen.aside("(the agent gave more than one answer the same id)");
+        }
+        if let Some(ask) = turn.asks.remove(at) {
             self.end_ask(turn, ask, Ending::Answered(option))?;
         }
-        screen.settle()
+        if at == 0 {
+            screen.settle()?;
+        }
+        Ok(())
     }
 
     /// Answers all that `turn` asks as nobody will: it was stopped or has
@@ -391,10 +473,7 @@ impl Chat<'_> {
         // it can destroy, and whoever was told of it is told what it is now
         // before anyone can answer it.
         if next.weigh(self.place.cwd) {
-            (self.report)(
-                next.source(),
-                &AgentEvent::PermissionRequest(next.request.clone()),
-            );
+            self.report_ask(next);
         }
         // The screen only draws it: that it is shown, and its change told,
         // is marked here.
@@ -444,6 +523,7 @@ mod tests {
         let all = PermissionOption::offered(params);
         Permission {
             id: json!(7),
+            revision: 1,
             call: Arc::default(),
             by: None,
             title: None,

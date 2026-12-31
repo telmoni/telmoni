@@ -202,16 +202,15 @@ impl Plan {
 /// and all of what they are asked. ⚠ Told again by the same id, it asks for
 /// something else by now, or has other answers: an answer to what it was is
 /// none. Its `options` are the answers there are, in the order a person
-/// counts them from one: a terminal draws these and no others. ⚠ Each is told
-/// as it comes, and they are asked one at a time, the oldest first: an answer
-/// is for the oldest that has not ended. Whoever answers from these events
-/// sends a line with the moment it was read, which answers only what stood by
-/// then; a line with no such moment answers whatever is asked when its turn
-/// comes.
+/// counts them from one. A line answers the oldest question. A screen can
+/// answer any displayed question with [`Permission::reply`], which addresses
+/// the exact version it showed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Permission {
     /// By which its end is told.
     pub id: Value,
+    /// Unique within this chat, even if the agent reuses an id.
+    pub revision: u64,
     /// What it asks to do, with all that is known of that. ⚠ Where it asks to
     /// run a command, that is what this one runs, whatever the call of this id
     /// says of itself.
@@ -241,6 +240,7 @@ impl Permission {
         let said = |key| text(params, key).map(str::to_owned);
         Self {
             id,
+            revision: 0,
             call: Arc::default(),
             by,
             title: said("title"),
