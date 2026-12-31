@@ -307,6 +307,8 @@ impl Record {
         let row = with(row, "settled", some(&found.settled));
         let row = with(row, "confirmed", some(&found.confirmed));
         let row = with(row, "claimed", some(&found.claimed));
+        let row = with(row, "again", some(&found.again));
+        let row = with(row, "echoed", some(&found.echoed));
         (row, found)
     }
 

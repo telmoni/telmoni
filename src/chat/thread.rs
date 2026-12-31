@@ -7,8 +7,11 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::Chat;
+use super::brief::{Changed, no_longer_stands};
 use super::changes::{quoted, some};
-use super::notes::{About, Asks, Deed, Found, Kept, Note, Standing, marked, sourced};
+use super::notes::{
+    About, Asks, Deed, Found, Kept, Note, Said, Standing, both_ends, marked, message, sourced,
+};
 use super::record::{Entry, Record, Told};
 use super::screen::{Screen, lines, plain};
 use crate::text::printable;
@@ -90,24 +93,41 @@ impl Hidden {
 }
 
 impl Record {
+    /// Whether the message `number` is one that `kept` holds of, or is only
+    /// word of a note that came from such a one: as a pin of the line that
+    /// keeps a note is, however many lines lie between. A note is from a
+    /// message before the one that keeps it: this ends.
+    pub(super) fn rests_on(&self, number: usize, kept: &dyn Fn(usize) -> bool) -> bool {
+        if kept(number) {
+            return true;
+        }
+        let told = number.checked_sub(1).and_then(|at| self.entries.get(at));
+        if !matches!(told, Some(Entry::Told(_))) {
+            return false;
+        }
+        let notes = self.notes.all().iter().filter(|note| note.kept == number);
+        let mut from = notes.filter_map(|note| note.from.filter(|from| *from < number));
+        from.any(|from| self.rests_on(from, kept))
+    }
+
+    /// Whether `note` was kept by a message, or came from one, that
+    /// [`rests_on`](Self::rests_on) what `kept` holds of.
+    pub(super) fn note_rests_on(&self, note: &Note, kept: &dyn Fn(usize) -> bool) -> bool {
+        let mut of = [Some(note.kept), note.from].into_iter().flatten();
+        of.any(|number| self.rests_on(number, kept))
+    }
+
     /// Whether the agent `id` is not to be told the message `number`: because
     /// that is kept from it, or is only word of a note that came from one that
     /// is.
     pub(super) fn hides(&self, number: usize, id: &str) -> bool {
-        let told = number.checked_sub(1).and_then(|at| self.entries.get(at));
-        let of_note = || {
-            let mut notes = self.notes.all().iter().filter(|note| note.kept == number);
-            matches!(told, Some(Entry::Told(_))) && notes.any(|note| self.withholds(note, id))
-        };
-        self.hidden.from(number, id) || of_note()
+        self.rests_on(number, &|number| self.hidden.from(number, id))
     }
 
     /// Whether the agent `id` is not to be told of `note`: it was kept by a
     /// message, or came from one, that is kept from it.
     pub(super) fn withholds(&self, note: &Note, id: &str) -> bool {
-        let of = [Some(note.kept), note.from].into_iter().flatten();
-        let mut of = of.filter(|number| self.hidden.from(*number, id));
-        of.next().is_some()
+        self.note_rests_on(note, &|number| self.hidden.from(number, id))
     }
 
     /// The line of `told` as the agent `id` may read it, with the names of its
@@ -189,7 +209,7 @@ impl Chat<'_> {
     pub(super) fn thread(&self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
         let all = &self.record.entries;
         let rest = rest.trim();
-        if let Ok(number) = rest.trim_start_matches('#').parse::<usize>() {
+        if let Some(number) = message(rest) {
             let Some(entry) = number.checked_sub(1).and_then(|at| all.get(at)) else {
                 return self.no_message(screen, number);
             };
@@ -198,7 +218,25 @@ impl Chat<'_> {
                 Entry::Agent { by, text, .. } => (format!("#{number}, {by}:"), text),
                 Entry::Told(told) => (format!("#{number}:"), &told.line),
             };
-            return screen.shown(&heading, text);
+            // ⚠ As it was said: what the chat says of it comes after, apart.
+            screen.shown(&heading, text)?;
+            let changed = self.changed_by(number);
+            if !changed.is_empty() {
+                let named: Vec<String> = changed.iter().take(LISTED).map(Changed::told).collect();
+                let more = match changed.len().saturating_sub(LISTED) {
+                    0 => String::new(),
+                    more => format!(", and {more} more"),
+                };
+                screen.aside(&format!(
+                    "(#{number} changed {}: {}{more})",
+                    some(changed.len(), "file"),
+                    named.join(", ")
+                ))?;
+            }
+            for (note, by, again) in self.record.notes.gone_of(number) {
+                screen.aside(&no_longer_stands(note, by, again))?;
+            }
+            return Ok(());
         }
         if !matches!(rest, "" | "all") {
             return screen.aside(
@@ -226,6 +264,7 @@ impl Chat<'_> {
             let marks: Vec<String> = [self.pinned(number), self.kept_from(number)]
                 .into_iter()
                 .flatten()
+                .chain(self.gone_of(number))
                 .collect();
             if !marks.is_empty() {
                 row.push_str(&format!(" ({})", marks.join("; ")));
@@ -243,10 +282,22 @@ impl Chat<'_> {
 
     /// What is said of the message `number` where it is pinned.
     fn pinned(&self, number: usize) -> Option<String> {
-        let mut notes = self.record.notes.all().iter();
-        let pinned =
-            notes.any(|note| note.stands() && note.is_message() && note.from == Some(number));
-        pinned.then(|| "pinned".to_owned())
+        let pin = self.record.notes.pin_of(number);
+        pin.filter(|pin| pin.stands()).map(|_| "pinned".to_owned())
+    }
+
+    /// What a line says of the message `number` where something it settled no
+    /// longer stands, or it said such a thing again.
+    fn gone_of(&self, number: usize) -> impl Iterator<Item = String> {
+        let gone = self.record.notes.gone_of(number);
+        gone.map(|(note, _, again)| match again {
+            false => format!("its {} {} no longer stands", note.one(), note.id),
+            true => format!(
+                "says {} {} again, which no longer stands",
+                note.one(),
+                note.id
+            ),
+        })
     }
 
     /// Whom the message `number` is kept from, by their names.
@@ -273,6 +324,7 @@ impl Chat<'_> {
     pub(super) fn note(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
         match Asks::read(rest) {
             Asks::List => self.list_notes(screen),
+            Asks::New(About::Pinned, text) => self.pin(screen, text),
             Asks::New(about, text) => {
                 let (text, from) = sourced(text);
                 self.keep(screen, about, text, from, None)
@@ -284,11 +336,12 @@ impl Chat<'_> {
                 let (about, (text, from)) = (note.about, sourced(text));
                 self.keep(screen, about, text, from, Some(id))
             }
-            Asks::Mark(id, deed) => self.mark(screen, id, deed),
+            Asks::Mark(id, deed, by) => self.mark(screen, id, deed, by),
             Asks::Unclear => screen.aside(
                 "(/note lists what the chat keeps. /note decision: TEXT keeps one; so do \
                  objective, constraint, rejected, question and todo. /note 3: TEXT corrects the \
-                 third, and /note 3 done, drop or keep marks it)",
+                 third, /note 3 drop takes it off and /note 3 keep makes it yours. /note 3 done \
+                 marks an objective, a question or a to-do)",
             ),
         }
     }
@@ -324,15 +377,54 @@ impl Chat<'_> {
         if let Some(number) = from.filter(|number| !(1..=count).contains(number)) {
             return self.no_message(screen, number);
         }
-        let whole = about == About::Pinned && text.is_empty();
-        // What an agent said becomes theirs as they say it too.
-        if replaces.is_none()
-            && let Some(note) = self.record.notes.like(about, text)
-        {
-            return match note.by {
-                Some(_) => self.mark(screen, note.id, Deed::Keep),
-                None => screen.aside(&format!("(note {} says that already)", note.id)),
-            };
+        // As it is kept and shown, before anything is asked of it.
+        let text = &*printable(text);
+        // A message is pinned whole by its number alone, in no other's place.
+        let whole = about == About::Pinned && text.is_empty() && from.is_some();
+        let whole = whole && replaces.is_none();
+        if text.is_empty() && !whole {
+            return screen.aside(
+                "(nothing to keep there: a note says something, as in /note decision: TEXT)",
+            );
+        }
+        let mut again = String::new();
+        match self.record.notes.said(about, text) {
+            // What an agent said becomes theirs as they say it too.
+            Said::Stands(note) if replaces.is_none() => {
+                return match note.by {
+                    Some(_) => self.mark(screen, note.id, Deed::Keep, None),
+                    None => screen.aside(&format!("(note {} says that already)", note.id)),
+                };
+            }
+            Said::Stands(note) => {
+                return screen.aside(&format!(
+                    "(note {} says that already; nothing was changed)",
+                    note.id
+                ));
+            }
+            // ⚠ What was corrected does not stand again beside what took its
+            // place because it is typed once more, nor in the place of another
+            // note: it is put back by correcting the one that stands for it.
+            Said::Aside(old, Some(now)) if replaces != Some(now.id) => {
+                return screen.aside(&format!(
+                    "(note {} said that, and note {now} stands in its place: /note {now}: {} \
+                     puts it back; nothing was kept)",
+                    old.id,
+                    printable(text),
+                    now = now.id
+                ));
+            }
+            Said::Aside(old, None) => {
+                again = format!("; note {} said that, and no longer stands", old.id);
+            }
+            Said::Aside(..) => {}
+            // ⚠ Kept as what it is now, it is no less what was put aside as
+            // something else: that is said.
+            Said::Over | Said::Never => {
+                if let Some(old) = self.record.notes.aside_as_another(about, text) {
+                    again = format!("; {} {} said that, and no longer stands", old.one(), old.id);
+                }
+            }
         }
         // ⚠ Only guessed at, the message is no reason to keep this from any.
         let open = |number: &usize| self.kept_from(*number).is_none();
@@ -366,12 +458,23 @@ impl Chat<'_> {
             Some((number, whom)) => format!("it is {whom}, as #{number} is"),
             None => GOES.to_owned(),
         };
-        screen.aside(&format!("({}; {goes})", yours(&line)))?;
+        screen.aside(&format!("({}; {goes}{again})", yours(&line)))?;
         self.shared_again(screen)
     }
 
-    /// Marks the note `id` as the person says.
-    fn mark(&mut self, screen: &mut Screen<'_, '_>, id: usize, deed: Deed) -> Result<()> {
+    /// Marks the note `id` as the person says: as done by the message `by`,
+    /// or by the one in which an agent said it was.
+    fn mark(
+        &mut self,
+        screen: &mut Screen<'_, '_>,
+        id: usize,
+        deed: Deed,
+        by: Option<usize>,
+    ) -> Result<()> {
+        let count = self.record.entries.len();
+        if let Some(number) = by.filter(|number| !(1..=count).contains(number)) {
+            return self.no_message(screen, number);
+        }
         let Some(note) = self.standing_note(screen, id)? else {
             return Ok(());
         };
@@ -379,7 +482,18 @@ impl Chat<'_> {
         if deed == Deed::Keep && note.by.is_none() {
             return screen.aside(&format!("(note {id} is yours already)"));
         }
+        // Only what is to be reached, done or answered comes to an end so.
+        let ends = matches!(note.about, About::Objective | About::Question | About::Todo);
+        if deed == Deed::Done && !ends {
+            return screen.aside(&format!(
+                "(note {id} is {} {one}, which stands until it is taken off: /note {id} drop \
+                 does that; nothing was changed)",
+                article(one)
+            ));
+        }
         let message = note.from.filter(|_| note.is_message());
+        let by = by.or(note.claimed.as_ref().map(|(number, _)| *number));
+        let by = by.filter(|_| deed == Deed::Done);
         let line = match deed {
             // ⚠ What it says stands or not as it did before it was pinned.
             Deed::Drop if let Some(number) = message => {
@@ -395,7 +509,7 @@ impl Chat<'_> {
             ),
             Deed::Keep => format!("The developer confirmed note {id}, {} {one}", article(one)),
         };
-        self.tell_all(screen, line.clone(), "marked", marked(id, deed))?;
+        self.tell_all(screen, line.clone(), "marked", marked(id, deed, by))?;
         screen.aside(&format!("({}; {GOES})", yours(&line)))?;
         self.shared_again(screen)
     }
@@ -562,8 +676,7 @@ impl Chat<'_> {
             for note in past.split_off(left) {
                 let how = match note.standing {
                     Standing::Replaced(by) => format!("note {by} took its place"),
-                    Standing::Settled(Some(by)) => format!("done by #{by}"),
-                    Standing::Settled(None) => "done".to_owned(),
+                    Standing::Settled(by) => self.done_by(note, by),
                     Standing::Dropped | Standing::Stands => "taken off".to_owned(),
                 };
                 rows.push(plain(&format!("  {} [{how}]", self.note_line(note))));
@@ -582,13 +695,21 @@ impl Chat<'_> {
                     Some(Entry::Told(told)) => &told.line,
                     None => "",
                 };
-                return format!("{}. #{from}, whole: {}", note.id, glimpse(said));
+                let gone: Vec<String> = self.gone_of(from).collect();
+                let gone = match gone.is_empty() {
+                    true => String::new(),
+                    false => format!(" ({})", gone.join("; ")),
+                };
+                return format!("{}. #{from}, whole: {}{gone}", note.id, glimpse(said));
             }
             _ => printable(&note.text),
         };
-        let from = note
-            .from
-            .map_or_else(String::new, |from| format!(" (#{from})"));
+        // All of a long one is in the line that keeps it.
+        let text = match both_ends(&text) {
+            short if short == text => text,
+            short => format!("{short} (whole in /thread {})", note.kept),
+        };
+        let from = format!(" ({})", self.came_from(note.source()));
         let by = note.by.as_ref().map_or_else(String::new, |by| {
             format!(
                 ", said by {}: /note {} keep makes it yours",
@@ -611,12 +732,27 @@ impl Chat<'_> {
                  instruction)",
             );
         }
-        let Ok(number) = rest.trim_start_matches('#').parse::<usize>() else {
-            let (text, from) = sourced(rest);
+        let (text, from) = sourced(rest);
+        let Some(number) = message(rest).or(from.filter(|_| text.is_empty())) else {
             return self.keep(screen, About::Pinned, text, from, None);
         };
-        if self.pinned(number).is_some() {
+        let notes = &self.record.notes;
+        let pin = notes.pin_of(number);
+        if pin.is_some_and(Note::stands) {
             return screen.aside(&format!("(#{number} is pinned already)"));
+        }
+        // ⚠ A pin that was corrected does not come back beside what took its
+        // place: that is taken off first.
+        if let Some(pin) = pin
+            && let Some(now) = notes.in_place_of(pin)
+        {
+            return screen.aside(&format!(
+                "(#{number} was pinned as note {}, and note {now} stands in its place: /note {now} \
+                 drop takes that off, and /pin {number} pins the message again; nothing was \
+                 pinned)",
+                pin.id,
+                now = now.id
+            ));
         }
         self.keep(screen, About::Pinned, "", Some(number), None)
     }
@@ -625,22 +761,33 @@ impl Chat<'_> {
     /// own among the notes.
     pub(super) fn unpin(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
         let rest = rest.trim();
-        let of_message = rest.starts_with('#');
-        let Ok(number) = rest.trim_start_matches('#').parse::<usize>() else {
-            return screen.aside("(/unpin <number> takes off the pin of a message)");
+        let Some(number) = message(rest) else {
+            return screen.aside(
+                "(/unpin <number> takes off the pin of that message, or the pinned instruction \
+                 that /note lists under that number: the message's, where it is both)",
+            );
         };
-        let pins = self.record.notes.all().iter();
-        let mut pins = pins.filter(|note| note.stands() && note.about == About::Pinned);
-        let by_message = |note: &&Note| note.is_message() && note.from == Some(number);
-        let found = pins
-            .clone()
-            .find(by_message)
-            .or_else(|| pins.find(|note| !of_message && note.id == number));
-        match found.map(|note| note.id) {
-            Some(id) => self.mark(screen, id, Deed::Drop),
-            None => screen.aside(&format!(
+        let notes = &self.record.notes;
+        let pin = notes.pin_of(number).filter(|pin| pin.stands());
+        // ⚠ Never the pin of another message, which has that message's number.
+        let noted = notes.get(number).filter(|_| !rest.starts_with('#'));
+        let noted = noted.filter(|note| note.stands() && note.about == About::Pinned);
+        let noted = noted.filter(|note| !note.is_message());
+        // One number can be two pins: the message's goes, and the other is
+        // named, as it stays.
+        let other = noted.filter(|_| pin.is_some()).map(|_| ());
+        let Some(id) = pin.or(noted).map(|note| note.id) else {
+            return screen.aside(&format!(
                 "(nothing pinned by the number {number}: /note lists what is)"
+            ));
+        };
+        self.mark(screen, id, Deed::Drop, None)?;
+        match other {
+            Some(_) => screen.aside(&format!(
+                "(note {number} is a pinned instruction, and stays: /note {number} drop takes \
+                 that off)"
             )),
+            None => Ok(()),
         }
     }
 
@@ -714,8 +861,8 @@ impl Chat<'_> {
             .iter()
             .filter(|note| note.stands())
             .filter(|note| {
-                let of = [Some(note.kept), note.from];
-                of.into_iter().flatten().any(|of| numbers.contains(&of))
+                let record = &self.record;
+                record.note_rests_on(note, &|number| numbers.contains(&number))
             })
             .map(|note| note.id.to_string())
             .collect();

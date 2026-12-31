@@ -167,9 +167,10 @@ Chat commands
 /thread <number>    Show that message whole
 /note               List what the chat keeps for whoever works next
 /note decision: <text>   Keep a decision; also objective, constraint, rejected, question, todo
-/note <number>: <text>   Correct a note; /note <number> done, drop or keep marks it
+/note <number>: <text>   Correct a note; /note <number> drop takes it off, keep makes it yours
+/note <number> done      Mark an objective, question or to-do done; (#<number>) names the message that did it
 /pin <number>       Have every agent told that message whole; /pin <text> an instruction
-/unpin <number>     Take a pin off
+/unpin <number>     Take the pin off that message, or off the instruction with that note number
 /exclude <number> [@<name>]   Keep a message from that agent, or from every one
 /include <number> [@<name>]   Let it have the message again
 /changes            Show what the last turn changed in the files here

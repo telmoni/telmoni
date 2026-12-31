@@ -185,7 +185,7 @@ fn what_an_agent_labels_is_kept_as_its_word_until_the_person_confirms_it() {
          makes it yours\n\
          To do\n  6. write the tests, and run them (#2)\n\
          No longer standing\n  3. which encoding? (#2), said by Fake: /note 3 keep makes it yours \
-         [done]\n",
+         [marked answered in #4]\n",
     ] {
         assert!(came.hints.contains(said), "{said}\n{}", came.hints);
     }
@@ -201,7 +201,9 @@ fn what_an_agent_labels_is_kept_as_its_word_until_the_person_confirms_it() {
         "Decisions:\n- 1 (#2): a comma stands between columns\n\
          Rejected:\n- 2, said by Fake (#2): tabs, since the import breaks on them\n\
          To do:\n- 6 (#2): write the tests, and run them\n\
-         \x20 It took the place of 4, said by Fake (#2): write the tests\n",
+         \x20 It took the place of 4, said by Fake (#2): write the tests\n\
+         Done or answered:\n- 3, said by Fake (#2): which encoding? [marked answered in #4]\n\
+         - 5, said by Fake (#2): write the docs [done by #7]\n",
         "{told}"
     );
 }
@@ -234,7 +236,7 @@ fn an_agent_changes_nothing_the_person_keeps() {
     let stands = part(told, "until the developer confirms it.\n", "\nThe task");
     assert_eq!(
         stands,
-        "Decisions:\n- 1: commas\n- 3, said by Fake (#5): read it a line at a time\n\
+        "Decisions:\n- 1 (#1): commas\n- 3, said by Fake (#5): read it a line at a time\n\
          \x20 It took the place of 2, said by Fake (#3): read it whole\n",
         "{told}"
     );
@@ -863,17 +865,17 @@ fn an_agent_only_says_that_what_the_person_keeps_is_done() {
     for said in [
         "(this says that your notes 1, 2 and 3 are done, which stand until you say so: /note 1 \
          done marks the first; /note lists them)\n",
-        "To do\n  1. run the tests on Windows (done, says Fake in #5)\n  3. never push to main \
-         (done, says Fake in #5)\n",
-        "No longer standing\n  2. which encoding does it have? [done]\n",
+        "To do\n  1. run the tests on Windows (#1) (done, says Fake in #5)\n  3. never push to \
+         main (#3) (done, says Fake in #5)\n",
+        "No longer standing\n  2. which encoding does it have? (#2) [answered by #5]\n",
     ] {
         assert!(came.hints.contains(said), "{said}\n{}", came.hints);
     }
     let told = came.other[0].concat();
     assert!(
         told.contains(
-            "To do:\n- 1: run the tests on Windows (done, says Fake in #5)\n- 3: never push to \
-             main (done, says Fake in #5)\n"
+            "To do:\n- 1 (#1): run the tests on Windows (done, says Fake in #5)\n- 3 (#3): never \
+             push to main (done, says Fake in #5)\n"
         ),
         "{told}"
     );
@@ -1036,4 +1038,640 @@ fn what_agents_label_takes_no_more_than_its_room() {
         "\nWhat has happened in the chat",
     );
     assert_eq!(stands.matches("said by Fake").count(), 72);
+}
+
+// ⚠ What the person corrected does not stand again because they type it once
+// more: they are told what stands in its place, also where that was corrected
+// in turn, and how to put it back. What they took off is kept again, with word
+// of that. A list of the chat's messages
+// says of an old one that what it settled no longer stands.
+#[test]
+fn what_the_person_corrected_does_not_stand_again_unasked() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("a")]],
+        vec![],
+        in_turn(&[
+            "plan it",
+            "/note decision: use spaces",
+            "/note 1: use tabs",
+            "/note decision: Use  SPACES.",
+            "/note",
+            "/thread",
+            "/thread 3",
+            "/note 2: use spaces",
+            "/note decision: use tabs",
+            "/note decision: quote fields",
+            "/note 4 drop",
+            "/note decision: quote fields",
+            "/note",
+        ]),
+    );
+    let shown = format!("{}\n{}", came.drawn, came.hints);
+    for said in [
+        "(note 1 said that, and note 2 stands in its place: /note 2: Use  SPACES. puts it back; \
+         nothing was kept)\n",
+        "(kept a decision (note 3, from #2, in the place of note 2): use spaces; each agent is \
+         told with its next message)\n",
+        "(note 2 said that, and note 3 stands in its place: /note 3: use tabs puts it back; \
+         nothing was kept)\n",
+        "(kept a decision (note 5, from #2): quote fields; each agent is told with its next \
+         message; note 4 said that, and no longer stands)\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{shown}");
+    }
+    // Before it was put back, only what took its place stood.
+    let first = part(&shown, "Decisions\n", "\n> ");
+    assert_eq!(
+        first,
+        "  2. use tabs (#2)\nNo longer standing\n  1. use spaces (#2) [note 2 took its place]"
+    );
+    for said in [
+        "#3 told: The developer keeps a decision (note 1, from #2): use spaces (its decision 1 \
+         no longer stands)\n",
+        "  | The developer keeps a decision (note 1, from #2): use spaces\n(⚠ Its decision 1 no \
+         longer stands: 2 took its place.)\n",
+    ] {
+        assert!(shown.contains(said), "{said}\n{shown}");
+    }
+}
+
+// Only what can be done, or answered, is marked so: a constraint, a decision
+// and what was ruled out stand until they are taken off.
+#[test]
+fn only_what_can_be_done_is_marked_done() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("a")]],
+        vec![],
+        in_turn(&[
+            "plan it",
+            "/note constraint: no new dependencies",
+            "/note todo: write it",
+            "/note question: which width?",
+            "/note 1 done",
+            "/note 2 done",
+            "/note 3 answered",
+        ]),
+    );
+    for said in [
+        "(note 1 is a constraint, which stands until it is taken off: /note 1 drop does that; \
+         nothing was changed)\n",
+        "(marked note 2, a to-do, done; each agent is told with its next message)\n",
+        "(marked note 3, an open question, done; each agent is told with its next message)\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+}
+
+// What is kept from a message that changed files says so, to the person and
+// to the next agent, and the message shown whole names them.
+#[test]
+fn a_note_names_the_change_its_message_made() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![
+            edit("parser.rs", None, "x\n"),
+            chunk("Done: wrote the parser"),
+        ]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "write it",
+            "/note todo: test it",
+            "/note",
+            "/thread 2",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    let shown = format!("{}\n{}", came.drawn, came.hints);
+    for said in [
+        "  1. wrote the parser (#2, 1 file changed), said by Fake: /note 1 keep makes it yours\n",
+        "  2. test it (#2, 1 file changed)\n",
+        "  | Done: wrote the parser\n(#2 changed 1 file: parser.rs)\n",
+    ] {
+        assert!(shown.contains(said), "{said}\n{shown}");
+    }
+    let told = &came.other[0][0];
+    assert!(
+        told.contains("- 1, said by Fake (#2, 1 file changed): wrote the parser\n"),
+        "{told}"
+    );
+}
+
+/// A line too long to be told whole in a hand-over, which says `middle`
+/// halfway and its reason last.
+fn long(middle: &str) -> String {
+    format!(
+        "{}{middle} {}because the linter wants it",
+        "word ".repeat(70),
+        "more ".repeat(70)
+    )
+}
+
+/// A line made for one test, as one that is typed.
+fn made(line: String) -> &'static str {
+    Box::leak(line.into_boxed_str())
+}
+
+/// What Other reads of the chat in `checkout`.
+fn copy_of_other(checkout: &Checkout) -> String {
+    std::fs::read_to_string(checkout.0.join("shared/other-acp/one.md")).unwrap()
+}
+
+// ⚠ A decision is what its whole line says, however long: one the person
+// corrected is not kept once more because an agent says it again, and two that
+// differ only halfway are two. A hand-over shortens what an agent said, and the
+// copy has all of it.
+#[test]
+fn a_long_decision_is_one_decision_however_it_is_said() {
+    let checkout = Checkout::new();
+    let said = format!(
+        "Decision: {}\nDecision: {}\nDecision: {}",
+        long("FIRST"),
+        long("SECOND"),
+        long("THIRD")
+    );
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")], vec![chunk(&said)]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "start",
+            made(format!("/note decision: {}", long("FIRST"))),
+            "/note 1: short one",
+            "go on",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    for said in [
+        "kept from this: decision 3, decision 4",
+        "⚠ this says note 1 again, which no longer stands: that stays so",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+    let told = &came.other[0][0];
+    assert!(
+        told.contains(
+            "because the linter wants it (shortened: the copy of the chat has it whole)\n"
+        ),
+        "{told}"
+    );
+    let copy = copy_of_other(&checkout);
+    for (id, middle) in [(3, "SECOND"), (4, "THIRD")] {
+        let whole = format!("- {id}, said by Fake (#6): {}\n", long(middle));
+        assert!(copy.contains(&whole), "{whole}\n{copy}");
+    }
+}
+
+// ⚠ A pin of the line that keeps a note goes with the message the note came
+// from: excluded, none of it is told, in a hand-over, the copy or a chat
+// reopened, and the person is told that the pin goes with it.
+#[test]
+fn a_pinned_note_goes_with_the_message_it_came_from() {
+    let (checkout, came) = excluding(
+        &["/note decision: that is SECRET-THREE (#2)", "/pin 3"],
+        &["/other review it", "yes"],
+        vec![vec![chunk("d")]],
+    );
+    let said = "(what came from there goes with it: note 1, 2, 3)\n";
+    assert!(came.hints.contains(said), "{}", came.hints);
+    let told = came.other[0].concat();
+    assert!(free(&told), "{told}");
+    assert!(!told.contains("Pinned"), "{told}");
+    assert!(
+        free(&copy_of_other(&checkout)),
+        "{}",
+        copy_of_other(&checkout)
+    );
+    let came = between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("f")]],
+        in_turn(&["/other once more", "yes"]),
+    );
+    let told = came.other[0].concat();
+    assert!(free(&told), "{told}");
+    assert!(
+        free(&copy_of_other(&checkout)),
+        "{}",
+        copy_of_other(&checkout)
+    );
+}
+
+// ⚠ Whether something was said before goes by what it is and what it says, its
+// signs too: C# is not C++, and +++ is itself. What was corrected is put back
+// through what took its place, not through another note; and a message of the
+// person's that says it again is marked so, to them and to each agent.
+#[test]
+fn what_was_said_before_is_matched_by_what_it_is_and_all_it_says() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")], vec![chunk("fine")]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "start",
+            "/note decision: use C++",
+            "/note 1: use Rust",
+            "/note decision: use C#",
+            "/note decision: +++",
+            "/note 4: ---",
+            "/note decision: +++",
+            "/note decision: wide lines",
+            "/note 6: use C++",
+            "/note 2: use C++",
+            "/note 7: wide lines",
+            "Decision: use Rust.",
+            "/thread",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    for said in [
+        "(kept a decision (note 3, from #2): use C#; each agent is told with its next message)\n",
+        "(note 4 said that, and note 5 stands in its place: /note 5: +++ puts it back; nothing \
+         was kept)\n",
+        "(note 1 said that, and note 2 stands in its place: /note 2: use C++ puts it back; \
+         nothing was kept)\n",
+        "(kept a decision (note 7, from #2, in the place of note 2): use C++; each agent is told \
+         with its next message)\n",
+        "(note 6 says that already; nothing was changed)\n",
+        "⚠ this says note 2 again, which no longer stands: that stays so",
+        "#10 you to Fake: Decision: use Rust. (says decision 2 again, which no longer stands)\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+    // The agent that works is told before it reads the message.
+    let sent = came.fake[1].concat();
+    let warned = "says decision 2 again, which no longer stands: 7 took its place";
+    let (before, _) = sent.split_once("Decision: use Rust.").unwrap();
+    assert!(before.contains(warned), "{sent}");
+    let told = &came.other[0][0];
+    assert!(
+        told.contains(
+            "- #10 The developer, to Fake: Decision: use Rust.\n  (⚠ It says decision 2 again, \
+             which no longer stands: 7 took its place.)\n"
+        ),
+        "{told}"
+    );
+}
+
+// A hand-over names the last corrections and says where the others are; the
+// copy has every one, each line of the chat whole, and what was done with the
+// message that did it.
+#[test]
+fn the_copy_has_all_that_a_hand_over_leaves_out() {
+    let checkout = Checkout::new();
+    let reason = "x".repeat(3_000);
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "start",
+            "/note decision: v1",
+            "/note 1: v2",
+            "/note 2: v3",
+            "/note 3: v4",
+            made(format!("/note 4: v5 {reason}")),
+            "/note todo: ship it",
+            "/note 6 done",
+            "/note",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    let listed = "  6. ship it (#2) [marked done in #9]\n";
+    assert!(came.hints.contains(listed), "{}", came.hints);
+    let told = &came.other[0][0];
+    for said in [
+        "  It took the place of 4 (#2): v4\n  It took the place of 3 (#2): v3\n  It took the \
+         place of 2 (#2): v2\n  (1 earlier correction is in the copy of the chat)\n",
+        "Done or answered:\n- 6 (#2): ship it [marked done in #9]\n",
+    ] {
+        assert!(told.contains(said), "{said}\n{told}");
+    }
+    let copy = copy_of_other(&checkout);
+    let row = format!(
+        "- #7 The developer keeps a decision (note 5, from #2, in the place of note 4): v5 \
+         {reason}\n"
+    );
+    for said in [
+        "  It took the place of 1 (#2): v1\n",
+        "- 6 (#2): ship it [marked done in #9]\n",
+        row.as_str(),
+    ] {
+        assert!(copy.contains(said), "{said}\n{copy}");
+    }
+}
+
+// A file is counted once, however often and by whatever name its turn changed
+// it, and the message shown names it once: also after the change was undone,
+// and in a chat reopened.
+#[test]
+fn a_file_changed_twice_in_a_turn_is_one_file() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![
+            edit("a.rs", None, "one\n"),
+            shell("printf 'two\\n' >a.rs"),
+            chunk("Done: same path"),
+        ]],
+        vec![],
+        in_turn(&["start", "/note", "/thread 2"]),
+    );
+    for said in [
+        "  1. same path (#2, 1 file changed), said by Fake",
+        "(#2 changed 1 file: a.rs (also in ways not reported))\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![
+            edit("a.rs", None, "one\n"),
+            edit("./a.rs", Some("one\n"), "two\n"),
+            chunk("Done: one file"),
+        ]],
+        vec![],
+        in_turn(&["start", "/note", "/thread 2", "/undo", "yes", "/note"]),
+    );
+    let noted = "  1. one file (#2, 1 file changed), said by Fake";
+    assert_eq!(came.hints.matches(noted).count(), 2, "{}", came.hints);
+    let named = "(#2 changed 1 file: a.rs)\n";
+    assert!(came.hints.contains(named), "{}", came.hints);
+    let came = between(&checkout, vec![], vec![], in_turn(&["/note", "/thread 2"]));
+    for said in [noted, named] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+}
+
+// Each note names a message: the one that keeps it, where it came from none
+// that may be named. What was done names the message it was done by, to the
+// person and to the next agent, and an objective that was reached is not told
+// as what the chat is for.
+#[test]
+fn what_is_kept_and_what_is_done_name_their_messages() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")], vec![chunk("Done 1:\nDone 2:")]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "/note todo: pending",
+            "/note",
+            "Objective: build the importer",
+            "Decision: choose blue",
+            "/note",
+            "/note 1 done",
+            "/note 2 done",
+            "/note",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    for said in [
+        "  1. pending (#1)\n",
+        "this says that your notes 1 and 2 are done, which stand until you say so: /note 1 done \
+         marks the first",
+        "  2. build the importer (#2) (done, says Fake in #5)\n",
+        "  3. choose blue (#4)\n",
+        "  1. pending (#1) [done by #5]\n",
+        "  2. build the importer (#2) [done by #5]\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+    let told = &came.other[0][0];
+    assert!(!told.contains("The task, as the developer"), "{told}");
+    assert!(!told.contains("Objective:\n"), "{told}");
+    let done = "Done or answered:\n- 1 (#1): pending [done by #5]\n- 2 (#2): build the importer \
+                [done by #5]\n";
+    assert!(told.contains(done), "{told}");
+
+    // The last message is not guessed at where it is kept from an agent.
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![],
+        in_turn(&["start", "/exclude 2", "/note todo: after", "/note"]),
+    );
+    assert!(came.hints.contains("  1. after (#3)\n"), "{}", came.hints);
+}
+
+// A pin that was corrected is told as what it was, a message, and the line
+// that pinned it says so; the message is not pinned again beside what took the
+// pin's place. A pinned message is told with what became of its decision.
+#[test]
+fn a_corrected_pin_does_not_come_back() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("Decision: tabs")]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "start",
+            "/pin #2",
+            "/note 2: BETTER",
+            "/pin 2",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    let again = "(#2 was pinned as note 2, and note 3 stands in its place: /note 3 drop takes \
+                 that off, and /pin 2 pins the message again; nothing was pinned)\n";
+    assert!(came.hints.contains(again), "{}", came.hints);
+    let told = &came.other[0][0];
+    for said in [
+        "Pinned:\n- 3 (#2): BETTER\n  It took the place of 2: #2, whole\n",
+        "- #3 The developer pinned #2, whole (note 2)\n  (⚠ Its pin 2 no longer stands: 3 took \
+         its place.)\n",
+    ] {
+        assert!(told.contains(said), "{said}\n{told}");
+    }
+
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("Decision: tabs")]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "start",
+            "/pin 2",
+            "/note 1: spaces",
+            "/note",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    let listed = "  2. #2, whole: Decision: tabs (its decision 1 no longer stands)\n";
+    assert!(came.hints.contains(listed), "{}", came.hints);
+    let told = &came.other[0][0];
+    let pinned = "- 2: #2, by Fake, whole:\n> Decision: tabs\n  (⚠ Its decision 1 no longer \
+                  stands: 3 took its place.)\n";
+    assert!(told.contains(pinned), "{told}");
+}
+
+// A number after /unpin that is both a pinned message's and a pinned
+// instruction's takes off the message's, and the person is told of the other
+// and how to take that off.
+#[test]
+fn unpin_says_what_stays_where_a_number_is_two_pins() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![],
+        vec![],
+        in_turn(&[
+            "/pin keep it short",
+            "/pin 1",
+            "/unpin 1",
+            "/unpin #1",
+            "/unpin 1",
+            "/note",
+        ]),
+    );
+    let hints = &came.hints;
+    let stays = "(unpinned #1; each agent is told with its next message)\n(note 1 is a pinned \
+                 instruction, and stays: /note 1 drop takes that off)\n";
+    let first = hints.find(stays).unwrap_or_else(|| panic!("{hints}"));
+    let none = "(nothing pinned by the number 1: /note lists what is)\n";
+    let second = hints.find(none).unwrap_or_else(|| panic!("{hints}"));
+    let note = "(took note 1, a pinned instruction, off: it no longer stands; ";
+    let third = hints.find(note).unwrap_or_else(|| panic!("{hints}"));
+    assert!(first < second && second < third, "{hints}");
+}
+
+// Only (#N) at the end of a note names a message: what else is written with a
+// # stays in what the note says. A note that says nothing is not kept.
+#[test]
+fn a_note_keeps_what_it_says_of_an_issue() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![],
+        in_turn(&[
+            "start",
+            "/note rejected: a stream, because of issue #123",
+            "/note decision: (#2)",
+            "/note decision: see #1",
+        ]),
+    );
+    for said in [
+        "(kept a rejected approach (note 1, from #2): a stream, because of issue #123; each \
+         agent is told with its next message)\n",
+        "(nothing to keep there: a note says something, as in /note decision: TEXT)\n",
+        "(kept a decision (note 2, from #2): see #1; each agent is told with its next message)\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+}
+
+// A message is shown as it was said, to the last space of each line.
+#[test]
+fn a_message_is_shown_with_the_spaces_it_ends_in() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("first  \nlast  ")]],
+        vec![],
+        in_turn(&["start", "/thread 2"]),
+    );
+    let shown = "#2, Fake:\n  | first  \n  | last  \n";
+    assert!(came.hints.contains(shown), "{:?}", came.hints);
+}
+
+// ⚠ What was corrected is not told as standing because it comes back as
+// something else, a pin or a constraint: it is kept, as the person asked, and
+// they and each agent are told that it no longer stood as what it was.
+#[test]
+fn what_was_corrected_is_marked_where_it_comes_back_as_something_else() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")], vec![chunk("Rejected: use spaces")]],
+        vec![vec![chunk("b")]],
+        in_turn(&[
+            "start",
+            "/note decision: use spaces",
+            "/note 1: use tabs",
+            "/pin use spaces",
+            "/note constraint: use spaces",
+            "go on",
+            "/other go on",
+            "yes",
+        ]),
+    );
+    for said in [
+        "(kept a pinned instruction (note 3, from #2): use spaces; each agent is told with its \
+         next message; decision 1 said that, and no longer stands)\n",
+        "(kept a constraint (note 4, from #2): use spaces; each agent is told with its next \
+         message; decision 1 said that, and no longer stands)\n",
+        "(kept from this: rejected approach 5; ⚠ this says note 1 again, which no longer stands: \
+         that stays so; /note lists them)\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+    let told = &came.other[0][0];
+    let marked = "> Rejected: use spaces\n  (⚠ It says decision 1 again, which no longer \
+                  stands: 2 took its place.)\n";
+    assert!(told.contains(marked), "{told}");
+}
+
+// ⚠ A to-do that was done by a message kept from an agent is told to it as
+// done, without the message: left out, it would read as open where it was
+// first said.
+#[test]
+fn what_was_done_by_a_message_kept_from_an_agent_is_still_done() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![
+            vec![chunk("To do: write the tests")],
+            vec![chunk("Done: write the tests")],
+        ],
+        vec![vec![chunk("b")]],
+        in_turn(&["start", "go on", "/exclude 4 @other", "/other check", "yes"]),
+    );
+    let told = &came.other[0][0];
+    let done = "Done or answered:\n- 1, said by Fake (#2): write the tests [done]\n";
+    assert!(told.contains(done), "{told}");
+    assert!(!told.contains("- #4") && !told.contains("by #4"), "{told}");
+}
+
+// A message that said what stood then is marked once that no longer stands;
+// and /unpin with a note's number takes off a pinned instruction, never the
+// pin of another message.
+#[test]
+fn a_message_that_repeated_a_decision_is_marked_once_that_is_corrected() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("Decision: spaces")]],
+        vec![vec![chunk("Decision: spaces")]],
+        in_turn(&[
+            "start",
+            "/other go",
+            "yes",
+            "/pin 4",
+            "/unpin 2",
+            "/note 1: tabs",
+            "/thread",
+        ]),
+    );
+    for said in [
+        "(nothing pinned by the number 2: /note lists what is)\n",
+        "#4 Other: Decision: spaces (pinned; says decision 1 again, which no longer stands)\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
 }

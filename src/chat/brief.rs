@@ -2,19 +2,21 @@
 //! chat's record, with no model.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 
 use super::Chat;
 use super::call::on_one_line;
 use super::changes;
+use super::files::within;
 use super::names::as_name;
-use super::notes::{About, Note, Standing};
+use super::notes::{About, Note, Standing, both_ends};
 use super::record::Entry;
 use super::screen::{Screen, lines};
 use super::seats::{Seat, Seen};
 use super::shorten::shortened;
+use crate::snapshots::How;
 use crate::snapshots::git::uncommitted;
 use crate::text::printable;
 
@@ -33,15 +35,16 @@ const BEGINNING: usize = 200;
 /// What is counted for the line that a message is told under.
 const LABEL: usize = 40;
 
-/// The most of a line on the files that is told.
+/// The most of a line of the chat's own that a hand-over tells: the copy has
+/// all of it.
 const LINE: usize = 2_000;
 
 /// How much a hand-over holds of what the agents say stands, in characters:
 /// what the person keeps goes whatever it takes.
 const NOTED: usize = 12_000;
 
-/// The most notes told that no longer stand, and of those that one took the
-/// place of.
+/// The most notes a hand-over tells that no longer stand, or are done, and of
+/// those that one took the place of: the copy has every one.
 const PAST: usize = 10;
 const CORRECTED: usize = 3;
 
@@ -131,7 +134,7 @@ impl Chat<'_> {
         });
         let copy = self.copy_of(id).filter(|path| path.is_file());
         let shapes = shapes(&missed, BUDGET);
-        text.push_str(&self.told_of(&missed, &shapes, id));
+        text.push_str(&self.told_of(&missed, &shapes, id, false));
         let new = left_out.iter().filter(|(index, _)| *index >= seen.through);
         let new = new.count();
         if new > 0 {
@@ -210,12 +213,11 @@ impl Chat<'_> {
 
     /// The task as the developer first put it, as an agent new to the chat is
     /// told it: none before their first message, where it is `told` or kept
-    /// from the agent `id`, or where they have said since what the chat is for.
+    /// from the agent `id`, or where they have said since what the chat is
+    /// for. ⚠ Also where that was reached, or taken off: it is no task then.
     fn task(&self, id: &str, told: impl Fn(usize) -> bool) -> Option<String> {
         let mut notes = self.record.notes.all().iter();
-        if notes.any(|note| {
-            note.about == About::Objective && note.stands() && !self.record.withholds(note, id)
-        }) {
+        if notes.any(|note| note.about == About::Objective && !self.record.withholds(note, id)) {
             return None;
         }
         let mut entries = self.record.entries.iter().enumerate();
@@ -231,27 +233,35 @@ impl Chat<'_> {
         ))
     }
 
-    /// What the chat keeps that stands, as the agent `id` is told it, and what
-    /// no longer does: nothing where there is none of either. Of what agents
-    /// say no more than there is `room` for, the latest first, and how many
-    /// more there are. ⚠ Whose word one is comes before it: an agent's could be
-    /// made to read as another's.
+    /// What the chat keeps that stands, as the agent `id` is told it, what is
+    /// done and what no longer stands: nothing where there is none of them. A
+    /// hand-over has `room` for what agents say, the latest first, and tells
+    /// the last of what is past: it says what it leaves to the copy of the
+    /// chat, which has no `room` and all of it. ⚠ Whose word one is comes
+    /// before it: an agent's could be made to read as another's.
     pub(super) fn what_stands(&self, id: &str, room: Option<usize>) -> String {
         let record = &self.record;
+        let whole = room.is_none();
+        let last = |most: usize| if whole { usize::MAX } else { most };
         let all = record.notes.all().iter();
         let all: Vec<&Note> = all.filter(|note| !record.withholds(note, id)).collect();
         let mut told: Vec<(&Note, String)> = Vec::new();
         let mut replaced = BTreeSet::new();
         for note in all.iter().filter(|note| note.stands()) {
-            let mut text = self.note_told(note, id);
+            let mut text = self.note_told(note, id, whole);
             let before = record.notes.before(note).into_iter();
             let before: Vec<&Note> = before.filter(|one| !record.withholds(one, id)).collect();
-            for one in before.iter().take(CORRECTED) {
+            for one in before.iter().take(last(CORRECTED)) {
                 text.push_str(&format!(
                     "  It took the place of {}",
-                    self.bare_note(one, id)
+                    self.bare_note(one, id, whole)
                 ));
             }
+            text.push_str(&in_the_copy(
+                before.len().saturating_sub(last(CORRECTED)),
+                "earlier correction",
+                "  ",
+            ));
             replaced.extend(before.iter().map(|one| one.id));
             told.push((note, text));
         }
@@ -282,17 +292,38 @@ impl Chat<'_> {
                 changes::some(out.len(), "earlier note")
             ));
         }
+        // What was done, with the message it was done by: ⚠ without it where
+        // that message is kept from this agent. Left out, the note would read
+        // as open where it was first said.
+        let over = all.iter().filter_map(|note| match note.standing {
+            Standing::Settled(by) => Some((*note, Some(by).filter(|by| !record.hides(*by, id)))),
+            _ => None,
+        });
+        let over: Vec<(&Note, Option<usize>)> = over.collect();
+        if !over.is_empty() {
+            text.push_str("Done or answered:\n");
+        }
+        let earlier = over.len().saturating_sub(last(PAST));
+        text.push_str(&in_the_copy(earlier, "earlier one", ""));
+        for (note, by) in over.iter().skip(earlier) {
+            let said = self.bare_note(note, id, whole);
+            let how = match by {
+                Some(by) => self.done_by(note, *by),
+                None => done(note).to_owned(),
+            };
+            text.push_str(&format!("- {} [{how}]\n", said.trim_end()));
+        }
         // ⚠ One whose place was taken by what is kept from this agent as well.
-        let gone = |note: &&&Note| {
-            let over = matches!(note.standing, Standing::Dropped | Standing::Replaced(_));
-            over && !note.is_message() && !replaced.contains(&note.id)
-        };
+        let gone =
+            |note: &&&Note| note.put_aside() && !note.is_message() && !replaced.contains(&note.id);
         let gone: Vec<_> = all.iter().filter(gone).collect();
         if !gone.is_empty() {
             text.push_str("No longer standing, whatever is said of it below:\n");
         }
-        for note in gone.iter().rev().take(PAST).rev() {
-            text.push_str(&format!("- {}", self.bare_note(note, id)));
+        let earlier = gone.len().saturating_sub(last(PAST));
+        text.push_str(&in_the_copy(earlier, "earlier one", ""));
+        for note in gone.iter().skip(earlier) {
+            text.push_str(&format!("- {}", self.bare_note(note, id, whole)));
         }
         if text.is_empty() {
             return text;
@@ -304,14 +335,103 @@ impl Chat<'_> {
         )
     }
 
+    /// The files the message `number`, an agent's, changed: each once, by
+    /// its path here, however often and by whatever name it was changed. ⚠ As
+    /// the record has it: what was put back since was still changed by it.
+    pub(super) fn changed_by(&self, number: usize) -> Vec<Changed> {
+        let Some(Entry::Agent { files, unsaid, .. }) =
+            self.record.entries.get(number.wrapping_sub(1))
+        else {
+            return Vec::new();
+        };
+        let cwd = self.place.cwd;
+        let whole = cwd.canonicalize().ok();
+        let said = files.iter().map(|file| (Path::new(file), None));
+        let others = unsaid
+            .iter()
+            .map(|(how, path)| (path.as_path(), Some(*how)));
+        let (mut at, mut changed) = (BTreeMap::new(), Vec::<Changed>::new());
+        for (path, how) in said.chain(others) {
+            let here = within(cwd, whole.as_deref(), path);
+            let path = here.unwrap_or_else(|| path.to_owned());
+            let next = changed.len();
+            match changed.get_mut(*at.entry(path.clone()).or_insert(next)) {
+                Some(known) => {
+                    known.said |= how.is_none();
+                    known.unsaid = known.unsaid.or(how);
+                }
+                None => changed.push(Changed {
+                    path,
+                    said: how.is_none(),
+                    unsaid: how,
+                }),
+            }
+        }
+        changed
+    }
+
+    /// Where a note is from, by the number of that message: with how many
+    /// files it changed, where it is an agent's and changed any. ⚠ Their names
+    /// are told where the message is, to whom that may be.
+    pub(super) fn came_from(&self, from: usize) -> String {
+        match self.changed_by(from).len() {
+            0 => format!("#{from}"),
+            changed => format!("#{from}, {} changed", changes::some(changed, "file")),
+        }
+    }
+
+    /// How `note` came to be done, or answered: by the message `by`, or as
+    /// the developer marked it there.
+    pub(super) fn done_by(&self, note: &Note, by: usize) -> String {
+        let done = done(note);
+        match self.record.entries.get(by.wrapping_sub(1)) {
+            Some(Entry::Told(_)) => format!("marked {done} in #{by}"),
+            _ => format!("{done} by {}", self.came_from(by)),
+        }
+    }
+
+    /// What the agent `id` is told before `message`, the developer's, where
+    /// that says again what no longer stands: the chat keeps none of it.
+    pub(super) fn says_again(&self, id: &str, message: &str) -> Option<String> {
+        let notes = &self.record.notes;
+        let again = notes.found(message, true).again;
+        let again = again.iter().filter_map(|old| notes.get(*old));
+        let again: Vec<String> = again
+            .map(|old| {
+                let now = notes.in_place_of(old);
+                let now = now.filter(|now| !self.record.withholds(now, id));
+                let now = now.map(|now| format!(": {} took its place", now.id));
+                format!(
+                    "{} {} again, which no longer stands{}",
+                    old.one(),
+                    old.id,
+                    now.unwrap_or_default()
+                )
+            })
+            .collect();
+        (!again.is_empty()).then(|| {
+            format!(
+                "(From Telmoni: the developer's message below says {}. The chat keeps what \
+                 stands, and has told the developer so.)",
+                again.join("; ")
+            )
+        })
+    }
+
     /// A note in a line of its own, behind its number, whose word it is and
-    /// where from, as the agent `id` is told it.
-    fn bare_note(&self, note: &Note, id: &str) -> String {
-        let from = note
-            .from
-            .map_or_else(String::new, |from| format!(" (#{from})"));
+    /// where from, as the agent `id` is told it: what an agent said at length
+    /// by its beginning and its end, but for the copy, which has it `whole`.
+    fn bare_note(&self, note: &Note, id: &str, whole: bool) -> String {
+        if note.is_message() {
+            return format!("{}: #{}, whole\n", note.id, note.source());
+        }
+        let from = format!(" ({})", self.came_from(note.source()));
         let text = on_one_line(&note.text);
         if let Some(by) = &note.by {
+            let text = match both_ends(&text) {
+                short if whole || short == text => text,
+                short => format!("{short} (shortened: the copy of the chat has it whole)"),
+            };
             return format!("{}, said by {}{from}: {text}\n", note.id, as_name(by));
         }
         let claim = note
@@ -321,14 +441,16 @@ impl Chat<'_> {
         format!("{}{from}: {text}{}\n", note.id, claim.unwrap_or_default())
     }
 
-    /// A note that stands, as an agent is told it.
-    fn note_told(&self, note: &Note, id: &str) -> String {
+    /// A note that stands, as an agent is told it. ⚠ A message that is pinned
+    /// is told with what became of what it settled: under a pin that would
+    /// seem to stand.
+    fn note_told(&self, note: &Note, id: &str, whole: bool) -> String {
         let from = note.from.and_then(|number| {
             let entry = self.record.entries.get(number.checked_sub(1)?)?;
             Some((number, entry))
         });
         let Some((number, entry)) = from.filter(|_| note.is_message()) else {
-            return format!("- {}", self.bare_note(note, id));
+            return format!("- {}", self.bare_note(note, id, whole));
         };
         let (by, said) = match entry {
             Entry::Developer { text, .. } => ("the developer".to_owned(), text.clone()),
@@ -340,15 +462,23 @@ impl Chat<'_> {
             }
         };
         format!(
-            "- {}: #{number}, by {by}, whole:\n{}\n",
+            "- {}: #{number}, by {by}, whole:\n{}\n{}",
             note.id,
-            quote(&cut(&said, WHOLE))
+            quote(&cut(&said, WHOLE)),
+            self.no_longer(number, id)
         )
     }
 
     /// `entries`, by their numbers, as the agent `id` is told them, in order, a
-    /// line each and what each said in its shape.
-    fn told_of(&self, entries: &[(usize, &Entry)], shapes: &[Shape], id: &str) -> String {
+    /// line each and what each said in its shape: a line of the chat's own
+    /// `whole`, for the copy, or as much as a hand-over tells of one.
+    fn told_of(
+        &self,
+        entries: &[(usize, &Entry)],
+        shapes: &[Shape],
+        id: &str,
+        whole: bool,
+    ) -> String {
         let named = entries.iter().filter_map(|(_, entry)| match entry {
             Entry::Told(told) => Some(told.names.iter().cloned()),
             _ => None,
@@ -377,7 +507,8 @@ impl Chat<'_> {
                 (Entry::Told(told), _) => {
                     let private = !told.names.is_disjoint(&private);
                     let line = self.record.told_to(id, told, private);
-                    text.push_str(&format!("{}\n", cut(&line, LINE)));
+                    let line = if whole { line } else { cut(&line, LINE) };
+                    text.push_str(&format!("{line}\n"));
                 }
                 (Entry::Developer { to, text: said }, shape) => {
                     let to = as_name(to);
@@ -430,25 +561,13 @@ impl Chat<'_> {
     }
 
     /// What is said below the message `number` where something it settled no
-    /// longer stands: read there alone it would still seem to. What took its
-    /// place is named to the agent `id` where that is told of it.
+    /// longer stands, or it said such a thing again: read there alone it would
+    /// seem to stand. What took its place is named to the agent `id` where
+    /// that is told of it.
     fn no_longer(&self, number: usize, id: &str) -> String {
-        let notes = self.record.notes.all().iter();
-        let of = notes.filter(|note| note.kept == number && !note.is_message());
-        let gone = of.filter_map(|note| {
-            let one = note.about.one();
-            let by = match note.standing {
-                Standing::Replaced(by) => self.record.notes.get(by),
-                Standing::Dropped => None,
-                Standing::Stands | Standing::Settled(_) => return None,
-            };
+        let gone = self.record.notes.gone_of(number).map(|(note, by, again)| {
             let by = by.filter(|by| !self.record.withholds(by, id));
-            let how = by.map(|by| format!(": {} took its place", by.id));
-            Some(format!(
-                "  (⚠ Its {one} {} no longer stands{}.)\n",
-                note.id,
-                how.unwrap_or_default()
-            ))
+            format!("  {}\n", no_longer_stands(note, by, again))
         });
         gone.collect()
     }
@@ -475,7 +594,7 @@ impl Chat<'_> {
         }
         text.push_str(&self.what_stands(id, None));
         text.push_str("\nWhat has happened in the chat, in order:\n");
-        text.push_str(&self.told_of(&may, &whole, id));
+        text.push_str(&self.told_of(&may, &whole, id, true));
         lines(&text)
     }
 
@@ -641,6 +760,59 @@ fn some_of<T: Ord>(heading: &str, files: &[T], told: impl Fn(&T) -> String) -> S
         lines.push(format!("(and {} more)", once.len() - BRIEFED));
     }
     format!("\n{}\n", lines.join("\n"))
+}
+
+/// What is said of a message that kept `note`, which no longer stands, or
+/// said it `again` though it did not: and of the one that took its place where
+/// that may be named.
+pub(super) fn no_longer_stands(note: &Note, by: Option<&Note>, again: bool) -> String {
+    let how = by.map(|by| format!(": {} took its place", by.id));
+    let (one, id, how) = (note.one(), note.id, how.unwrap_or_default());
+    match again {
+        false => format!("(⚠ Its {one} {id} no longer stands{how}.)"),
+        true => format!("(⚠ It says {one} {id} again, which no longer stands{how}.)"),
+    }
+}
+
+/// What has become of `note` where it is over.
+fn done(note: &Note) -> &'static str {
+    match note.about {
+        About::Question => "answered",
+        _ => "done",
+    }
+}
+
+/// What a hand-over says of the `left` that it does not tell, each `one` of
+/// them, behind `indent`: nothing where it tells all.
+fn in_the_copy(left: usize, one: &str, indent: &str) -> String {
+    match left {
+        0 => String::new(),
+        1 => format!("{indent}(1 {one} is in the copy of the chat)\n"),
+        left => format!("{indent}({left} {one}s are in the copy of the chat)\n"),
+    }
+}
+
+/// A file that a message changed.
+pub(super) struct Changed {
+    /// Its path in the checkout, or as it was named where it is outside.
+    path: PathBuf,
+    /// Whether its agent reported the change.
+    said: bool,
+    /// How it changed in ways its agent did not report, where it did.
+    unsaid: Option<How>,
+}
+
+impl Changed {
+    /// The file in a line, as the person is shown it.
+    pub(super) fn told(&self) -> String {
+        match (self.said, self.unsaid) {
+            (_, None) => changes::shown(&self.path),
+            (true, Some(_)) => {
+                format!("{} (also in ways not reported)", changes::shown(&self.path))
+            }
+            (false, Some(how)) => format!("{} (not reported)", changes::told(how, &self.path)),
+        }
+    }
 }
 
 #[cfg(test)]

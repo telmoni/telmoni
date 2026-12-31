@@ -315,6 +315,12 @@ impl Chat<'_> {
         };
         let block = |text: &str| json!({ "type": "text", "text": text });
         let mut prompt: Vec<Value> = hand_over.into_iter().map(block).collect();
+        // ⚠ The agent reads the message before the chat has said anything of
+        // it. Nothing goes before a command of its own.
+        let again = delivery
+            .context_through
+            .and(self.says_again(&id, &delivery.message));
+        prompt.extend(again.as_deref().map(block));
         prompt.push(block(&delivery.message));
         if let Some(hand_over) = hand_over {
             self.record

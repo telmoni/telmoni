@@ -812,11 +812,15 @@ pub(super) fn read_path(saved: &Value) -> Option<PathBuf> {
 /// The file `name` names, from the folder `cwd`: none when it is not
 /// inside it.
 pub(super) fn inside(cwd: &Path, path: &Path) -> Option<PathBuf> {
-    let whole = cwd.canonicalize().ok();
+    within(cwd, cwd.canonicalize().ok().as_deref(), path)
+}
+
+/// The same, for many: `whole` is the folder's path with no link in it.
+pub(super) fn within(cwd: &Path, whole: Option<&Path>, path: &Path) -> Option<PathBuf> {
     let path = path
         .strip_prefix(cwd)
         .ok()
-        .or_else(|| path.strip_prefix(whole.as_deref()?).ok())
+        .or_else(|| path.strip_prefix(whole?).ok())
         .unwrap_or(path);
     let mut inside = PathBuf::new();
     for part in path.components() {

@@ -5067,12 +5067,14 @@ fn a_task_goes_through_three_agents_and_back_with_all_that_was_settled() {
                    name, created_at and total, in that order\n  It took the place of 1 (#2): The \
                    columns are id, name, created_on and total, in that order\n";
     let (reviewed, last) = (15, 17);
-    let built = "Done:\n- 3, said by Builder (#8): The export writes the four columns\n";
+    let built =
+        "Done:\n- 3, said by Builder (#8, 1 file changed): The export writes the four columns\n";
     let open = format!(
         "Open questions:\n- 4, said by Checker (#{reviewed}): Is a total of none written as 0?\n"
     );
-    let wrote =
-        format!("- 5, said by Builder (#{last}): An empty table writes a line of its own\n");
+    let wrote = format!(
+        "- 5, said by Builder (#{last}, 1 file changed): An empty table writes a line of its own\n"
+    );
     for (told, rest) in [
         (&implements, "\nThe task".to_owned()),
         (&reviews, format!("{built}\nThe task")),

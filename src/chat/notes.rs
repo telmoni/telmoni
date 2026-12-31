@@ -8,9 +8,12 @@ use serde_json::{Value, json};
 
 use super::names::as_name;
 
-/// The most a message can add at once, and the longest one it adds: with room
-/// for the reason, which comes last.
+/// The most a message can add at once.
 const ADDED: usize = 12;
+
+/// The most of a note that is shown where there is no room for all of it: with
+/// room for the reason, which comes last. ⚠ Only shown: a note is all its line
+/// says, and is known by that.
 const LONGEST: usize = 500;
 
 /// What a note is, in the order they are told.
@@ -126,8 +129,8 @@ pub(super) enum Standing {
     /// The one with this number took its place. ⚠ It never stands again,
     /// whoever says the same once more.
     Replaced(usize),
-    /// It was done, or answered, by the message with this number, if any.
-    Settled(Option<usize>),
+    /// It was done, or answered, by the message with this number.
+    Settled(usize),
     /// The person took it off.
     Dropped,
 }
@@ -173,6 +176,25 @@ impl Note {
     pub(super) fn is_message(&self) -> bool {
         self.about == About::Pinned && self.text.is_empty()
     }
+
+    /// The number of the message it is from: the one that keeps it, where it
+    /// names no other.
+    pub(super) fn source(&self) -> usize {
+        self.from.unwrap_or(self.kept)
+    }
+
+    /// What it is called in a line: a pin, where it is a message that is pinned.
+    pub(super) fn one(&self) -> &'static str {
+        match self.is_message() {
+            true => "pin",
+            false => self.about.one(),
+        }
+    }
+
+    /// Whether another took its place, or the person took it off.
+    pub(super) fn put_aside(&self) -> bool {
+        matches!(self.standing, Standing::Replaced(_) | Standing::Dropped)
+    }
 }
 
 /// What the person does to a note there is.
@@ -195,7 +217,9 @@ pub(super) enum Asks<'l> {
     New(About, &'l str),
     /// To put something in the place of a note.
     Correct(usize, &'l str),
-    Mark(usize, Deed),
+    /// To mark a note: as done by the message with that number, where one is
+    /// named.
+    Mark(usize, Deed, Option<usize>),
     Unclear,
 }
 
@@ -209,11 +233,14 @@ impl<'l> Asks<'l> {
         let (number, rest) = line.split_at_checked(digits).unwrap_or_default();
         if let Ok(number) = number.parse() {
             let rest = rest.trim_start().trim_start_matches([':', '=']).trim();
-            return match rest.to_lowercase().as_str() {
-                "" => Self::Unclear,
-                "done" | "answered" => Self::Mark(number, Deed::Done),
-                "drop" => Self::Mark(number, Deed::Drop),
-                "keep" => Self::Mark(number, Deed::Keep),
+            // Only what is done names a message that did it.
+            let (word, by) = sourced(rest);
+            return match (word.to_lowercase().as_str(), by) {
+                ("", _) => Self::Unclear,
+                ("done" | "answered", by) => Self::Mark(number, Deed::Done, by),
+                ("drop", None) => Self::Mark(number, Deed::Drop, None),
+                ("keep", None) => Self::Mark(number, Deed::Keep, None),
+                ("drop" | "keep", Some(_)) => Self::Unclear,
                 _ => Self::Correct(number, rest),
             };
         }
@@ -239,19 +266,36 @@ impl<'l> Asks<'l> {
     }
 }
 
-/// `text` without the number of a message it ends in, as `(#4)` or `#4`; and
-/// that number.
+/// `text` without the number of a message it ends in, as `(#4)`; and that
+/// number. ⚠ Nothing else is one: `issue #4` is what the note says.
 pub(super) fn sourced(text: &str) -> (&str, Option<usize>) {
-    let bare = text.trim().trim_end_matches(')');
-    let found = bare.rsplit_once('#').and_then(|(said, number)| {
-        let said = said.strip_suffix('(').unwrap_or(said);
+    let text = text.trim();
+    let found = text.strip_suffix(')').and_then(|bare| {
+        let (said, number) = bare.rsplit_once("(#")?;
         let number = number.parse().ok()?;
-        said.is_empty()
-            .then_some("")
-            .or_else(|| said.strip_suffix(char::is_whitespace))
-            .map(|said| (said.trim_end(), Some(number)))
+        let apart = said.is_empty() || said.ends_with(char::is_whitespace);
+        apart.then(|| (said.trim_end(), Some(number)))
     });
-    found.unwrap_or((text.trim(), None))
+    found.unwrap_or((text, None))
+}
+
+/// The number of a message, as `4` or `#4`.
+pub(super) fn message(word: &str) -> Option<usize> {
+    let word = word.trim();
+    word.strip_prefix('#').unwrap_or(word).parse().ok()
+}
+
+/// Whether something was said before, as [`Notes::said`] finds.
+pub(super) enum Said<'n> {
+    /// By none of the notes there are.
+    Never,
+    /// By this one, which stands.
+    Stands(&'n Note),
+    /// By this one, which was put aside: and what stands in its place now, if
+    /// anything does.
+    Aside(&'n Note, Option<&'n Note>),
+    /// By one that is done, or answered.
+    Over,
 }
 
 /// All that the chat keeps, by when it came to.
@@ -260,6 +304,9 @@ pub(super) struct Notes {
     all: Vec<Note>,
     /// The number of the last message by which any of them changed.
     pub(super) changed: usize,
+    /// The messages that said again what a note says, by their numbers, each
+    /// with the number of that note: whether it stood then or not.
+    again: Vec<(usize, usize)>,
 }
 
 impl Notes {
@@ -296,8 +343,13 @@ impl Notes {
             self.add(new, number, None);
         }
         let kept = row.get("kept").and_then(Value::as_array);
+        // A record of before holds a long line shortened: its message has it.
+        let mut said = row.get("text").and_then(Value::as_str).map(labelled);
         for new in kept.into_iter().flatten() {
-            if let Ok(new) = Kept::deserialize(new) {
+            if let Ok(mut new) = Kept::deserialize(new) {
+                if let Some(whole) = said.as_mut().and_then(|said| whole_of(&new, said)) {
+                    new.text = whole;
+                }
                 self.add(new, number, by);
             }
         }
@@ -309,10 +361,15 @@ impl Notes {
                 .collect()
         };
         for id in ids("settled") {
-            self.mark(id, Deed::Done, number, Some(number));
+            self.mark(id, Deed::Done, number, number);
         }
         for id in ids("confirmed") {
-            self.mark(id, Deed::Keep, number, None);
+            self.mark(id, Deed::Keep, number, number);
+        }
+        for id in ids("again").into_iter().chain(ids("echoed")) {
+            if let Some(id) = self.numbered(id).map(|note| note.id) {
+                self.again.push((number, id));
+            }
         }
         for id in ids("claimed") {
             if let Some(note) = self.numbered(id) {
@@ -326,7 +383,11 @@ impl Notes {
                 .get("as")
                 .and_then(|deed| Deed::deserialize(deed).ok())
         {
-            self.mark(id, deed, number, None);
+            // ⚠ Only a message there was before it: a record can be damaged.
+            let by = marked.get("by").and_then(Value::as_u64);
+            let by = by.and_then(|by| usize::try_from(by).ok());
+            let by = by.filter(|by| (1..number).contains(by));
+            self.mark(id, deed, number, by.unwrap_or(number));
         }
     }
 
@@ -379,13 +440,70 @@ impl Notes {
         self.all.get_mut(id.checked_sub(1)?)
     }
 
-    /// The note that stands and is `about` the same as `text`, and says it.
-    pub(super) fn like(&self, about: About, text: &str) -> Option<&Note> {
-        let mut standing = self.all.iter().rev().filter(|note| note.stands());
-        standing.find(|note| note.about == about && alike(&note.text, text))
+    /// Whether a note `about` the same said `text` before, and what became
+    /// of it: one that stands before any other, then the last.
+    pub(super) fn said(&self, about: About, text: &str) -> Said<'_> {
+        let same = |note: &&Note| note.about == about && alike(&note.text, text);
+        let mut same = self.all.iter().rev().filter(same).peekable();
+        let last = same.peek().copied();
+        let Some(note) = same.find(|note| note.stands()).or(last) else {
+            return Said::Never;
+        };
+        match note.standing {
+            Standing::Stands => Said::Stands(note),
+            Standing::Settled(_) => Said::Over,
+            Standing::Replaced(_) | Standing::Dropped => Said::Aside(note, self.in_place_of(note)),
+        }
     }
 
-    fn mark(&mut self, id: u64, deed: Deed, number: usize, by: Option<usize>) {
+    /// What stands in the place of `note`, and of what took that, if anything
+    /// does. What takes a place has a later number: this ends.
+    pub(super) fn in_place_of(&self, note: &Note) -> Option<&Note> {
+        let Standing::Replaced(by) = note.standing else {
+            return None;
+        };
+        let mut now = self.get(by)?;
+        while let Standing::Replaced(by) = now.standing {
+            now = self.get(by)?;
+        }
+        now.stands().then_some(now)
+    }
+
+    /// The pin of the message `number`, whole, that was made last.
+    pub(super) fn pin_of(&self, number: usize) -> Option<&Note> {
+        let mut pins = self.all.iter().rev();
+        pins.find(|note| note.is_message() && note.from == Some(number))
+    }
+
+    /// What the message `number` kept that was put aside since, each with what
+    /// took its place, if anything did; then what it said again though that no
+    /// longer stood, each with what stands in its place: those are `true`.
+    /// ⚠ Not a pin that was only taken off: its message says what it did.
+    pub(super) fn gone_of(&self, number: usize) -> impl Iterator<Item = Gone<'_>> {
+        let kept = self.all.iter().filter(move |note| note.kept == number);
+        let kept = kept.filter_map(|note| match note.standing {
+            Standing::Replaced(by) => Some((note, self.get(by), false)),
+            Standing::Dropped if !note.is_message() => Some((note, None, false)),
+            _ => None,
+        });
+        let again = self.again.iter().filter(move |(said, _)| *said == number);
+        let again = again.filter_map(|(_, id)| self.get(*id));
+        let again = again.filter(|note| note.put_aside());
+        kept.chain(again.map(|note| (note, self.in_place_of(note), true)))
+    }
+
+    /// The last note of another kind than `about` that said `text` and was
+    /// put aside, where none of its kind says that now.
+    pub(super) fn aside_as_another(&self, about: About, text: &str) -> Option<&Note> {
+        let others = About::ALL.into_iter().filter(|other| *other != about);
+        let aside = others.filter_map(|other| match self.said(other, text) {
+            Said::Aside(old, _) => Some(old),
+            _ => None,
+        });
+        aside.max_by_key(|old| old.id)
+    }
+
+    fn mark(&mut self, id: u64, deed: Deed, number: usize, by: usize) {
         let Some(note) = self.numbered(id) else {
             return;
         };
@@ -411,39 +529,58 @@ impl Notes {
                 continue;
             }
             let named = note.and_then(|id| self.get(id));
-            if let Some(note) = named.filter(|note| note.stands()) {
+            let named = named.filter(|note| note.stands());
+            if let Some(note) = named {
                 if about == About::Done {
-                    if matches!(note.about, About::Todo | About::Question) {
+                    let ends = [About::Objective, About::Question, About::Todo];
+                    if ends.contains(&note.about) {
                         found.over(note, person);
                     }
                     continue;
                 }
-                if alike(&note.text, &text) {
+                if note.about == about && alike(&note.text, &text) {
                     found.said_again(note, person);
                     continue;
                 }
                 if note.about == about && !person && note.by.is_none() {
+                    if let Said::Aside(old, _) = self.said(about, &text) {
+                        found.says_again(old);
+                    }
                     found.proposed.push((note.id, text));
                     continue;
                 }
             }
-            let replaces = named.filter(|note| note.stands() && note.about == about);
-            let same = |note: &&Note| alike(&note.text, &text);
-            match self.all.iter().rev().find(same) {
-                Some(note) if note.stands() => {
-                    if about == About::Done && note.about == About::Todo {
-                        found.over(note, person);
-                    } else if about == note.about {
-                        found.said_again(note, person);
-                    }
+            // Done of a note that is over says nothing new.
+            if text.is_empty() {
+                continue;
+            }
+            // Done says of a to-do that it is, whatever else says the same.
+            if about == About::Done
+                && let Said::Stands(todo) = self.said(About::Todo, &text)
+            {
+                found.over(todo, person);
+                continue;
+            }
+            let replaces = named.filter(|note| note.about == about);
+            match self.said(about, &text) {
+                Said::Stands(note) => found.said_again(note, person),
+                // Put back by the one that took its place, it is said anew.
+                Said::Aside(old, now)
+                    if now.is_none() || now.map(|now| now.id) != replaces.map(|note| note.id) =>
+                {
+                    found.says_again(old);
                 }
-                Some(note) if !matches!(note.standing, Standing::Settled(_)) => {
-                    found.again.push(note.id);
-                }
-                Some(_) => {}
-                None => {
-                    if found.kept.iter().any(|kept| alike(&kept.text, &text)) {
+                // What an agent says is done stays so until the person says.
+                Said::Over if !person => {}
+                Said::Never | Said::Aside(..) | Said::Over => {
+                    let same = |kept: &Kept| kept.about == about && alike(&kept.text, &text);
+                    if found.kept.iter().any(same) {
                         continue;
+                    }
+                    // ⚠ Kept as what it is now, it is no less what was put
+                    // aside as something else.
+                    if let Some(old) = self.aside_as_another(about, &text) {
+                        found.says_again(old);
                     }
                     found.kept.push(Kept {
                         id: self.next() + found.kept.len(),
@@ -459,6 +596,10 @@ impl Notes {
     }
 }
 
+/// A note that no longer stands, what stands in its place, and whether a
+/// message only said it again.
+pub(super) type Gone<'n> = (&'n Note, Option<&'n Note>, bool);
+
 /// What a message adds to what is kept.
 #[derive(Default, Debug, PartialEq, Eq)]
 pub(super) struct Found {
@@ -471,6 +612,8 @@ pub(super) struct Found {
     pub(super) confirmed: Vec<usize>,
     /// What it says again though that no longer stands.
     pub(super) again: Vec<usize>,
+    /// What it says as others did before it, and which stands.
+    pub(super) echoed: Vec<usize>,
     /// What it, an agent's, would put in the place of what the person keeps:
     /// the number of that, and the text.
     pub(super) proposed: Vec<(usize, String)>,
@@ -490,11 +633,21 @@ impl Found {
         }
     }
 
-    /// Takes in that the message says what `note` does: an agent's becomes the
-    /// `person`'s where it is theirs.
+    /// Takes in that the message says what `note` does, which stands: an
+    /// agent's becomes the `person`'s where it is theirs.
     fn said_again(&mut self, note: &Note, person: bool) {
         if person && note.by.is_some() && !self.confirmed.contains(&note.id) {
             self.confirmed.push(note.id);
+        }
+        if !self.echoed.contains(&note.id) {
+            self.echoed.push(note.id);
+        }
+    }
+
+    /// Takes in that the message says what `old` did, which no longer stands.
+    fn says_again(&mut self, old: &Note) {
+        if !self.again.contains(&old.id) {
+            self.again.push(old.id);
         }
     }
 }
@@ -513,23 +666,63 @@ pub(super) struct Kept {
     pub(super) replaces: Option<usize>,
 }
 
-/// The line of the record that marks the note `id`.
-pub(super) fn marked(id: usize, deed: Deed) -> Value {
-    json!({ "id": id, "as": deed })
+/// The line of the record that marks the note `id`: as done by the message
+/// `by`, where one is named.
+pub(super) fn marked(id: usize, deed: Deed, by: Option<usize>) -> Value {
+    match by {
+        Some(by) => json!({ "id": id, "as": deed, "by": by }),
+        None => json!({ "id": id, "as": deed }),
+    }
 }
 
-/// Whether two notes say the same, however they are written.
+/// Whether two notes say the same, whatever their case, the space between
+/// their words and the marks a sentence or a quote puts around one. ⚠ A sign
+/// that is part of a word is part of what is said: C# is not C++.
 fn alike(one: &str, other: &str) -> bool {
+    let (opens, closes) = (
+        ['(', '[', '"', '\'', '`', '“', '‘'],
+        [
+            '.', ',', ';', ':', '!', '?', ')', ']', '"', '\'', '`', '”', '’',
+        ],
+    );
     let bare = |text: &str| -> String {
-        let words = text.to_lowercase();
-        let words = words.split(|c: char| !c.is_alphanumeric());
-        words
+        let text = text.to_lowercase();
+        let words = text.split_whitespace();
+        let words = words.map(|word| word.trim_start_matches(opens).trim_end_matches(closes));
+        let words: Vec<&str> = words
+            .map(unmarked)
             .filter(|word| !word.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
+            .collect();
+        words.join(" ")
     };
-    let one = bare(one);
-    !one.is_empty() && one == bare(other)
+    !one.is_empty() && (one == other || (bare(one) == bare(other) && !bare(one).is_empty()))
+}
+
+/// `text` without the marks that set all of it in bold or the like: a pair of
+/// them, the same before and behind. ⚠ One alone is a sign of what is said, as
+/// in `*args`, and so are two underscores around a name.
+fn unmarked(text: &str) -> &str {
+    let pair = ["**", "*", "_"].into_iter().find_map(|mark| {
+        let inner = text.strip_prefix(mark)?.strip_suffix(mark)?;
+        let apart = !inner.is_empty() && !inner.starts_with(mark) && !inner.ends_with(mark);
+        apart.then_some(inner)
+    });
+    pair.unwrap_or(text)
+}
+
+/// The whole line that `kept`, of a record, holds shortened, among those its
+/// message labels, which are `said`: one of the same kind that begins as it
+/// does, or begins and ends so. It is taken from `said`, as the next that is
+/// alike is another's.
+fn whole_of(kept: &Kept, said: &mut Vec<Labelled>) -> Option<String> {
+    let short = kept.text.chars().count();
+    let begins = kept.text.strip_suffix('…').filter(|_| short == LONGEST + 1);
+    let at = said.iter().position(|line| {
+        let longer = line.text.chars().count() > LONGEST;
+        let same = begins.is_some_and(|begins| line.text.starts_with(begins));
+        longer && line.about == kept.about && (same || both_ends(&line.text) == kept.text)
+    })?;
+    Some(said.remove(at).text)
 }
 
 /// A line as it is without what marks it as part of a list or a heading.
@@ -589,11 +782,34 @@ fn label<'l>(line: &Bare<'l>) -> Option<(About, Option<usize>, &'l str)> {
     if let Some((label, rest)) = text.split_once(':')
         && let Some((about, note)) = About::numbered(label.trim_matches(marks))
     {
-        return Some((about, note, rest.trim_start_matches(marks).trim()));
+        // Marks that open before the label and close it are its own; those
+        // that do not close there end the line, and are no part of it either.
+        let closed = rest.trim_start_matches(marks);
+        let open = label.starts_with(['*', '_']) && closed.len() == rest.len();
+        let said = if open {
+            closed.trim_end_matches(['*', '_'])
+        } else {
+            closed
+        };
+        return Some((about, note, unmarked(said.trim())));
     }
     let bold = text.starts_with("**") && text.ends_with("**");
     let alone = (line.heading || bold).then(|| text.trim_matches(marks).trim_end_matches(':'));
     Some((About::named(alone?)?, None, ""))
+}
+
+/// `text` in [`LONGEST`] characters at most, to be shown: its beginning and
+/// its end, where the reason comes.
+pub(super) fn both_ends(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= LONGEST {
+        return text.to_owned();
+    }
+    let (end, between) = (LONGEST / 3, " … ");
+    let start = LONGEST - end - between.chars().count();
+    let start: String = text.chars().take(start).collect();
+    let rest: String = text.chars().skip(count - end).collect();
+    format!("{}{between}{}", start.trim_end(), rest.trim_start())
 }
 
 /// A line of a message that says itself what it is.
@@ -644,17 +860,13 @@ fn labelled(said: &str) -> Vec<Labelled> {
             }
         };
         let text = text.trim();
-        let mut kept: String = text.chars().take(LONGEST).collect();
-        if text.chars().nth(LONGEST).is_some() {
-            kept.push('…');
-        }
         // One that says it is done need say no more.
         let says = text.chars().any(char::is_alphanumeric);
         if about != About::Pinned && (says || about == About::Done && note.is_some()) {
             found.push(Labelled {
                 about,
                 note,
-                text: kept,
+                text: text.to_owned(),
             });
         }
         if found.len() >= ADDED {
@@ -667,6 +879,127 @@ fn labelled(said: &str) -> Vec<Labelled> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long line is shown by its beginning and its end: the reason comes
+    /// last.
+    #[test]
+    fn a_long_line_is_shown_with_its_reason() {
+        let said = format!("{}because the linter wants it", "word ".repeat(140));
+        let shown = both_ends(&said);
+        assert!(shown.chars().count() <= LONGEST, "{shown}");
+        assert!(
+            shown.starts_with("word word") && shown.contains(" … "),
+            "{shown}"
+        );
+        assert!(shown.ends_with("because the linter wants it"), "{shown}");
+        let short = "use tabs, because the linter wants it";
+        assert_eq!(both_ends(short), short);
+    }
+
+    /// ⚠ A line is kept whole, however long: two that differ only halfway are
+    /// two, and one that was corrected is known by all it says.
+    #[test]
+    fn a_long_line_is_kept_whole() {
+        let line = |middle: &str| {
+            format!(
+                "Decision: {}{middle} {}because the linter wants it",
+                "word ".repeat(70),
+                "more ".repeat(70)
+            )
+        };
+        let first = line("FIRST");
+        assert_eq!(
+            labelled(&first)[0].text,
+            first.strip_prefix("Decision: ").unwrap()
+        );
+        let mut notes = Notes::default();
+        let both = format!("{first}\n{}", line("LATER"));
+        let found = notes.found(&both, false);
+        assert_eq!(found.kept.len(), 2, "{found:?}");
+        notes.heed(&json!({ "kept": found.kept }), 2, Some("Fake"));
+        let corrected = json!({ "note": { "id": 3, "about": "decision", "text": "short",
+            "replaces": 1 } });
+        notes.heed(&corrected, 3, None);
+        let again = notes.found(&both, false);
+        assert_eq!((again.kept, again.again), (vec![], vec![1]));
+    }
+
+    /// ⚠ A record of before holds a long line by how it begins, or by both its
+    /// ends: read again, the note is the whole line of its message, and saying
+    /// that once more does not make it stand.
+    #[test]
+    fn a_shortened_line_of_an_older_record_is_read_whole() {
+        let whole = format!("{}LATER {}the reason", "a ".repeat(300), "b ".repeat(300));
+        let said = format!("Here it is.\nDecision: {whole}\nTo do: test it");
+        let begins: String = whole.chars().take(LONGEST).collect();
+        for short in [format!("{begins}…"), both_ends(&whole)] {
+            let mut notes = Notes::default();
+            let row = json!({ "by": "fake", "text": said, "kept": [
+                { "id": 1, "about": "decision", "text": short },
+                { "id": 2, "about": "todo", "text": "test it" } ] });
+            notes.heed(&row, 2, Some("Fake"));
+            assert_eq!(notes.get(1).unwrap().text, whole);
+            let corrected = json!({ "note": { "id": 3, "about": "decision", "text": "short",
+                "replaces": 1 } });
+            notes.heed(&corrected, 3, None);
+            let again = notes.found(&said, false);
+            assert_eq!((again.kept, again.again), (vec![], vec![1]), "{short}");
+        }
+    }
+
+    /// ⚠ What was said before is found by what it is and by all it says, its
+    /// signs too: a to-do does not pass for a decision, nor C# for C++.
+    #[test]
+    fn a_note_is_matched_by_what_it_is_and_all_it_says() {
+        let mut notes = Notes::default();
+        let note = |id: usize, about: &str, text: &str, replaces: Option<usize>| json!({ "note": { "id": id, "about": about, "text": text, "replaces": replaces } });
+        notes.heed(&note(1, "decision", "use C++", None), 1, None);
+        notes.heed(&note(2, "decision", "use Rust", Some(1)), 2, None);
+        for person in [true, false] {
+            let found = notes.found("Decision: use C#", person);
+            assert_eq!((found.kept.len(), &found.again), (1, &vec![]), "{person}");
+            let found = notes.found("Decision: `Use  C++`.", person);
+            assert_eq!((found.kept.len(), &found.again), (0, &vec![1]), "{person}");
+        }
+        // A to-do that says the same is neither the decision nor its place.
+        notes.heed(&note(3, "todo", "use C++", None), 3, None);
+        let found = notes.found("Decision: use C++", false);
+        assert_eq!((found.kept.len(), found.again), (0, vec![1]));
+        notes.heed(&note(4, "todo", "zulu", None), 4, None);
+        let found = notes.found("Decision: zulu", false);
+        assert_eq!(found.kept.len(), 1, "{found:?}");
+        // Done says of a to-do that it is, and of an objective by its number.
+        notes.heed(&note(5, "objective", "ship it", None), 5, None);
+        let found = notes.found("Done: zulu\nDone 5:", false);
+        assert_eq!((found.kept.len(), found.claimed), (0, vec![4, 5]));
+    }
+
+    /// ⚠ The marks that set a line or a word in bold hide nothing that was
+    /// said before; the signs of a name are part of it. What an agent would
+    /// put in the place of the person's is marked too where it was said before.
+    #[test]
+    fn marks_of_emphasis_hide_nothing_that_was_said_before() {
+        let mut notes = Notes::default();
+        let note = |id: usize, text: &str, replaces: Option<usize>| json!({ "note": { "id": id, "about": "decision", "text": text, "replaces": replaces } });
+        notes.heed(&note(1, "use spaces", None), 1, None);
+        notes.heed(&note(2, "use tabs", Some(1)), 2, None);
+        for said in [
+            "**Decision: use spaces**",
+            "Decision: *use spaces*",
+            "Decision: use _spaces_",
+            "__Decision:__ **use spaces**",
+        ] {
+            let found = notes.found(said, false);
+            assert_eq!((found.kept.len(), found.again), (0, vec![1]), "{said}");
+        }
+        let found = notes.found("Decision: use *args and __init__", false);
+        assert_eq!(found.kept[0].text, "use *args and __init__");
+        let found = notes.found("Decision 2: use spaces", false);
+        assert_eq!((found.proposed.len(), found.again), (1, vec![1]));
+        // Said while it stood, a message is known to have said it.
+        let found = notes.found("Decision: use tabs", false);
+        assert_eq!((found.kept.len(), found.echoed), (0, vec![2]));
+    }
 
     /// What a line after `/note` asks for is told by its first word, with a
     /// colon behind it or not, and by a number for a note there is.
@@ -691,9 +1024,12 @@ mod tests {
             ),
             ("3: id, name, amount", Asks::Correct(3, "id, name, amount")),
             ("3 id", Asks::Correct(3, "id")),
-            ("4 done", Asks::Mark(4, Deed::Done)),
-            ("4 drop", Asks::Mark(4, Deed::Drop)),
-            ("4: keep", Asks::Mark(4, Deed::Keep)),
+            ("4 done", Asks::Mark(4, Deed::Done, None)),
+            ("4 answered (#7)", Asks::Mark(4, Deed::Done, Some(7))),
+            ("4 drop", Asks::Mark(4, Deed::Drop, None)),
+            ("4: keep", Asks::Mark(4, Deed::Keep, None)),
+            ("4 drop (#7)", Asks::Unclear),
+            ("4 keep (#7)", Asks::Unclear),
             ("4", Asks::Unclear),
             ("decision:", Asks::Unclear),
             ("the columns are id and name", Asks::Unclear),
@@ -706,9 +1042,19 @@ mod tests {
     #[test]
     fn a_note_can_say_which_message_it_is_from() {
         assert_eq!(sourced("id, name (#4)"), ("id, name", Some(4)));
-        assert_eq!(sourced("id, name #12"), ("id, name", Some(12)));
-        assert_eq!(sourced("#4"), ("", Some(4)));
-        for text in ["id, name", "issue#4", "colour #ff0", "a # b"] {
+        assert_eq!(sourced("(#4)"), ("", Some(4)));
+        // ⚠ An issue, a colour or a heading is no message of the chat.
+        for text in [
+            "id, name",
+            "id, name #12",
+            "because of issue #1",
+            "issue#4",
+            "colour #ff0",
+            "a # b",
+            "#4",
+            "see (#4) there",
+            "f(#4)",
+        ] {
             assert_eq!(sourced(text), (text, None));
         }
     }
@@ -743,8 +1089,9 @@ mod tests {
         );
         let many: String = (0..40).map(|n| format!("Decision: {n}\n")).collect();
         assert_eq!(labelled(&many).len(), ADDED);
+        // ⚠ A long one is kept whole: shortened, it would pass for another.
         let long = format!("Decision: {}", "a".repeat(LONGEST + 1));
-        assert_eq!(labelled(&long)[0].text, format!("{}…", "a".repeat(LONGEST)));
+        assert_eq!(labelled(&long)[0].text, "a".repeat(LONGEST + 1));
         // Why comes last in a line, and is kept with what it is the reason of.
         let why = "since the import would break on them";
         let rejects = format!("Rejected: {}{why}", "tabs between the columns, ".repeat(16));
@@ -783,8 +1130,8 @@ mod tests {
             (vec![], vec![2], vec![1])
         );
         notes.heed(&json!({ "settled": [2] }), 6, Some("Fake"));
-        assert_eq!(notes.get(2).unwrap().standing, Standing::Settled(Some(6)));
-        notes.heed(&json!({ "marked": marked(3, Deed::Drop) }), 7, None);
+        assert_eq!(notes.get(2).unwrap().standing, Standing::Settled(6));
+        notes.heed(&json!({ "marked": marked(3, Deed::Drop, None) }), 7, None);
         assert_eq!(notes.get(3).unwrap().standing, Standing::Dropped);
         assert!(!notes.all().iter().any(Note::stands));
         assert_eq!(notes.changed, 7);
@@ -829,7 +1176,7 @@ mod tests {
             notes.found("Decision 1: id, name", true).kept[0].replaces,
             Some(1)
         );
-        notes.heed(&json!({ "marked": marked(2, Deed::Keep) }), 3, None);
+        notes.heed(&json!({ "marked": marked(2, Deed::Keep, None) }), 3, None);
         let found = notes.found("Decision 2: quote only text", false);
         assert_eq!(found.proposed, [(2, "quote only text".to_owned())]);
     }
