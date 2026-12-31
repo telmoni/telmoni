@@ -47,14 +47,11 @@ pub(super) fn diff(change: &FileChange, whole: bool) -> Vec<String> {
     let mut table = vec![vec![0usize; new.len() + 1]; old.len() + 1];
     for i in (0..old.len()).rev() {
         for j in (0..new.len()).rev() {
-            let shared = if old.get(i) == new.get(j) {
-                cell(&table, i + 1, j + 1) + 1
+            table[i][j] = if old[i] == new[j] {
+                table[i + 1][j + 1] + 1
             } else {
-                cell(&table, i + 1, j).max(cell(&table, i, j + 1))
+                table[i + 1][j].max(table[i][j + 1])
             };
-            if let Some(slot) = table.get_mut(i).and_then(|row| row.get_mut(j)) {
-                *slot = shared;
-            }
         }
     }
     let (mut i, mut j) = (0, 0);
@@ -64,7 +61,7 @@ pub(super) fn diff(change: &FileChange, whole: bool) -> Vec<String> {
             i += 1;
             j += 1;
         } else if let Some(right) = right
-            && (left.is_none() || cell(&table, i, j + 1) > cell(&table, i + 1, j))
+            && (left.is_none() || table[i][j + 1] > table[i + 1][j])
         {
             drawn.push(format!("  + {}", ended(right)));
             j += 1;
@@ -190,14 +187,6 @@ fn ended(line: &str, open: bool) -> String {
         Some(whole) => format!("{}^M", exact(whole)),
         None => exact(whole),
     }
-}
-
-fn cell(table: &[Vec<usize>], i: usize, j: usize) -> usize {
-    table
-        .get(i)
-        .and_then(|row| row.get(j))
-        .copied()
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -322,7 +323,7 @@ fn show(path: &Path, interactive: bool) -> Held {
         asked: HashMap::new(),
     }));
     let (from_agent, waited_for) = (sender.clone(), Arc::clone(&person));
-    let agent = Process::start(&script, &[], &dir, None, move |message| {
+    let agent = Process::start(Command::new(&script), &dir, None, move |message| {
         if matches!(&message, Incoming::Notification { method, .. } if method == NEXT) {
             waited_for.lock().unwrap().next();
         } else {

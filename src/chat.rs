@@ -57,7 +57,7 @@ use folder::Folder;
 use handoff::{NOT_SENT, Recipient};
 use mentions::Led;
 use names::{Command, HELP, addressed, command, quits};
-use options::{Listed, Wanted};
+use options::Wanted;
 use permission::Ask;
 use questions::{Asked, Astray, Leaving, Line, Pending};
 use record::Record;
@@ -258,7 +258,7 @@ fn run_chat(
         leaving: None,
         unheard: Vec::new(),
         looked: None,
-        listed: Vec::new(),
+        listed: BTreeMap::new(),
         opened: false,
         used: Vec::new(),
         record,
@@ -271,7 +271,6 @@ fn run_chat(
         astray: None,
         before: None,
         folder: Folder::new(place.folders.clone(), place.cwd, place.thread),
-        thread: Arc::from(place.thread),
         place,
     };
     // A line can be typed, and so name something, while the first agent starts.
@@ -459,8 +458,9 @@ struct Chat<'a> {
     unheard: Vec<(usize, u64, Wanted)>,
     /// The person's other agents, as they last said what they can do.
     looked: Option<Vec<Other>>,
-    /// The choices last listed with numbers to pick by: one of each kind.
-    listed: Vec<Listed>,
+    /// The choices last listed with numbers to pick by, and the slot of the
+    /// agent they are of: its models, and behind `true` its modes.
+    listed: BTreeMap<bool, (usize, Vec<String>)>,
     /// Whether the first agent has opened a session.
     opened: bool,
     /// What each agent has said of its use, in the order they first did.
@@ -487,8 +487,6 @@ struct Chat<'a> {
     before: Option<usize>,
     /// The folder its agents work in, held for the one that does.
     folder: Folder,
-    /// The chat's id.
-    thread: Arc<str>,
     place: Place<'a>,
 }
 
@@ -645,11 +643,24 @@ impl Chat<'_> {
         // One begun between turns and told whole in this is part of its answer.
         let whole = matches!(&event, AgentEvent::Text(said)
             if number.is_none() && matches!(said.content, Content::Whole(_)));
-        let mut unused = None;
         match (turn, &event) {
             // Whatever that is of, it is used as this goes on.
             (Some(turn), AgentEvent::Usage(Usage::Tokens(tokens))) => turn.uses(*tokens),
-            (None, AgentEvent::Usage(Usage::Tokens(tokens))) => unused = Some(*tokens),
+            (None, AgentEvent::Usage(Usage::Tokens(tokens))) => {
+                if let Some(used) = self.used_by(slot) {
+                    used.tokens.add(*tokens);
+                }
+            }
+            (_, AgentEvent::Usage(Usage::Context(context))) if own => {
+                if let Some(used) = self.used_by(slot) {
+                    used.context = context.clone();
+                }
+            }
+            (_, AgentEvent::Usage(Usage::Limit(limit))) => {
+                if let Some(used) = self.used_by(slot) {
+                    used.limit(limit.clone(), record::now());
+                }
+            }
             (turn, AgentEvent::PermissionRequest(request)) => {
                 // ⚠ Told as the person is asked by now, with the answers that
                 // has: nobody is told of one that nobody is asked.
@@ -670,26 +681,6 @@ impl Chat<'_> {
                 let seat = self.seat_mut(slot)?;
                 if seat.had_turn {
                     seat.said_late.hear(message, false);
-                }
-            }
-            _ => {}
-        }
-        if let Some(tokens) = unused
-            && let Some(used) = self.used_by(slot)
-        {
-            used.beside(tokens);
-        }
-        match &event {
-            AgentEvent::Usage(Usage::Context(context)) if own => {
-                let context = context.clone();
-                if let Some(used) = self.used_by(slot) {
-                    used.context(context);
-                }
-            }
-            AgentEvent::Usage(Usage::Limit(limit)) => {
-                let limit = limit.clone();
-                if let Some(used) = self.used_by(slot) {
-                    used.limit(limit, record::now());
                 }
             }
             _ => {}
@@ -746,7 +737,7 @@ impl Chat<'_> {
     /// `turn`.
     fn source(&self, slot: usize, session: Arc<str>, turn: Option<usize>) -> Result<Source> {
         Ok(Source {
-            thread: Arc::clone(&self.thread),
+            thread: Arc::from(self.place.thread),
             agent: Arc::from(self.seat(slot)?.id.as_str()),
             session,
             turn,
@@ -905,7 +896,7 @@ impl Chat<'_> {
             return Ok(None);
         }
         if let Some(pending) = self.pending.take() {
-            return self.decide(screen, pending, &line);
+            return self.decide(screen, pending, line);
         }
         if self.answers_gone(screen, &line)?
             || self.answers_nothing(screen, &line)?
@@ -960,7 +951,8 @@ impl Chat<'_> {
                     | Command::Exit,
                     _,
                 ) => {
-                    screen.aside(&format!("(use /{} on its own)", command.name()))?;
+                    let name = line.split_whitespace().next().unwrap_or_default();
+                    screen.aside(&format!("(use {name} on its own)"))?;
                 }
             }
             if matches!(command, Command::Undo | Command::Redo | Command::Retry) {
@@ -985,22 +977,14 @@ impl Chat<'_> {
             let Some((target, message)) = self.one_alone(screen, target, &said, message)? else {
                 return Ok(None);
             };
-            let turn = self.go_to(screen, target, message, typed.at.is_some(), None)?;
-            if turn.is_some() {
-                self.may_have_asked();
-            }
-            return Ok(turn);
+            return self.go_to(screen, target, message, typed.at.is_some(), None);
         }
         match self.led(screen, &typed)? {
-            Some(Led::To(target, message)) => {
-                let turn = self.go_to(screen, target, message, typed.at.is_some(), None)?;
-                if turn.is_some() {
-                    self.may_have_asked();
-                }
-                return Ok(turn);
+            Led::To(target, message) => {
+                return self.go_to(screen, target, message, typed.at.is_some(), None);
             }
-            Some(Led::Nowhere) => return Ok(None),
-            Some(Led::Here) | None => {}
+            Led::Nowhere => return Ok(None),
+            Led::Here => {}
         }
         self.says(screen, line)
     }

@@ -19,6 +19,7 @@ pub(super) fn supported() -> bool {
         && size().is_some_and(|(columns, rows)| columns > 0 && rows > 0)
 }
 
+/// Asks `stty` of the terminal: the system's own calls are `unsafe` here.
 fn stty(args: &[&str]) -> Result<String> {
     let output = Command::new("/bin/stty")
         .args(args)
@@ -31,7 +32,8 @@ fn stty(args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-fn size() -> Option<(usize, usize)> {
+/// How many columns and rows the terminal typed at has, where it says.
+pub(super) fn size() -> Option<(usize, usize)> {
     let size = stty(&["size"]).ok()?;
     let mut fields = size.split_whitespace();
     let rows = fields.next()?.parse().ok()?;

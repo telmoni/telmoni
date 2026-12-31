@@ -314,7 +314,7 @@ pub(super) struct Begun {
     /// Whether that is to review.
     pub(super) review: bool,
     pub(super) before: Option<String>,
-    notes: Option<String>,
+    pub(super) notes: Option<String>,
     began: Option<u64>,
 }
 
@@ -1105,7 +1105,7 @@ mod tests {
         let mut rows = Vec::from(turn(Some(A), Some(A)));
         rows.push(json!({ "told": "x", "snapshot": B }));
         rows.push(json!({ "told": "x" }));
-        rows.push(json!({ "handOver": "fake", "text": "x", "snapshot": C }));
+        rows.push(json!({ "agent": "fake", "text": "x", "snapshot": C }));
         let files = Files::replay(&rows);
         assert_eq!((files.quiet(), files.seen()), (Some(B), true));
         assert!(!Files::replay(&turn(None, None)).seen());

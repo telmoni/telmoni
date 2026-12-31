@@ -75,41 +75,42 @@ impl Chat<'_> {
         led(line).is_some_and(|(name, _)| matches!(self.by_at(name).1, Named::Agent(_)))
     }
 
-    /// Who `line` is for, where it begins with an `@`: none where it does not.
-    /// One that names neither an agent nor a file goes nowhere before the
-    /// person says so: it may be a slip in the name of who it was for.
+    /// Who `line` is for: the agent working now, unless it begins with an `@`
+    /// that says otherwise. One that names neither an agent nor a file goes
+    /// nowhere before the person says so: it may be a slip in the name of who
+    /// it was for.
     pub(super) fn led<'l>(
         &mut self,
         screen: &mut Screen<'_, '_>,
         line: &'l Line,
-    ) -> Result<Option<Led<'l>>> {
+    ) -> Result<Led<'l>> {
         let Some((name, message)) = led(&line.text) else {
-            return Ok(None);
+            return Ok(Led::Here);
         };
         let (name, found) = match self.by_at(name) {
-            (_, Named::File) => return Ok(Some(Led::Here)),
+            (_, Named::File) => return Ok(Led::Here),
             (name, Named::Agent(found)) => (name, found),
             (name, Named::Nothing) => match self.find(screen, name)? {
                 Some(found) => (name, found),
                 None => {
                     self.strays(format!("`@{}`", printable(name)), false);
-                    return Ok(Some(Led::Nowhere));
+                    return Ok(Led::Nowhere);
                 }
             },
         };
         if found.is_empty() {
             self.ask_as_it_is(screen, name, line)?;
-            return Ok(Some(Led::Nowhere));
+            return Ok(Led::Nowhere);
         }
         let Some(target) = self.one_of(screen, name, &found, '@')? else {
             self.strays(format!("`@{}`", printable(name)), false);
-            return Ok(Some(Led::Nowhere));
+            return Ok(Led::Nowhere);
         };
         let alone = self.one_alone(screen, target, &format!("@{name}"), message)?;
-        Ok(Some(match alone {
+        Ok(match alone {
             Some((target, message)) => Led::To(target, message),
             None => Led::Nowhere,
-        }))
+        })
     }
 
     /// `target`, the one that a line names as `said`, and its `message` without

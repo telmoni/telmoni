@@ -6,7 +6,7 @@ use anyhow::Result;
 use super::Chat;
 use super::screen::Screen;
 use crate::acp::Choice;
-use crate::text::printable;
+use crate::text::{cut_to, printable};
 
 /// A name a line can start with, after its `/`, as a terminal lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,111 +44,105 @@ pub(super) enum Command {
     Exit,
 }
 
-impl Command {
-    pub(super) fn name(self) -> &'static str {
-        match self {
-            Self::Model => "model",
-            Self::Mode => "mode",
-            Self::Brief => "brief",
-            Self::Handoff => "handoff",
-            Self::Retry => "retry",
-            Self::Thread => "thread",
-            Self::Note => "note",
-            Self::Pin => "pin",
-            Self::Unpin => "unpin",
-            Self::Exclude => "exclude",
-            Self::Include => "include",
-            Self::Changes => "changes",
-            Self::Undo => "undo",
-            Self::Redo => "redo",
-            Self::Stop => "stop",
-            Self::Keep => "keep",
-            Self::Reviewer => "reviewer",
-            Self::Usage => "usage",
-            Self::Help => "help",
-            Self::Quit => "quit",
-            Self::Exit => "exit",
-        }
-    }
-}
-
-/// The chat's own commands, each with what a list says of it.
-const COMMANDS: &[(Command, &str)] = &[
+/// The chat's own commands: how each is typed, and what a list says of it.
+const COMMANDS: &[(&str, Command, &str)] = &[
     (
+        "model",
         Command::Model,
         "List agents and models; /model <number> picks one",
     ),
     (
+        "mode",
         Command::Mode,
         "List the working agent's modes; /mode <number> picks one",
     ),
     (
+        "brief",
         Command::Brief,
         "<name>: preview what that agent would receive to catch up",
     ),
     (
+        "handoff",
         Command::Handoff,
         "Inspect the last handoff and its delivery status",
     ),
     (
+        "retry",
         Command::Retry,
         "Preview an interrupted handoff and choose whether to send it",
     ),
     (
+        "thread",
         Command::Thread,
         "List the chat's messages by number; /thread <number> shows one whole",
     ),
     (
+        "note",
         Command::Note,
         "List what the chat keeps; /note decision: <text> keeps a decision",
     ),
     (
+        "pin",
         Command::Pin,
         "<number>: have every agent told that message whole; /pin <text>: an instruction",
     ),
-    (Command::Unpin, "<number>: take a pin off"),
+    ("unpin", Command::Unpin, "<number>: take a pin off"),
     (
+        "exclude",
         Command::Exclude,
         "<number> [@agent]: keep a message from an agent, or from all",
     ),
     (
+        "include",
         Command::Include,
         "<number> [@agent]: let an agent have an excluded message again",
     ),
     (
+        "changes",
         Command::Changes,
         "List the files the last turn changed; /changes <file> shows one",
     ),
     (
+        "undo",
         Command::Undo,
         "Put back the files an agent said it changed; asks first; /undo all: every one",
     ),
-    (Command::Redo, "Take the last /undo back; asks first"),
     (
+        "redo",
+        Command::Redo,
+        "Take the last /undo back; asks first",
+    ),
+    (
+        "stop",
         Command::Stop,
         "Stop the turn; between turns, end what goes on in the background",
     ),
     (
+        "keep",
         Command::Keep,
         "Let what goes on in the background go on beside what comes next",
     ),
     (
+        "reviewer",
         Command::Reviewer,
         "@<name> <message>: use the provider’s read-only mode; /reviewer off",
     ),
     (
+        "usage",
         Command::Usage,
         "Show what each agent said it used since the chat was opened",
     ),
     (
+        "help",
         Command::Help,
         "Show the chat's commands and the terminal's keys",
     ),
     (
+        "quit",
         Command::Quit,
         "End the chat; asks first while a turn is going",
     ),
-    (Command::Exit, "End the chat, as /quit does"),
+    ("exit", Command::Exit, "End the chat, as /quit does"),
 ];
 
 /// What `/help` shows.
@@ -454,8 +448,8 @@ impl Chat<'_> {
         };
         let mut names: Vec<Name> = COMMANDS
             .iter()
-            .map(|(command, about)| Name {
-                name: command.name().to_owned(),
+            .map(|(name, _, about)| Name {
+                name: (*name).to_owned(),
                 about: (*about).to_owned(),
                 dim: false,
             })
@@ -563,7 +557,7 @@ pub(super) fn named(choice: &crate::acp::Choice) -> String {
 pub(super) fn command(line: &str) -> Option<(Command, &str)> {
     COMMANDS
         .iter()
-        .find_map(|&(command, _)| after_command(line, command.name()).map(|rest| (command, rest)))
+        .find_map(|&(name, command, _)| after_command(line, name).map(|rest| (command, rest)))
 }
 
 /// Only a bare command to leave takes precedence over a question.
@@ -606,11 +600,7 @@ pub(super) fn as_name(name: &str) -> String {
     if reads && !name.is_empty() && !lower.contains("developer") && !lower.contains("telmoni") {
         return name.to_owned();
     }
-    let mut quoted: String = name.chars().take(LONGEST).collect();
-    if name.chars().nth(LONGEST).is_some() {
-        quoted.push('…');
-    }
-    format!("\"{}\"", quoted.replace('"', "'"))
+    format!("\"{}\"", cut_to(name, LONGEST, "…").replace('"', "'"))
 }
 
 /// What follows the command `/name` on `line`, when it gives it.

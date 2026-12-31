@@ -17,17 +17,13 @@ pub(super) struct Use {
     /// The agent's id, and its name as the chat shows it.
     id: String,
     title: String,
-    /// The tokens of the turns that said what they used: all of them, then
-    /// those in, out and cached.
-    tokens: u64,
-    input: u64,
-    output: u64,
-    cached: u64,
+    /// What it used in the turns that said so, and beside its turns.
+    pub(super) tokens: Tokens,
     /// How many turns said what they used, and how many did not.
     said: usize,
     unsaid: usize,
     /// Its context, as it last said.
-    context: Context,
+    pub(super) context: Context,
     plan: Option<Plan>,
     /// Whether its plan refused what the turn that goes on asked for; whether
     /// that was the last word on it; and whether the person was told.
@@ -74,24 +70,6 @@ impl Plan {
 }
 
 impl Use {
-    /// The count among `all` of what the agent `id` used, begun
-    /// if it has none.
-    fn of<'a>(all: &'a mut Vec<Self>, id: &str, title: &str) -> Option<&'a mut Self> {
-        let its = |used: &Self| used.id == id;
-        if !all.iter().any(its) {
-            all.push(Self {
-                id: id.to_owned(),
-                title: title.to_owned(),
-                ..Self::default()
-            });
-        }
-        all.iter_mut().find(|used| its(used))
-    }
-
-    pub(super) fn context(&mut self, context: Context) {
-        self.context = context;
-    }
-
     /// How many tokens its context has room for, of how many: none where its
     /// agent does not say.
     fn left(&self) -> Option<(u64, u64)> {
@@ -120,45 +98,21 @@ impl Use {
         let told = std::mem::replace(&mut self.told, true);
         (failed || !told).then(|| plan.line(now))
     }
-
-    /// Counts `tokens` that were used while no turn went on.
-    pub(super) fn beside(&mut self, tokens: Tokens) {
-        self.tokens = self.tokens.saturating_add(tokens.total.unwrap_or_default());
-        self.input = self.input.saturating_add(tokens.input);
-        self.output = self.output.saturating_add(tokens.output);
-        self.cached = self.cached.saturating_add(tokens.cached);
-    }
-
-    /// Counts a turn that ended saying `usage` of what it used, or nothing.
-    /// Its tokens when it said: all of them, then those in, out and cached.
-    /// ⚠ The published protocol has no such field. A draft had it, and agents
-    /// still send it to a client that did not ask for what took its place.
-    fn count(&mut self, usage: Option<Tokens>) -> Option<[u64; 4]> {
-        let Some(
-            tokens @ Tokens {
-                total: Some(total),
-                input,
-                output,
-                cached,
-            },
-        ) = usage
-        else {
-            self.unsaid += 1;
-            return None;
-        };
-        self.said += 1;
-        self.beside(tokens);
-        Some([total, input, output, cached])
-    }
 }
 
 impl Chat<'_> {
     /// The count of what the agent in `slot` says it uses as the writer,
     /// begun if it has none.
     pub(super) fn used_by(&mut self, slot: usize) -> Option<&mut Use> {
-        let seat = self.seat(slot).ok()?;
-        let (id, title) = (seat.id.clone(), seat.title.clone());
-        Use::of(&mut self.used, &id, &title)
+        let seat = self.seats.iter().find(|seat| seat.slot == slot)?;
+        if !self.used.iter().any(|used| used.id == seat.id) {
+            self.used.push(Use {
+                id: seat.id.clone(),
+                title: seat.title.clone(),
+                ..Use::default()
+            });
+        }
+        self.used.iter_mut().find(|used| used.id == seat.id)
     }
 
     /// Whether the agent `id` allows no more at `now`, as far as it said.
@@ -204,22 +158,26 @@ impl Chat<'_> {
     ) -> Option<String> {
         let used = self.used_by(slot)?;
         let left = used.left();
-        let Some([total, input, output, cached]) = used.count(usage) else {
+        let said = usage.and_then(|tokens| Some((tokens.total?, tokens)));
+        let Some((total, tokens)) = said else {
+            used.unsaid += 1;
             // Its context alone is worth a line where it says no more.
             let (left, size) = left?;
             let (left, size) = (count(left), count(size));
             return Some(format!("(context: {left} of {size} tokens left)"));
         };
+        used.said += 1;
+        used.tokens.add(tokens);
         let mut line = format!(
             "({} tokens: {} in, {} out",
             count(total),
-            count(input),
-            count(output)
+            count(tokens.input),
+            count(tokens.output)
         );
-        if cached > 0 {
-            line.push_str(&format!(", {} cached", count(cached)));
+        if tokens.cached > 0 {
+            line.push_str(&format!(", {} cached", count(tokens.cached)));
         }
-        let all = self.used.iter().map(|used| used.tokens);
+        let all = self.used.iter().filter_map(|used| used.tokens.total);
         let all = all.fold(0, u64::saturating_add);
         let whole = if self.record.reopened {
             "since reopened"
@@ -253,12 +211,19 @@ impl Chat<'_> {
         let (mut all, mut unsaid) = (0u64, 0usize);
         for used in &self.used {
             let (name, what) = (used.title.clone(), "turn");
+            let Tokens {
+                total,
+                input,
+                output,
+                cached,
+            } = used.tokens;
+            let total = total.unwrap_or_default();
             let mut head = match (used.said, used.unsaid) {
-                (0, _) if used.tokens > 0 => format!(
+                (0, _) if total > 0 => format!(
                     "{name}: {} tokens beside its {what}s: {} in, {} out",
-                    count(used.tokens),
-                    count(used.input),
-                    count(used.output)
+                    count(total),
+                    count(input),
+                    count(output)
                 ),
                 (0, 0) => format!("{name}: no {what} has ended yet"),
                 (0, unsaid) => format!(
@@ -267,17 +232,17 @@ impl Chat<'_> {
                 ),
                 (said, _) => format!(
                     "{name}: {} tokens in {}: {} in, {} out",
-                    count(used.tokens),
+                    count(total),
                     some(said, what),
-                    count(used.input),
-                    count(used.output)
+                    count(input),
+                    count(output)
                 ),
             };
-            if used.cached > 0 {
-                head.push_str(&format!(", {} cached", count(used.cached)));
+            if cached > 0 {
+                head.push_str(&format!(", {} cached", count(cached)));
             }
             lines.push((head, false));
-            if used.tokens > 0 && used.unsaid > 0 {
+            if total > 0 && used.unsaid > 0 {
                 let more = some(used.unsaid, what);
                 lines.push((format!("    not counted: {more} that said nothing"), false));
             }
@@ -291,14 +256,10 @@ impl Chat<'_> {
                 let said = ago(now.saturating_sub(plan.heard));
                 lines.push((format!("    plan: {}, said {said}", plan.line(now)), false));
             }
-            all = all.saturating_add(used.tokens);
+            all = all.saturating_add(total);
             unsaid += used.unsaid;
         }
-        if self
-            .used
-            .iter()
-            .any(|used| used.said > 0 || used.tokens > 0)
-        {
+        if all > 0 || self.used.iter().any(|used| used.said > 0) {
             let rest = if unsaid > 0 {
                 ", not counting what was not said"
             } else {

@@ -44,8 +44,6 @@ struct Held {
     turn: Option<usize>,
     /// Whether anything has been told of it but by a request to allow it.
     told: bool,
-    /// Whether it was asked for, and that was refused.
-    refused: bool,
     /// Whether the last answer about it was a no.
     no: bool,
     /// The changes to files last told of it.
@@ -250,7 +248,6 @@ impl Told {
                 call: Arc::new(Call::begun(id)),
                 turn: self.turn,
                 told: false,
-                refused: false,
                 no: false,
                 changes: Vec::new(),
                 open: Vec::new(),
@@ -348,7 +345,6 @@ impl Told {
         let other = |held: &Held| held.call.status.is_over() || again && held.turn != now;
         let (gone, before) = self.gives_way(id, other);
         let held = self.held(id);
-        held.refused = false;
         let call = Arc::make_mut(&mut held.call);
         if let Some(gone) = gone.filter(|gone| gone.turn == now) {
             call.kind = gone.call.kind;
@@ -392,7 +388,6 @@ impl Told {
         if !held.no || !held.open.is_empty() {
             return None;
         }
-        held.refused = true;
         Arc::make_mut(&mut held.call).refuse();
         let (turn, news) = (held.turn, held.news(false));
         Some(self.of(turn, news))
@@ -461,7 +456,8 @@ impl Told {
     /// [`Self::ends`] could not say so.
     pub(crate) fn lets_go(&mut self, goes_on: impl Fn(&Call) -> bool) {
         let over = |held: &mut Held| {
-            let ended = held.call.status.is_over() || held.refused && !held.told;
+            let refused = held.no && held.open.is_empty();
+            let ended = held.call.status.is_over() || refused && !held.told;
             ended && !goes_on(&held.call) && !held.call.output().running
         };
         let gone = self.calls.extract_if(.., over);

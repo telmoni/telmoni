@@ -45,10 +45,6 @@ const LINK: u32 = 0o120_000;
 const UNKEPT: &str = "no snapshot holds what is there now";
 const NOT_WHOLE: &str = "its snapshot is no longer whole";
 
-/// The folder holds more than a snapshot covers.
-#[derive(Debug)]
-pub struct TooLarge;
-
 /// What a snapshot holds of a file: its mode, and the name of its content.
 pub type Held = (u32, String);
 
@@ -109,18 +105,6 @@ pub struct Blobs<'a> {
     store: &'a Store,
     git: Option<(Child, ChildStdin, BufReader<ChildStdout>)>,
 }
-
-impl std::fmt::Display for TooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "the files here are more than {} MiB together",
-            LARGEST >> 20
-        )
-    }
-}
-
-impl std::error::Error for TooLarge {}
 
 impl Change {
     pub fn how(&self) -> How {
@@ -250,7 +234,10 @@ impl Store {
         }
         notes.opens.append(&mut folders.opens);
         if size > LARGEST {
-            return Err(TooLarge.into());
+            bail!(
+                "the files here are more than {} MiB together",
+                LARGEST >> 20
+            );
         }
         if size > SLOW && self.empty() {
             wait();
@@ -617,18 +604,6 @@ impl Store {
         written.is_none() || made.into_iter().chain(written).any(|at| at < since)
     }
 
-    /// What the snapshot `tree` holds of the file `path`: nothing when it
-    /// has no such file, and an error for one of more than `most` bytes.
-    pub fn read(&self, tree: &str, path: &Path, most: u64) -> Result<Option<Vec<u8>>> {
-        let entries = self.entries(tree)?;
-        let Some((_, id)) = entries.get(path) else {
-            return Ok(None);
-        };
-        let mut held = Vec::new();
-        self.blobs().copy(id, most, &mut held)?;
-        Ok(Some(held))
-    }
-
     /// What the store holds, to be read a piece at a time.
     pub fn blobs(&self) -> Blobs<'_> {
         Blobs {
@@ -870,6 +845,14 @@ mod tests {
         }
     }
 
+    /// What a snapshot holds of a file, of no more than `most` bytes.
+    pub(super) fn read(store: &Store, tree: &str, path: &str, most: u64) -> Result<Vec<u8>> {
+        let (_, id) = store.entries(tree)?.remove(Path::new(path)).unwrap();
+        let mut held = Vec::new();
+        store.blobs().copy(&id, most, &mut held)?;
+        Ok(held)
+    }
+
     /// The files a snapshot holds, by path.
     pub(super) fn held(store: &Store, tree: &str) -> Vec<String> {
         let entries = store.entries(tree).unwrap();
@@ -983,10 +966,9 @@ mod tests {
             held(&store, &tree),
             [".gitignore", "a.txt", "dir/deep/f.txt", "new.txt"]
         );
-        let read = |path: &str| store.read(&tree, Path::new(path), 1024).unwrap();
-        assert_eq!(read("a.txt").unwrap(), b"one\ntwo\nthree\n");
-        assert_eq!(read("new.txt").unwrap(), b"new\n");
-        assert_eq!(read("build.log"), None);
+        let read = |path: &str| read(&store, &tree, path, 1024).unwrap();
+        assert_eq!(read("a.txt"), b"one\ntwo\nthree\n");
+        assert_eq!(read("new.txt"), b"new\n");
         // Taken again with nothing changed, it is the same snapshot.
         let kept = listing(&world.work().join(".git"));
         assert_eq!(take(&store), tree);
@@ -1279,7 +1261,6 @@ mod tests {
         large.set_len(LARGEST).unwrap();
         let store = world.store();
         let refused = store.take(&mut || ()).unwrap_err();
-        assert!(refused.is::<TooLarge>(), "{refused:#}");
         assert_eq!(
             format!("{refused:#}"),
             "the files here are more than 256 MiB together"

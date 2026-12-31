@@ -37,7 +37,8 @@ mod unknown;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
@@ -53,7 +54,7 @@ use telmoni::acp::event::{
 };
 use telmoni::acp::{
     Capabilities, CheckError, Choice, Incoming, Offer, Offered, Patience, Process, Protocol, Said,
-    SignIn, ask,
+    SignIn, ask_each,
 };
 use telmoni::chat::{Event, Name, Other, Place, Terminal, run};
 
@@ -228,9 +229,14 @@ fn chat_reporting(
     }
     let (sender, events) = channel();
     let from_agent = sender.clone();
-    let agent = Process::start(&script, &[], &dir, None, move |message: Incoming| {
-        let _ = from_agent.send(Event::Agent(0, message));
-    })
+    let agent = Process::start(
+        Command::new(&script),
+        &dir,
+        None,
+        move |message: Incoming| {
+            let _ = from_agent.send(Event::Agent(0, message));
+        },
+    )
     .unwrap();
     let at_terminal = beside.is_some();
     for event in typed {
@@ -248,9 +254,14 @@ fn chat_reporting(
             anyhow::bail!("no such agent here");
         }
         let starter = starter.clone();
-        Process::start(&dir.join(id), &[], &dir, None, move |message: Incoming| {
-            let _ = starter.send(Event::Agent(slot, message));
-        })
+        Process::start(
+            Command::new(dir.join(id)),
+            &dir,
+            None,
+            move |message: Incoming| {
+                let _ = starter.send(Event::Agent(slot, message));
+            },
+        )
     };
     let seconds = among.seconds.iter();
     let mut agents: Vec<(String, String)> = seconds
@@ -2838,7 +2849,7 @@ fn a_hand_over_tells_no_thought_and_no_plan() {
             of("other", 2, "end")
         ]
     );
-    assert!(record.contains(r#""handOver":"other""#), "{record}");
+    assert!(record.contains(r#""recipient":"other""#), "{record}");
     for output in [drawn, record] {
         assert!(
             output.contains("I answer.") && !output.contains("private"),
@@ -3301,7 +3312,7 @@ fn a_v1_agent_is_told_that_its_plans_and_token_counts_are_read() {
             Step::UntilInputCloses,
         ];
         plant_agent(&script, &steps);
-        let said = ask(&script, &[], &dir, None, Offered::UpTo(offered), PATIENT);
+        let said = ask(&script, &dir, Offered::UpTo(offered), PATIENT);
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(said.unwrap().protocol, Protocol::V1);
     }
@@ -6432,9 +6443,14 @@ fn proves_stopped(holding: impl Fn(&std::path::Path) -> Step) {
     let script = dir.join("agent");
     plant_agent(&script, &steps);
     let (sender, events) = channel();
-    let mut agent = Process::start(&script, &[], &dir, None, move |message: Incoming| {
-        let _ = sender.send(message);
-    })
+    let mut agent = Process::start(
+        Command::new(&script),
+        &dir,
+        None,
+        move |message: Incoming| {
+            let _ = sender.send(message);
+        },
+    )
     .unwrap();
     agent.request("initialize", json!({}));
     agent.request("session/new", json!({}));
@@ -6447,6 +6463,39 @@ fn proves_stopped(holding: impl Fn(&std::path::Path) -> Step) {
     agent.stop();
     let mut rest = Vec::new();
     std::io::Read::read_to_end(&mut reader, &mut rest).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// An agent that closes its output says no more, and one that closes its input
+// hears no more: either is known at once, though the agent still runs. ⚠ It has
+// both from its keeper, which must hold neither itself.
+#[test]
+fn a_keeper_holds_no_pipe_of_its_agent() {
+    let dir = scratch();
+    for closes in [">&-", "<&-"] {
+        let mut agent = Command::new("/bin/sh");
+        agent.args(["-c", &format!("exec {closes}; exec /bin/sleep 60")]);
+        let (sender, events) = channel();
+        let mut agent = Process::start(
+            agent,
+            &dir,
+            Some(Path::new(env!("CARGO_BIN_EXE_telmoni"))),
+            move |message: Incoming| {
+                let _ = sender.send(message);
+            },
+        )
+        .unwrap();
+        let by = Instant::now() + Duration::from_secs(20);
+        let heard = loop {
+            // That nobody can read it is known once it is written.
+            agent.notify("x", json!({}));
+            let heard = events.recv_timeout(Duration::from_millis(20));
+            if heard.is_ok() || Instant::now() > by {
+                break heard.ok();
+            }
+        };
+        assert!(matches!(heard, Some(Incoming::Closed)), "{closes}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -6464,10 +6513,15 @@ fn chat_alone(
     plant_agent(&script, steps);
     let (sender, events) = channel();
     let from_agent = sender.clone();
-    let agent = Process::start(&script, &[], dir, None, move |message: Incoming| {
-        let _ = from_agent.send(Event::Agent(0, message.clone()));
-        heard(&message);
-    })
+    let agent = Process::start(
+        Command::new(&script),
+        dir,
+        None,
+        move |message: Incoming| {
+            let _ = from_agent.send(Event::Agent(0, message.clone()));
+            heard(&message);
+        },
+    )
     .unwrap();
     let acting = |thens: Vec<Then<'static>>| Acting {
         text: Vec::new(),
@@ -8682,6 +8736,35 @@ fn a_number_picks_what_it_stood_for_in_the_list_shown() {
     );
 }
 
+// A list belongs to the agent it was shown of: once the chat has moved on, a
+// number picks from what the one it moved to offers.
+#[test]
+fn a_number_picks_nothing_from_the_list_of_an_agent_left_behind() {
+    let mut first = opening_offering(offering("alpha", &[("alpha", "Alpha"), ("beta", "Beta")]));
+    first.push(Step::UntilInputCloses);
+    let theirs = [("small", "Small"), ("large", "Large")];
+    let mut second = opening_as("Second", offering("small", &theirs));
+    second.extend([
+        expect_all(&[r#""configId":"model""#, r#""value":"large""#]),
+        Step::Send(json!({ "jsonrpc": "2.0", "id": 3,
+            "result": { "configOptions": offering("large", &theirs) } })),
+        Step::UntilInputCloses,
+    ]);
+    let told = telling_among(
+        first,
+        vec![("second", "Second", second)],
+        vec![
+            line("/model"),
+            line("/second"),
+            line("/model 2"),
+            Event::InputClosed,
+        ],
+        vec![],
+    );
+    told.held.unwrap();
+    assert!(told.drawn.ends_with("(model: Large)\n"), "{}", told.drawn);
+}
+
 // A change the agent refuses is said, as is one it answers by keeping the
 // model it had; a model the agent changes by itself is said, and said once
 // when its answer to a change follows its own word of it.
@@ -8967,19 +9050,18 @@ const PATIENT: Patience = Patience {
     sign_in: Duration::from_secs(60),
 };
 
+/// What the one agent at `script` says it can do, asked in `dir`.
+fn ask(script: &Path, dir: &Path, offered: Offered, patience: Patience) -> anyhow::Result<Said> {
+    let agent = (Command::new(script), offered);
+    ask_each([agent], dir, None, patience, &AtomicBool::new(false)).remove(0)
+}
+
 /// Asks a stand-in playing `steps` what it can do, in a folder of its own.
 fn ask_stand_in(steps: &[Step], patience: Patience) -> anyhow::Result<Said> {
     let dir = scratch();
     let script = dir.join("agent");
     plant_agent(&script, steps);
-    let said = ask(
-        &script,
-        &[],
-        &dir,
-        None,
-        Offered::UpTo(Protocol::V2),
-        patience,
-    );
+    let said = ask(&script, &dir, Offered::UpTo(Protocol::V2), patience);
     let _ = std::fs::remove_dir_all(&dir);
     said
 }
@@ -9443,15 +9525,7 @@ fn an_agent_is_asked_only_what_it_says_it_answers() {
             shell("if IFS= read -r line; then echo heard > heard; fi"),
         ],
     );
-    let said = ask(
-        &script,
-        &[],
-        &dir,
-        None,
-        Offered::UpTo(Protocol::V2),
-        PATIENT,
-    )
-    .unwrap();
+    let said = ask(&script, &dir, Offered::UpTo(Protocol::V2), PATIENT).unwrap();
     assert_eq!(
         said,
         Said {
@@ -9508,15 +9582,8 @@ fn an_agent_that_cannot_be_asked_says_why() {
     );
 
     let dir = scratch();
-    let missing = ask(
-        &dir.join("nothing"),
-        &[],
-        &dir,
-        None,
-        Offered::UpTo(Protocol::V2),
-        PATIENT,
-    )
-    .unwrap_err();
+    let missing = dir.join("nothing");
+    let missing = ask(&missing, &dir, Offered::UpTo(Protocol::V2), PATIENT).unwrap_err();
     assert!(missing.to_string().starts_with("starting /"), "{missing}");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9655,11 +9722,6 @@ fn the_chat_moves_to_another_agent_with_what_it_missed() {
                 "files": [], "stopped": "end_turn" }),
         ]
     );
-    assert!(
-        record
-            .iter()
-            .any(|line| line.get("approved") == Some(&json!("other-acp")))
-    );
     // Who goes on where the chat is cut short: the one that sent the message,
     // until the one it went to has answered.
     let stages: Vec<(&str, &str)> = record
@@ -9679,7 +9741,7 @@ fn the_chat_moves_to_another_agent_with_what_it_missed() {
     );
     let hand_overs = record
         .iter()
-        .filter(|line| line.get("handOver").is_some())
+        .filter(|line| line["handoff"]["context"].is_string())
         .count();
     assert_eq!(hand_overs, 2);
 }
@@ -9760,7 +9822,7 @@ fn a_hand_over_refused_or_an_agent_that_fails_leaves_the_chat_where_it_was() {
         "{drawn}"
     );
     assert!(!record.contains(r#""to":"other-acp""#), "{record}");
-    assert!(!record.contains("handOver"), "{record}");
+    assert!(!record.contains(r#""stage":"sending""#), "{record}");
 }
 
 // A line can name another agent's model: the agent is started, the model
@@ -10897,9 +10959,14 @@ fn a_turn_whose_end_cannot_be_shown_is_kept_all_the_same() {
     plant_agent(&script, &steps);
     let (sender, events) = channel();
     let from_agent = sender.clone();
-    let agent = Process::start(&script, &[], &dir, None, move |message: Incoming| {
-        let _ = from_agent.send(Event::Agent(0, message));
-    })
+    let agent = Process::start(
+        Command::new(&script),
+        &dir,
+        None,
+        move |message: Incoming| {
+            let _ = from_agent.send(Event::Agent(0, message));
+        },
+    )
     .unwrap();
     sender.send(line("go")).unwrap();
     let gone = std::cell::Cell::new(false);
@@ -11259,13 +11326,18 @@ fn an_agent_gone_before_it_is_asked_anything_stopped_before_it_began() {
     plant_agent(&script, &[Step::Exit(3)]);
     let (sender, events) = channel();
     let (gone, went) = channel();
-    let agent = Process::start(&script, &[], &dir, None, move |message: Incoming| {
-        let closed = matches!(message, Incoming::Closed);
-        let _ = sender.send(Event::Agent(0, message));
-        if closed {
-            let _ = gone.send(());
-        }
-    })
+    let agent = Process::start(
+        Command::new(&script),
+        &dir,
+        None,
+        move |message: Incoming| {
+            let closed = matches!(message, Incoming::Closed);
+            let _ = sender.send(Event::Agent(0, message));
+            if closed {
+                let _ = gone.send(());
+            }
+        },
+    )
     .unwrap();
     // It has exited, and said so, before the chat writes to it.
     went.recv().unwrap();
@@ -12709,8 +12781,7 @@ fn quit_leaves_a_message_shown_for_a_yes_unsent() {
     let record = lines_of_record(&record);
     let prepared = |line: &serde_json::Value| line["handoff"]["stage"] == "prepared";
     assert!(record.iter().any(prepared), "{record:?}");
-    let moved_on =
-        |line: &serde_json::Value| line.get("stage").is_some() || line.get("approved").is_some();
+    let moved_on = |line: &serde_json::Value| line.get("stage").is_some();
     assert!(!record.iter().any(moved_on), "{record:?}");
 }
 
@@ -12767,6 +12838,48 @@ fn usage_is_what_each_agent_said_and_names_what_none_said() {
          \x20   context: 45.2k of 200.0k tokens, 154.8k left\n\
          \x20   plan: 11% of the seven day limit, resets in 2d 2h, said just now\n\
          In all: 17.2k tokens, not counting what was not said\n"
+    );
+}
+
+// What an agent uses with no turn on, as for one it started that goes on, is
+// counted too. How full the context of that one is says nothing of its own.
+#[test]
+fn a_started_agent_uses_tokens_of_its_agent_and_none_of_its_context() {
+    let its = |said: Step| within("s2", said);
+    let fills = |used: u64| update("usage_update", json!({ "used": used, "size": 100 }));
+    let mut steps = begun(true);
+    steps.extend([
+        fills(10),
+        started(
+            "s2",
+            json!({ "title": "Helper", "state": { "state": "running" } }),
+        ),
+        its(fills(90)),
+        state_beside("idle", json!([{ "type": "subagent", "sessionId": "s2" }])),
+        its(update(
+            "token_usage",
+            json!({ "usage": { "totalTokens": 7, "inputTokens": 5, "outputTokens": 2 } }),
+        )),
+        its(tells_call(
+            true,
+            true,
+            "t9",
+            json!({ "title": "Run", "kind": "execute", "status": "failed",
+                "rawInput": { "command": "make" }, "rawOutput": "no rule" }),
+        )),
+        Step::UntilInputCloses,
+    ]);
+    let cues = vec![("  no rule\n", vec![line("/usage"), Event::InputClosed])];
+    let told = telling(steps, vec![line("go")], cues);
+    told.held.unwrap();
+    assert!(
+        told.drawn.contains(
+            "Fake: 7 tokens beside its turns: 5 in, 2 out\n\
+             \x20   not counted: 1 turn that said nothing\n\
+             \x20   context: 10 of 100 tokens, 90 left\n"
+        ),
+        "{}",
+        told.drawn
     );
 }
 
@@ -12829,9 +12942,14 @@ fn use_in_a_reopened_chat_is_said_to_be_counted_from_there() {
         plant_agent(&dir.join("agent"), &steps);
         let (tx, rx) = channel();
         let from_agent = tx.clone();
-        let agent = Process::start(&dir.join("agent"), &[], &dir, None, move |message| {
-            let _ = from_agent.send(Event::Agent(0, message));
-        })
+        let agent = Process::start(
+            Command::new(dir.join("agent")),
+            &dir,
+            None,
+            move |message| {
+                let _ = from_agent.send(Event::Agent(0, message));
+            },
+        )
         .unwrap();
         for typed in ["/usage", "one", "/usage", "/quit"] {
             tx.send(at_once(line(typed), true)).unwrap();
@@ -13153,9 +13271,14 @@ fn chat_with_modes(
     let work = checkout.work();
     let (sender, events) = channel();
     let from_agent = sender.clone();
-    let agent = Process::start(&script, &[], &work, None, move |message: Incoming| {
-        let _ = from_agent.send(Event::Agent(0, message));
-    })
+    let agent = Process::start(
+        Command::new(&script),
+        &work,
+        None,
+        move |message: Incoming| {
+            let _ = from_agent.send(Event::Agent(0, message));
+        },
+    )
     .unwrap();
     let starter = sender.clone();
     let start = |id: &str, slot: usize| -> anyhow::Result<Process> {
@@ -13164,9 +13287,14 @@ fn chat_with_modes(
         }
         let starter = starter.clone();
         let script = checkout.0.join(id);
-        Process::start(&script, &[], &work, None, move |message: Incoming| {
-            let _ = starter.send(Event::Agent(slot, message));
-        })
+        Process::start(
+            Command::new(&script),
+            &work,
+            None,
+            move |message: Incoming| {
+                let _ = starter.send(Event::Agent(slot, message));
+            },
+        )
     };
     let mut hints = Acting {
         text: Vec::new(),

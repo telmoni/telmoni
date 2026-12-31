@@ -176,25 +176,11 @@ pub(crate) const GLANCE: Duration = Duration::from_millis(50);
 /// Why an agent that went away could not be asked.
 const STOPPED: &str = "the agent stopped before it answered";
 
-/// Starts the agent `command` in `cwd`, asks what it can do, and stops it:
-/// its version, whether it is signed in, and the models and modes a session
-/// there would start with. No session is opened and nothing reaches a model.
-/// It is asked only what it says it answers; the rest stays unknown.
-pub fn ask(
-    command: &Path,
-    args: &[String],
-    cwd: &Path,
-    keeper: Option<&Path>,
-    offered: Offered,
-    patience: Patience,
-) -> Result<Said> {
-    let mut start = Command::new(command);
-    start.args(args);
-    let enough = AtomicBool::new(false);
-    ask_command(start, cwd, keeper, offered, patience, &enough)
-}
-
-fn ask_command(
+/// Runs the agent `start` in `cwd`, asks what it can do, and stops it: its
+/// version, whether it is signed in, and the models and modes a session there
+/// would start with. No session is opened and nothing reaches a model. It is
+/// asked only what it says it answers; the rest stays unknown.
+fn ask(
     start: Command,
     cwd: &Path,
     keeper: Option<&Path>,
@@ -203,7 +189,7 @@ fn ask_command(
     enough: &AtomicBool,
 ) -> Result<Said> {
     let (sender, heard) = channel();
-    let mut agent = Process::start_command(start, cwd, keeper, move |message| {
+    let mut agent = Process::start(start, cwd, keeper, move |message| {
         let _ = sender.send(message);
     })?;
     let said = asked(&mut agent, &heard, cwd, offered, patience, enough);
@@ -225,7 +211,7 @@ pub fn ask_each(
         let asking: Vec<_> = agents
             .into_iter()
             .map(|(command, offered)| {
-                scope.spawn(move || ask_command(command, cwd, keeper, offered, patience, enough))
+                scope.spawn(move || ask(command, cwd, keeper, offered, patience, enough))
             })
             .collect();
         asking

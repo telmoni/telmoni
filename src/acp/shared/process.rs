@@ -52,24 +52,11 @@ impl std::fmt::Debug for Process {
 }
 
 impl Process {
-    /// Starts `command` in `cwd` and hands `sink` each message it sends and
-    /// then [`Incoming::Closed`], from threads that end with it. `keeper` is
-    /// this binary, run as the process that ends the agent and all it
-    /// started, even if this one dies first.
+    /// Runs `start` in `cwd` and hands `sink` each message it sends and then
+    /// [`Incoming::Closed`], from threads that end with it. `keeper` is this
+    /// binary, run as the process that ends the agent and all it started, even
+    /// if this one dies first.
     pub fn start(
-        command: &Path,
-        args: &[String],
-        cwd: &Path,
-        keeper: Option<&Path>,
-        sink: impl Fn(Incoming) + Send + Sync + 'static,
-    ) -> Result<Self> {
-        let mut start = Command::new(command);
-        start.args(args);
-        Self::start_command(start, cwd, keeper, sink)
-    }
-
-    /// Like [`Self::start`], with the environment specified by a registry build.
-    pub fn start_command(
         mut start: Command,
         cwd: &Path,
         keeper: Option<&Path>,

@@ -278,10 +278,8 @@ pub fn delete_workspace(host: Option<Origin>, typed: &str, force: bool) -> Done 
 
 fn key_workspace(host: Option<Origin>) -> Result<(Client, Workspace), Error> {
     let (client, chosen) = signed_in(host)?;
-    let mut workspaces = client.workspaces()?;
-    let id = require_selected(&workspaces, chosen)?.id;
-    workspaces.retain(|workspace| workspace.id == id);
-    Ok((client, workspaces.remove(0)))
+    let workspace = require_selected(&client.workspaces()?, chosen)?.clone();
+    Ok((client, workspace))
 }
 
 pub fn list_keys(host: Option<Origin>) -> Done {

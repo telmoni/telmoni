@@ -640,16 +640,15 @@ impl Call {
     pub(crate) fn give_up(&mut self) {
         self.status = Status::Cancelled;
         self.marks.given_up = true;
+        self.prints_no_more();
+    }
+
+    /// Nothing more is to come of what it prints, though its agent may never
+    /// have said so.
+    pub(crate) fn prints_no_more(&mut self) {
         if let Some(printed) = &mut self.printed {
             printed.running = false;
         }
-    }
-
-    /// Nothing more is to come of what it prints, though it is over and its
-    /// agent never said so: whether that is news.
-    pub(crate) fn prints_no_more(&mut self) -> bool {
-        let running = self.printed.as_mut().filter(|printed| printed.running);
-        running.map(|printed| printed.running = false).is_some()
     }
 
     /// Whether nothing more is to come of it: it is over, and prints no more.

@@ -103,7 +103,7 @@ impl Chat<'_> {
         if self.review_ready(self.seat(slot)?) {
             return Ok(true);
         }
-        if !self.may_end_its(screen, slot, &MESSAGE)? || self.seat(slot).is_err() {
+        if !self.may_end_its(screen, slot)? || self.seat(slot).is_err() {
             return Ok(false);
         }
         self.require_mode(screen, slot)
@@ -157,14 +157,7 @@ impl Chat<'_> {
                 (self.itself(self.current)?, rest)
             }
         };
-        if !self.begins_review(screen, &target)? {
-            return Ok(None);
-        }
-        let turn = self.go(screen, &target, message, None)?;
-        if turn.is_some() {
-            self.may_have_asked();
-        }
-        Ok(turn)
+        self.go_review(screen, &target, (message, None), true)
     }
 
     /// The agent in `slot`, as a line that names it would.
@@ -241,9 +234,7 @@ impl Chat<'_> {
         };
         // A resumed session may already have work running. Drain its updates
         // before the check, then resolve the slot again in case of /stop.
-        if !self.alone(screen, Some(slot), &MESSAGE)?
-            || !self.may_end_its(screen, slot, &MESSAGE)?
-        {
+        if !self.alone(screen, Some(slot), &MESSAGE)? || !self.may_end_its(screen, slot)? {
             self.strays(self.called(target), false);
             return Ok(false);
         }

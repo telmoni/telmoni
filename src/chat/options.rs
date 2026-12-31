@@ -58,14 +58,6 @@ pub(super) enum Wanted {
     },
 }
 
-/// The models, or the modes, listed of the agent in `slot`. ⚠ A number picks
-/// from the list the person saw, whatever the agent has said since.
-pub(super) struct Listed {
-    slot: usize,
-    modes: bool,
-    ids: Vec<String>,
-}
-
 impl Chat<'_> {
     /// Whether the agent in `slot` says it is on `model`, its id or what a
     /// line calls it, asked to change to it where it is on another. ⚠ What it
@@ -127,25 +119,14 @@ impl Chat<'_> {
         }
     }
 
-    /// Keeps the choices of `offer`, the working agent's models or `modes`,
-    /// as listed: a number then picks from them.
-    fn numbers(&mut self, modes: bool, ids: Vec<String>) {
-        self.listed.retain(|listed| listed.modes != modes);
-        self.listed.push(Listed {
-            slot: self.current,
-            modes,
-            ids,
-        });
-    }
-
     /// The choice the number `pick` picks: from the list last shown of the
-    /// working agent's models or `modes`, else from `offer`.
+    /// working agent's models or `modes`, else from `offer`. ⚠ The person picks
+    /// from the list they saw, whatever the agent has said since.
     fn numbered(&self, pick: &str, modes: bool, offer: &Offer) -> Option<String> {
         let at = pick.parse::<usize>().ok()?.checked_sub(1)?;
-        let shown = |listed: &&Listed| listed.modes == modes && listed.slot == self.current;
-        match self.listed.iter().find(shown) {
-            Some(listed) => listed.ids.get(at).cloned(),
-            None => Some(offer.choices.get(at)?.id.clone()),
+        match self.listed.get(&modes) {
+            Some((slot, ids)) if *slot == self.current => ids.get(at).cloned(),
+            _ => Some(offer.choices.get(at)?.id.clone()),
         }
     }
 
@@ -170,7 +151,7 @@ impl Chat<'_> {
         let offer = seat.models.as_ref().map(|(_, offer)| offer);
         let ids =
             offer.map_or_default(|offer| offer.choices.iter().map(|one| one.id.clone()).collect());
-        self.numbers(false, ids);
+        self.listed.insert(false, (self.current, ids));
         // Shown at once: the others take a moment to ask.
         screen.listed(&lines)?;
         if !self.ask_others(screen)? {
@@ -379,7 +360,7 @@ impl Chat<'_> {
         }
         lines.push(("/mode <number> changes the mode.".to_owned(), false));
         let ids = offer.choices.iter().map(|one| one.id.clone()).collect();
-        self.numbers(true, ids);
+        self.listed.insert(true, (self.current, ids));
         screen.listed(&lines)
     }
 

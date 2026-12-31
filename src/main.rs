@@ -62,9 +62,6 @@ enum Command {
     /// Starts an agent, and ends all it started once the chat is over
     #[command(name = keeper::KEEP_COMMAND, hide = true)]
     Keep {
-        /// The agent's process, once it has been started
-        #[arg(long)]
-        started: Option<u32>,
         #[arg(last = true)]
         agent: Vec<OsString>,
     },
@@ -154,8 +151,8 @@ fn main() -> ExitCode {
     let Cli { host, command } = Cli::parse();
     let host = || server_named(host);
     let done = match command {
-        Command::Keep { started, agent } => {
-            keeper::keep(settings::this_program().as_deref(), &agent, started);
+        Command::Keep { agent } => {
+            keeper::keep(&agent);
             Ok(())
         }
         Command::Chat { agent, screen } => local(commands::chat::execute(agent.as_ref(), screen)),

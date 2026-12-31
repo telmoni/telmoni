@@ -76,8 +76,8 @@ impl Record {
     /// its agent by now is not.
     pub(super) fn to_open(&self, id: &str) -> Option<&Kept> {
         let kept = self.sessions.of(id)?;
-        let hidden = self.has_hidden(id, |at| kept.standing.has(at));
-        (!hidden).then_some(kept)
+        let hidden = |at: usize| kept.standing.has(at) && self.hides(at + 1, id);
+        (!(0..self.entries.len()).any(hidden)).then_some(kept)
     }
 }
 

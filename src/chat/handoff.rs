@@ -84,9 +84,7 @@ pub(super) struct Change {
     id: u64,
     retry_of: Option<u64>,
     sender: String,
-    sender_session: String,
     recipient: String,
-    recipient_session: String,
     model: Option<String>,
     context: Option<String>,
     /// Whether that is as the person changed it.
@@ -162,11 +160,6 @@ impl Change {
             self.stage,
             Stage::Sending | Stage::Prepared | Stage::Approved
         )
-    }
-
-    /// The entries of the record that are its message.
-    pub(super) fn attempts(&self) -> &[usize] {
-        &self.attempts
     }
 
     /// Whether its message was sent, and nothing says what became of it.
@@ -500,7 +493,7 @@ impl Chat<'_> {
         &mut self,
         screen: &mut Screen<'_, '_>,
         asked: Asked,
-        line: &Line,
+        line: Line,
     ) -> Result<Option<Turn>> {
         let Asked::Send(recipient, delivery) = asked else {
             return Ok(None);
@@ -512,10 +505,6 @@ impl Chat<'_> {
         if !retry && self.record.mark(Stage::Declined).is_err() {
             screen.aside("(that it was not sent could not be saved for recovery)")?;
         }
-        let line = Line {
-            text: line.text.clone(),
-            at: line.at,
-        };
         if let Some(turn) = self.take(screen, line)? {
             return Ok(Some(turn));
         }
@@ -668,8 +657,6 @@ impl Chat<'_> {
                 return Ok(None);
             }
         }
-        self.record
-            .write(&json!({ "approved": self.seat(slot)?.id }));
         // ⚠ Who a line behind this one was for before is past, also on a retry:
         // the chat is with this agent now.
         self.astray = None;
@@ -711,9 +698,7 @@ impl Chat<'_> {
             id: last.as_ref().map_or(1, |last| last.id.saturating_add(1)),
             retry_of: again.map(|previous| previous.id),
             sender: from.id.clone(),
-            sender_session: from.session.id().to_string(),
             recipient: to.id.clone(),
-            recipient_session: to.session.id().to_string(),
             model: delivery.model.clone(),
             context: delivery.hand_over.clone(),
             edited: delivery.changed,
@@ -778,13 +763,13 @@ impl Chat<'_> {
         let seat = slot.and_then(|slot| self.seat(slot).ok());
         let seen = seat.map_or_else(Seen::default, |seat| seat.standing.seen.clone());
         let name = target.name.clone();
-        let missed = self.hand_over_to(id, &seen, change.attempts(), change.unknown());
+        let missed = self.hand_over_to(id, &seen, &change.attempts, change.unknown());
         let (hand_over, context_through) = self.before(id, seat, missed, &change.message);
         let mut delivery = Delivery {
             hand_over,
             context_through,
             held_back: self.held_back(id, &seen),
-            again: change.attempts().last().copied(),
+            again: change.attempts.last().copied(),
             edited: None,
             changed: false,
             question: String::new(),

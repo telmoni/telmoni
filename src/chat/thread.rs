@@ -14,7 +14,7 @@ use super::notes::{
 };
 use super::record::{Entry, Record, Told};
 use super::screen::{Screen, lines, plain};
-use crate::text::printable;
+use crate::text::{cut_to, printable};
 
 /// The most messages listed at once, and how much of each.
 const LISTED: usize = 20;
@@ -153,13 +153,6 @@ impl Record {
         line
     }
 
-    /// Whether `knows`, of a session, is true of a message that its agent `id`
-    /// is not to have.
-    pub(super) fn has_hidden(&self, id: &str, knows: impl Fn(usize) -> bool) -> bool {
-        let mut known = (0..self.entries.len()).filter(|&at| knows(at));
-        known.any(|at| self.hides(at + 1, id))
-    }
-
     /// The number of the last thing said: none before there is one.
     fn last_said(&self) -> Option<usize> {
         let said = |entry: &Entry| !matches!(entry, Entry::Told(_));
@@ -208,18 +201,16 @@ impl Chat<'_> {
     /// one that `rest` gives the number of.
     pub(super) fn thread(&self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
         let all = &self.record.entries;
-        let rest = rest.trim();
         if let Some(number) = message(rest) {
             let Some(entry) = number.checked_sub(1).and_then(|at| all.get(at)) else {
                 return self.no_message(screen, number);
             };
-            let (heading, text) = match entry {
-                Entry::Developer { to, text } => (format!("#{number}, you to {to}:"), text),
-                Entry::Agent { by, text, .. } => (format!("#{number}, {by}:"), text),
-                Entry::Told(told) => (format!("#{number}:"), &told.line),
+            let heading = match entry {
+                Entry::Told(_) => format!("#{number}:"),
+                said => format!("#{number}, {}:", said.who()),
             };
             // ⚠ As it was said: what the chat says of it comes after, apart.
-            screen.shown(&heading, text)?;
+            screen.shown(&heading, entry.text())?;
             let changed = self.changed_by(number);
             if !changed.is_empty() {
                 let named: Vec<String> = changed.iter().take(LISTED).map(Changed::told).collect();
@@ -692,11 +683,7 @@ impl Chat<'_> {
         let text = match (note.is_message(), note.from) {
             (true, Some(from)) => {
                 let said = self.record.entries.get(from.saturating_sub(1));
-                let said = match said {
-                    Some(Entry::Developer { text, .. } | Entry::Agent { text, .. }) => text,
-                    Some(Entry::Told(told)) => &told.line,
-                    None => "",
-                };
+                let said = said.map_or("", Entry::text);
                 let gone: Vec<String> = self.gone_of(from).collect();
                 let gone = match gone.is_empty() {
                     true => String::new(),
@@ -727,7 +714,6 @@ impl Chat<'_> {
 
     /// Pins what `rest` says: a message by its number, else that itself.
     pub(super) fn pin(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
-        let rest = rest.trim();
         if rest.is_empty() {
             return screen.aside(
                 "(/pin <number> has every agent told that message whole, and /pin TEXT an \
@@ -762,7 +748,6 @@ impl Chat<'_> {
     /// Takes off the pin that `rest` names: by its message's number, or by its
     /// own among the notes.
     pub(super) fn unpin(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
-        let rest = rest.trim();
         let Some(number) = message(rest) else {
             return screen.aside(
                 "(/unpin <number> takes off the pin of that message, or the pinned instruction \
@@ -934,10 +919,7 @@ fn glimpse(text: &str) -> String {
     let text = lines(text);
     let mut full = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let first = full.next().unwrap_or("(nothing)");
-    let mut shown: String = first.chars().take(GLIMPSE).collect();
-    if first.chars().nth(GLIMPSE).is_some() {
-        shown.push('…');
-    }
+    let shown = cut_to(first, GLIMPSE, "…");
     match full.count() {
         0 => shown,
         more => format!("{shown} (and {})", some(more, "more line")),

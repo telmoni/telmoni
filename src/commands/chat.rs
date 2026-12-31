@@ -7,7 +7,6 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io::{BufRead as _, IsTerminal as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -20,7 +19,7 @@ use telmoni::chat::{
     EDITED, Event, Other, Place, Stopped, Terminal, WRITTEN_AS, erase, finish, from_person, now,
     record_rows, run, unshare,
 };
-use telmoni::text::printable;
+use telmoni::text::{cut_to, printable};
 
 use super::agent::{asked, command_line};
 use super::tell;
@@ -322,11 +321,7 @@ impl Held {
                 if held.first.is_empty() {
                     let text = field(line, "text").unwrap_or_default();
                     let text = printable(text.lines().next().unwrap_or_default());
-                    let mut shown: String = text.chars().take(60).collect();
-                    if text.chars().nth(60).is_some() {
-                        shown.push('…');
-                    }
-                    held.first = shown;
+                    held.first = cut_to(&text, 60, "…");
                 }
             } else if let Some(by) = field(line, "by")
                 && line.get("working").is_none()
@@ -425,7 +420,7 @@ fn hold(
         // for that in the middle of a chat. One that is only asked what it
         // can do is not told so, or it leaves out how to sign in with one.
         command.env("NO_BROWSER", "1");
-        Process::start_command(command, cwd, binary, move |message| {
+        Process::start(command, cwd, binary, move |message| {
             // The chat has ended when nothing receives.
             let _ = sender.send(Event::Agent(slot, message));
         })
@@ -550,19 +545,14 @@ const COLUMNS: usize = 80;
 const RESIZED: Duration = Duration::from_millis(200);
 
 /// How many columns the terminal typed at has, as it was `last` found or as
-/// it is now. `stty` is asked: the system's own call is `unsafe` here.
+/// it is now.
 fn columns(last: &Cell<Option<(Instant, usize)>>) -> usize {
     if let Some((at, columns)) = last.get()
         && at.elapsed() < RESIZED
     {
         return columns;
     }
-    let mut size = Command::new("/bin/stty");
-    size.arg("size").stdin(Stdio::inherit());
-    let said = size.output().map_or_default(|said| said.stdout);
-    let said = String::from_utf8_lossy(&said);
-    let columns = said.split_whitespace().nth(1);
-    let columns = columns.and_then(|columns| columns.parse().ok());
+    let columns = interactive::size().map(|(columns, _)| columns);
     let columns = columns.filter(|&columns| columns > 0).unwrap_or(COLUMNS);
     last.set(Some((Instant::now(), columns)));
     columns

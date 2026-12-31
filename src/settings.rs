@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use telmoni::acp::{Offered, Protocol};
 use telmoni::agents::{ByHand, Roots};
@@ -25,11 +25,7 @@ pub struct Settings {
     pub agent_commands: Vec<ByHand>,
     /// The one version of ACP that an agent uses, by its id, for those where
     /// the person set one.
-    #[serde(
-        default,
-        deserialize_with = "protocols",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub agent_protocols: BTreeMap<String, Protocol>,
     /// The provider's read-only ACP mode id for each agent the person trusts to review.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -37,25 +33,6 @@ pub struct Settings {
     /// What an earlier or later version keeps here, left as it is.
     #[serde(flatten)]
     rest: serde_json::Map<String, serde_json::Value>,
-}
-
-/// Reads [`Settings::agent_protocols`]. ⚠ A person who writes there may use the
-/// word by which the command takes one out.
-fn protocols<'de, D: Deserializer<'de>>(held: D) -> Result<BTreeMap<String, Protocol>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    enum Set {
-        Auto,
-        V1,
-        V2,
-    }
-    let set = BTreeMap::<String, Set>::deserialize(held)?;
-    let set = set.into_iter().filter_map(|(id, set)| match set {
-        Set::Auto => None,
-        Set::V1 => Some((id, Protocol::V1)),
-        Set::V2 => Some((id, Protocol::V2)),
-    });
-    Ok(set.collect())
 }
 
 impl Settings {
@@ -242,19 +219,5 @@ mod tests {
         assert_eq!((mode(&scratch), mode(&directory)), (0o700, 0o700));
         assert_eq!(load(&directory).unwrap().agents, ["fake"]);
         fs::remove_dir_all(scratch).unwrap();
-    }
-
-    /// A version set by hand may be `auto`, and one that there is not is named.
-    #[test]
-    fn a_version_set_by_hand_is_read_as_the_command_has_it() {
-        let read = |set: &str| {
-            let held = format!(r#"{{"agent_protocols":{{"a":"v1","b":"{set}"}}}}"#);
-            serde_json::from_str::<Settings>(&held).map(|read| read.agent_protocols)
-        };
-        let v1 = ("a".to_owned(), Protocol::V1);
-        assert_eq!(read("auto").unwrap(), BTreeMap::from([v1.clone()]));
-        let v2 = ("b".to_owned(), Protocol::V2);
-        assert_eq!(read("v2").unwrap(), BTreeMap::from([v1, v2]));
-        assert!(read("v3").unwrap_err().to_string().contains("`v3`"));
     }
 }

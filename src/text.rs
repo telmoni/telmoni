@@ -132,6 +132,17 @@ fn after(at: usize, c: char) -> usize {
     }
 }
 
+/// At most `limit` characters of `text`, and then `more`, where that is not all
+/// of it.
+#[must_use]
+pub fn cut_to(text: &str, limit: usize, more: &str) -> String {
+    let mut kept: String = text.chars().take(limit).collect();
+    if text.chars().nth(limit).is_some() {
+        kept.push_str(more);
+    }
+    kept
+}
+
 /// `word` as one word of a shell's.
 pub fn quoted(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "@%+=:,./_-".contains(c);
@@ -143,7 +154,7 @@ pub fn quoted(word: &str) -> String {
 
 /// Whether `c` would not be seen where it stands, or would act on the
 /// terminal.
-fn unseen(c: char) -> bool {
+pub(crate) fn unseen(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{061c}'

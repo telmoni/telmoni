@@ -30,30 +30,10 @@ pub struct SignIn {
 }
 
 impl Saved {
-    /// Keep the spelling already on disk, including uncompressed IPv6 addresses.
-    fn stored_origin(&self, origin: Origin) -> Origin {
-        let Some(endpoint) = origin.ipv6_endpoint() else {
-            return origin;
-        };
-        if self.servers.contains_key(origin.as_str()) {
-            return origin;
-        }
-        let mut matches = self
-            .servers
-            .keys()
-            .filter_map(|key| key.parse::<Origin>().ok())
-            .filter(|saved| saved.ipv6_endpoint() == Some(endpoint));
-        // Older files can have different accounts under different spellings.
-        match (matches.next(), matches.next()) {
-            (Some(saved), None) => saved,
-            _ => origin,
-        }
-    }
-
     /// `host`'s sign-in, or the current server's.
     pub fn find(&self, host: Option<Origin>) -> Result<(Origin, &SignIn), Error> {
         let origin = match (host, &self.current) {
-            (Some(host), _) => self.stored_origin(host),
+            (Some(host), _) => host,
             (None, Some(current)) => current
                 .parse()
                 .map_err(|_| Error::Other("the saved sign-ins name no valid server".into()))?,
@@ -74,7 +54,6 @@ impl Saved {
     /// A selection belongs to this person on this server. Older saved
     /// sessions have no person ID, so a fresh sign-in starts at the default.
     pub fn sign_in(&mut self, origin: &Origin, person: Uuid, token: String) -> Option<String> {
-        let origin = self.stored_origin(origin.clone());
         self.current = Some(origin.to_string());
         let old = self.servers.remove(origin.as_str());
         let workspace = old
@@ -253,39 +232,6 @@ mod tests {
         assert!(matches!(saved.find(None), Err(Error::SignedOut(_))));
         assert!(matches!(saved.find(Some(own)), Err(Error::SignedOut(_))));
         assert_eq!(saved.find(Some(hosted)).unwrap().1.token, "hosted");
-    }
-
-    #[test]
-    fn equivalent_ipv6_spellings_share_one_sign_in() {
-        let mut saved = Saved::default();
-        let short = origin("[::1]:3000");
-        let long = origin("[0:0:0:0:0:0:0:1]:3000");
-        let person = Uuid::now_v7();
-        saved.sign_in(&long, person, "first".into());
-        assert_eq!(saved.find(Some(short.clone())).unwrap().1.token, "first");
-        assert!(saved.find(Some(origin("[::1]:3001"))).is_err());
-        assert!(saved.find(Some(origin("https://[::1]:3000"))).is_err());
-        assert_eq!(
-            saved.sign_in(&short, person, "second".into()).as_deref(),
-            Some("first")
-        );
-        let (server, _) = saved.find(Some(long)).unwrap();
-        saved.sign_out(&server, "second");
-        assert!(saved.servers.is_empty());
-        assert!(saved.current.is_none());
-    }
-
-    #[test]
-    fn existing_ipv6_sign_ins_for_different_accounts_need_an_exact_match() {
-        let saved: Saved = serde_json::from_str(
-            r#"{"servers":{
-            "http://[::1]":{"token":"one"},
-            "http://[0:0:0:0:0:0:0:1]":{"token":"two"}
-        }}"#,
-        )
-        .unwrap();
-        assert_eq!(saved.find(Some(origin("[::1]"))).unwrap().1.token, "one");
-        assert!(saved.find(Some(origin("[0::1]"))).is_err());
     }
 
     #[test]

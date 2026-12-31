@@ -13,7 +13,7 @@ use std::time::Duration;
 use anyhow::Result;
 
 use super::call::on_one_line;
-use super::folder::Wait;
+use super::folder::{MESSAGE, Wait};
 use super::names::{Command, command};
 use super::screen::Screen;
 use super::seats::Seat;
@@ -310,7 +310,7 @@ impl Chat<'_> {
             ))?;
         }
         if news {
-            screen.comes_to_go_on(&title, &named)?;
+            screen.beside_turn(&format!("({})", still_has(&title, &named)))?;
         }
         Ok(())
     }
@@ -367,12 +367,8 @@ impl Chat<'_> {
     }
 
     /// A provider mode change cannot cover work started before the change.
-    pub(super) fn may_end_its(
-        &mut self,
-        screen: &mut Screen<'_, '_>,
-        slot: usize,
-        wait: &Wait,
-    ) -> Result<bool> {
+    pub(super) fn may_end_its(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+        let wait = &MESSAGE;
         let mut said = Vec::new();
         loop {
             self.hear_deferred(screen, true)?;

@@ -1792,7 +1792,7 @@ fn a_handoff_recovers_its_last_confirmed_agent() {
         let opening = serde_json::json!({"started":1,"cwd":sandbox.work()});
         let prepared = serde_json::json!({"working":"opencode","handoff":{
             "id":1,"stage":"prepared","sender":"opencode","recipient":"other",
-            "sender_session":"a","recipient_session":"b","message":"review","context":"saved context"
+            "message":"review","context":"saved context"
         }});
         let mark = serde_json::json!({"change":1,"working":working,"stage":stage});
         std::fs::write(
@@ -1832,7 +1832,7 @@ fn a_handoff_recovers_its_last_confirmed_agent() {
     let opening = serde_json::json!({"started":2,"cwd":sandbox.work()});
     let prepared = serde_json::json!({"working":"other","handoff":{
         "id":1,"stage":"prepared","sender":"other","recipient":"opencode",
-        "sender_session":"c","recipient_session":"d","message":"review"
+        "message":"review"
     }});
     let sending = serde_json::json!({"change":1,"working":"other","stage":"sending"});
     std::fs::write(

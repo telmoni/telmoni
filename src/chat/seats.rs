@@ -476,7 +476,11 @@ impl Chat<'_> {
             // By its id: it may have been named otherwise.
             let seat = self.seat(slot)?;
             let model = target.model.as_ref().and(seat.model()).map(str::to_owned);
-            return self.send(screen, message, model.as_deref(), moved, again, None);
+            let turn = self.send(screen, message, model.as_deref(), moved, again, None)?;
+            if turn.is_some() {
+                self.may_have_asked();
+            }
+            return Ok(turn);
         }
         if moved {
             let now = self.working();
@@ -590,11 +594,7 @@ impl Chat<'_> {
             Ok((seat, began)) => {
                 let (slot, title) = (seat.slot, seat.title.clone());
                 self.seats.push(seat);
-                let said = match began {
-                    Began::Again => Some(format!("({title} goes on in the session it had here)")),
-                    ref other => not_again(&title, other),
-                };
-                if let Some(line) = said {
+                if let Some(line) = how_begun(&title, &began) {
                     screen.aside(&line)?;
                 }
                 Ok(Some(slot))
@@ -637,11 +637,8 @@ impl Chat<'_> {
             }
         }
         *self.seat_mut(slot)? = seat;
-        screen.aside(&match began {
-            Began::Again => format!("({title} goes on in the session it had here)"),
-            other => not_again(&title, &other)
-                .unwrap_or_else(|| format!("({title} starts afresh: {CATCHES_UP})")),
-        })?;
+        let afresh = || format!("({title} starts afresh: {CATCHES_UP})");
+        screen.aside(&how_begun(&title, &began).unwrap_or_else(afresh))?;
         let its = self.seat(new)?.model().map(str::to_owned);
         if let Some(model) = model.as_ref().filter(|model| its.as_ref() != Some(model)) {
             self.on_model(screen, new, model)?;
@@ -894,11 +891,12 @@ impl Chat<'_> {
     }
 }
 
-/// What a person is told where the agent `title` has a new session, as the one
-/// it had could not be opened, for `why`.
-pub(super) fn not_again(title: &str, began: &Began) -> Option<String> {
+/// What a person is told of how the session of the agent `title` began, where
+/// it had one here before.
+pub(super) fn how_begun(title: &str, began: &Began) -> Option<String> {
     match began {
-        Began::New | Began::Again => None,
+        Began::New => None,
+        Began::Again => Some(format!("({title} goes on in the session it had here)")),
         Began::Instead(why) => Some(format!(
             "({title} could not open the session it had here: {why}. It has a new one)"
         )),

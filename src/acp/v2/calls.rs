@@ -59,17 +59,10 @@ impl Terminal {
 
 /// How many of the last of `bytes` begin a character that ends past them.
 fn unfinished(bytes: &[u8]) -> usize {
-    for (from, byte) in (1..=3).zip(bytes.iter().rev()) {
-        let long = match byte {
-            0x80..=0xbf => continue,
-            0xc2..=0xdf => 2,
-            0xe0..=0xef => 3,
-            0xf0..=0xf4 => 4,
-            _ => 1,
-        };
-        return if from < long { from } else { 0 };
-    }
-    0
+    let last = bytes.utf8_chunks().last();
+    let last = last.map_or_default(|last| last.invalid());
+    let begun = std::str::from_utf8(last).is_err_and(|why| why.error_len().is_none());
+    if begun { last.len() } else { 0 }
 }
 
 /// What the ones of `terminals` that `call` shows have printed, and whether

@@ -64,7 +64,7 @@ pub struct Me {
     pub display_name: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Workspace {
     pub id: Uuid,
     pub name: String,

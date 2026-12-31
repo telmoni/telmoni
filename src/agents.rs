@@ -55,7 +55,7 @@ pub struct Agent {
 }
 
 impl Agent {
-    /// Prepare the command for [`crate::acp::Process::start_command`] or [`crate::acp::ask_each`].
+    /// Prepare the command for [`crate::acp::Process::start`] or [`crate::acp::ask_each`].
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.command);
         command.args(&self.args).envs(&self.env);

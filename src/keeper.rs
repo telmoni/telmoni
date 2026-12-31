@@ -162,22 +162,22 @@ pub use unix::keep;
 fn end_group(_group: u32) {}
 
 #[cfg(not(unix))]
-pub fn keep(_binary: Option<&Path>, _agent: &[OsString], _started: Option<u32>) {}
+pub fn keep(_agent: &[OsString]) {}
 
 #[cfg(unix)]
 mod unix {
     use std::collections::HashSet;
+    use std::fs::File;
     use std::io::{Read, Write};
     use std::os::fd::{AsFd, OwnedFd};
     use std::os::unix::net::UnixStream;
-    use std::os::unix::process::CommandExt as _;
     use std::sync::mpsc::channel;
     use std::time::Instant;
 
     use nix::errno::Errno;
     use nix::sys::signal::{SigSet, SigmaskHow, Signal, kill};
     use nix::sys::wait::wait;
-    use nix::unistd::{Pid, setsid};
+    use nix::unistd::{Pid, dup2_stdin, dup2_stdout, setsid};
 
     use super::*;
 
@@ -254,20 +254,15 @@ mod unix {
         }
     }
 
-    /// Runs as a keeper from `binary`: starts `agent`, a program and its
-    /// arguments, on this process's own input and output, and says how that
-    /// went on the line it was given as its error output. Then it gives up
-    /// all but that line by becoming itself again, for the agent it has
-    /// `started`, and stays until that ends or the line closes.
-    pub fn keep(binary: Option<&Path>, agent: &[OsString], started: Option<u32>) {
+    /// Runs as a keeper: starts `agent`, a program and its arguments, on this
+    /// process's own input and output, and says how that went on the line it
+    /// was given as its error output. Then it gives up all but that line, and
+    /// stays until the agent ends or the line closes.
+    pub fn keep(agent: &[OsString]) {
         let Ok(line) = std::io::stderr().as_fd().try_clone_to_owned() else {
             return;
         };
         let mut line = UnixStream::from(line);
-        if let Some(started) = started {
-            stay(line, started);
-            return;
-        }
         // Out of the terminal's reach: its Ctrl-C and its closing are for the
         // chat, and nothing an agent runs can write to it or read from it.
         let _ = setsid();
@@ -296,15 +291,10 @@ mod unix {
         let Ok(started) = started else {
             return;
         };
-        // ⚠ The agent's pipes are the agent's alone: each must close as it
-        // does. The same process goes on, so the agent is still its child.
-        if let (Some(binary), Ok(line)) = (binary, line.try_clone()) {
-            let _ = Command::new(binary)
-                .args([KEEP_COMMAND, "--started", &started.id().to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::from(OwnedFd::from(line)))
-                .exec();
+        // ⚠ The agent's pipes are the agent's alone: each must close as it does.
+        if let Ok(null) = File::options().read(true).write(true).open("/dev/null") {
+            let _ = dup2_stdin(&null);
+            let _ = dup2_stdout(&null);
         }
         stay(line, started.id());
     }

@@ -208,15 +208,11 @@ impl Chat<'_> {
             self.pending = Some(pending);
             return Ok(None);
         }
-        let turn = if review {
-            self.go_review(screen, &target, (&message, Some(entry)), true)?
+        if review {
+            self.go_review(screen, &target, (&message, Some(entry)), true)
         } else {
-            self.go_to(screen, target, &message, line.at.is_some(), Some(entry))?
-        };
-        if turn.is_some() {
-            self.may_have_asked();
+            self.go_to(screen, target, &message, line.at.is_some(), Some(entry))
         }
-        Ok(turn)
     }
 }
 

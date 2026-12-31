@@ -1,6 +1,7 @@
 //! What an agent asks to be allowed, and the person's answer to it.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Result;
@@ -13,7 +14,7 @@ use super::screen::Screen;
 use super::turn::Turn;
 use super::{Chat, Event};
 use crate::acp::event::{
-    Danger, Ending, OptionKind, Permission, PermissionEnded, PermissionOption, Source,
+    Call, Danger, Ending, OptionKind, Permission, PermissionEnded, PermissionOption, Source,
 };
 use crate::acp::{AgentEvent, Process, text};
 
@@ -67,11 +68,6 @@ impl Ask {
         ask
     }
 
-    /// Whose it is.
-    pub(super) fn source(&self) -> &Source {
-        &self.source
-    }
-
     /// Whether it is the request `id` of `source`.
     pub(super) fn is(&self, source: &Source, id: &Value) -> bool {
         self.source.session == source.session && self.request.id == *id
@@ -82,14 +78,11 @@ impl Ask {
     /// any of that is another than it was: whoever was told of it is to be
     /// told again.
     pub(super) fn weigh(&mut self, cwd: &Path) -> bool {
-        let call = &self.request.call;
-        let replaces = call.replaces(cwd);
-        let danger = danger::of(call, cwd);
-        let options = offered(&self.offers, danger.is_some());
         let request = &mut self.request;
-        let other =
-            replaces != request.replaces || danger != request.danger || options != request.options;
-        (request.replaces, request.danger, request.options) = (replaces, danger, options);
+        let (replaces, danger) = (request.call.replaces(cwd), danger::of(&request.call, cwd));
+        let other = replaces != request.replaces || danger != request.danger;
+        request.options = offered(&self.offers, danger.is_some());
+        (request.replaces, request.danger) = (replaces, danger);
         other
     }
 
@@ -97,15 +90,10 @@ impl Ask {
     /// it showed: where that is another, it is shown again, and an answer to
     /// what it was is none.
     pub(super) fn hear(&mut self, now: &Permission, cwd: &Path) {
-        let held = &self.request;
-        let described = now.call.described("", false) != held.call.described("", false);
-        self.offers.clone_from(&now.options);
-        self.request = Permission {
-            options: held.options.clone(),
-            danger: held.danger.clone(),
-            replaces: held.replaces.clone(),
-            ..now.clone()
-        };
+        // Only its call can be another by now: what else it has came as it was asked.
+        let described = |call: &Call| call.described("", false);
+        let described = described(&now.call) != described(&self.request.call);
+        self.request.call = Arc::clone(&now.call);
         let other = self.weigh(cwd) || described;
         if self.shown.is_some() && other {
             self.earlier = self.earlier.or(self.shown.take());
@@ -233,7 +221,7 @@ impl Chat<'_> {
         self.revision += 1;
         ask.request.revision = self.revision;
         self.report(
-            ask.source(),
+            &ask.source,
             &AgentEvent::PermissionRequest(ask.request.clone()),
         );
     }
@@ -306,17 +294,6 @@ impl Chat<'_> {
         Ok(())
     }
 
-    /// Takes `line` as the answer to the request shown, or says why it is
-    /// none. ⚠ Never to one not yet shown: the chat shows the next that waits.
-    pub(super) fn answer_ask(
-        &mut self,
-        screen: &mut Screen<'_, '_>,
-        turn: &mut Turn,
-        line: &str,
-    ) -> Result<()> {
-        self.choose(screen, turn, 0, line)
-    }
-
     pub(super) fn answer_by_id(
         &mut self,
         screen: &mut Screen<'_, '_>,
@@ -334,7 +311,10 @@ impl Chat<'_> {
         self.choose(screen, turn, at, &answer.text)
     }
 
-    fn choose(
+    /// Takes `line` as the answer to the one `at` that place of what `turn`
+    /// asks, or says why it is none. ⚠ Never to one not yet shown: the chat
+    /// shows the first, and then the next that waits.
+    pub(super) fn choose(
         &mut self,
         screen: &mut Screen<'_, '_>,
         turn: &mut Turn,

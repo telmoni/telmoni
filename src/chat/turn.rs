@@ -2,13 +2,14 @@
 //! kept of it.
 
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use serde_json::{Value, json};
 
-use super::files::{Edit, all_saved, saved};
+use super::files::{Account, Edit, all_saved, saved};
 use super::handoff::{Delivery, Stage};
 use super::message::Messages;
 use super::names::stops;
@@ -139,21 +140,18 @@ impl Turn {
         }
     }
 
-    /// The files its agent said it changed, but for those of which `made`,
-    /// told whether the call that said so is done and still does, says that it
-    /// did not; and those it was about that were `renamed`.
-    fn files(
-        &self,
-        made: impl Fn(&str, bool) -> bool,
-        renamed: impl Fn(&str) -> bool,
-    ) -> Vec<String> {
+    /// The files in `cwd` its agent said it changed, but for those that the
+    /// `account` of what changed says it did not; and those its calls were about
+    /// that were renamed.
+    fn files(&self, account: Option<&Account>, cwd: &Path) -> Vec<String> {
         let mut files: Vec<String> = Vec::new();
         for call in &self.calls {
+            let done = call.done && call.stands;
+            let made = |name: &&String| account.map_or(done, |all| all.made(cwd, name, done));
+            let renamed = |name: &&String| account.is_some_and(|all| all.renamed_from(cwd, name));
             let edited = call.said.last().into_iter().flatten();
-            let edited = edited.map(|edit| &edit.path);
-            let edited = edited.filter(|name| made(name, call.done && call.stands));
-            let from = call.about.iter().filter(|name| renamed(name));
-            for name in edited.chain(from) {
+            let edited = edited.map(|edit| &edit.path).filter(made);
+            for name in edited.chain(call.about.iter().filter(renamed)) {
                 if !files.contains(name) {
                     files.push(name.clone());
                 }
@@ -336,10 +334,6 @@ impl Chat<'_> {
         let sent = hand_over.into_iter().chain([delivery.message.as_str()]);
         let block = |text: &str| json!({ "type": "text", "text": text });
         let prompt: Vec<Value> = sent.map(block).collect();
-        if let Some(hand_over) = hand_over {
-            self.record
-                .write(&json!({ "handOver": id, "text": hand_over }));
-        }
         let index = self.record.entries.len();
         // ⚠ Whoever sends has just looked at the files: the turn's changes
         // are counted from that snapshot.
@@ -469,6 +463,9 @@ impl Chat<'_> {
     ) -> Result<Option<Turn>> {
         let Some(work) = &mut turn.work else {
             let ended = result.and_then(|answer| {
+                // ⚠ The published protocol has no such field. A draft had it, and
+                // agents still send it to a client that did not ask for what took
+                // its place.
                 turn.in_all = Tokens::read(&answer["usage"]);
                 // ⚠ The protocol has an agent say how a turn ended: without
                 // that nothing says it took the message.
@@ -628,7 +625,7 @@ impl Chat<'_> {
         let after = closed.and(after)?;
         if let Some(review) = review {
             let title = self.seat(slot)?.title.clone();
-            self.reviewed(screen, &title, review.before, after.as_deref())?;
+            self.reviewed(screen, &title, &review, after.as_deref())?;
         }
         self.missed(screen)?;
         self.tell_kept(screen, &kept)?;
@@ -803,16 +800,7 @@ impl Chat<'_> {
         let calls = turn.calls.iter();
         let edits = calls.map(|call| (call.said.as_slice(), call.about.as_slice()));
         let account = self.files.accounted(edits, after);
-        let files = turn.files(
-            |name, done| match &account {
-                Some(account) => account.made(&self.files.cwd, name, done),
-                None => done,
-            },
-            |name| {
-                let account = account.as_ref();
-                account.is_some_and(|account| account.renamed_from(&self.files.cwd, name))
-            },
-        );
+        let files = turn.files(account.as_ref(), &self.files.cwd);
         let edited = account.as_ref().map(|account| -> Vec<Value> {
             let edited = account.edited.iter();
             edited.map(|path| saved(path)).collect()

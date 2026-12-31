@@ -908,8 +908,6 @@ fn all_that_goes_before_a_message_is_shown_and_can_be_changed() {
     let rows = lines_of_record(&came.record);
     let of = |key: &str| rows.iter().find_map(|row| row.get(key).cloned()).unwrap();
     assert_eq!(of("handoff")["context"], json!(before));
-    let went = rows.iter().find(|row| row.get("handOver").is_some());
-    assert_eq!(went.unwrap()["text"], json!(before));
 
     // Taken out, none of it goes.
     let checkout = Checkout::new();

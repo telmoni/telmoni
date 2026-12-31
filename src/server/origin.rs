@@ -1,6 +1,10 @@
 //! A server's address: a scheme, a host and a port, and nothing else.
 
-use std::{fmt, net::IpAddr, str::FromStr};
+use std::{
+    fmt,
+    net::{IpAddr, Ipv6Addr},
+    str::FromStr,
+};
 
 use ureq::http::Uri;
 
@@ -16,13 +20,6 @@ impl Origin {
 
     pub fn as_str(&self) -> &str {
         &self.0
-    }
-
-    /// Compare IPv6 literals by address while keeping the scheme and port.
-    pub fn ipv6_endpoint(&self) -> Option<(&str, std::net::Ipv6Addr, &str)> {
-        let (scheme, rest) = self.0.split_once("://[")?;
-        let (ip, port) = rest.split_once(']')?;
-        Some((scheme, ip.parse().ok()?, port))
     }
 
     /// Plain HTTP, which [`Origin::from_str`] takes only for this computer.
@@ -60,7 +57,7 @@ impl FromStr for Origin {
         // Parsed with a scheme and path, so a bare name is always a host.
         let uri: Uri = format!("https://{rest}/").parse().map_err(|_| INVALID)?;
         let authority = uri.authority().ok_or(INVALID)?;
-        let host = authority.host().to_ascii_lowercase();
+        let mut host = authority.host().to_ascii_lowercase();
         // Read here: `port_u16` takes a port out of range for none.
         let port = match &authority.as_str()[authority.host().len()..] {
             "" => None,
@@ -78,10 +75,9 @@ impl FromStr for Origin {
             }
         };
         if let Some(ip) = host.strip_prefix('[') {
-            ip.strip_suffix(']')
-                .ok_or(INVALID)?
-                .parse::<std::net::Ipv6Addr>()
-                .map_err(|_| INVALID)?;
+            let ip = ip.strip_suffix(']').ok_or(INVALID)?;
+            // One address can be written in many ways.
+            host = format!("[{}]", ip.parse::<Ipv6Addr>().map_err(|_| INVALID)?);
         } else if host.is_empty() || host.starts_with('.') || host.contains("..") {
             return Err(INVALID);
         }
@@ -130,6 +126,8 @@ mod tests {
             ("localhost:3000", "http://localhost:3000"),
             ("http://127.0.0.1:80", "http://127.0.0.1"),
             ("[::1]:3001", "http://[::1]:3001"),
+            ("[0:0:0:0:0:0:0:1]:3001", "http://[::1]:3001"),
+            ("[2001:DB8::0:7]", "https://[2001:db8::7]"),
             ("https://localhost", "https://localhost"),
         ] {
             let parsed: Origin = typed.parse().unwrap();

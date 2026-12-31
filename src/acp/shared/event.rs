@@ -290,12 +290,6 @@ impl OptionKind {
         }
     }
 
-    /// Whether it is a yes. ⚠ One this program does not know never is.
-    #[must_use]
-    pub fn allows(&self) -> bool {
-        matches!(self, Self::AllowOnce | Self::AllowAlways)
-    }
-
     /// Whether it is a no. ⚠ One this program does not know is none either:
     /// what becomes of the call is for its agent to say.
     #[must_use]
@@ -652,17 +646,17 @@ mod tests {
     }
 
     #[test]
-    fn only_a_known_yes_is_one() {
-        for (said, allows) in [
-            ("allow_once", true),
-            ("allow_always", true),
-            ("reject_once", false),
-            ("reject_always", false),
-            ("allow", false),
-            ("_allow_for_this_folder", false),
+    fn only_a_known_no_is_one() {
+        for (said, refuses) in [
+            ("allow_once", false),
+            ("allow_always", false),
+            ("reject_once", true),
+            ("reject_always", true),
+            ("reject", false),
+            ("_reject_for_this_folder", false),
             ("", false),
         ] {
-            assert_eq!(OptionKind::read(said).allows(), allows, "{said}");
+            assert_eq!(OptionKind::read(said).refuses(), refuses, "{said}");
         }
     }
 }

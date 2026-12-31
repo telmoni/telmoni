@@ -18,7 +18,7 @@ use super::seats::{Seat, Seen};
 use super::shorten::shortened;
 use crate::snapshots::How;
 use crate::snapshots::git::uncommitted;
-use crate::text::printable;
+use crate::text::{cut_to, printable};
 
 /// The most lines of one list a hand-over holds.
 const BRIEFED: usize = 50;
@@ -340,7 +340,7 @@ impl Chat<'_> {
             let said = self.bare_note(note, id, whole);
             let how = match by {
                 Some(by) => self.done_by(note, *by),
-                None => done(note).to_owned(),
+                None => note.done().to_owned(),
             };
             text.push_str(&format!("- {} [{how}]\n", said.trim_end()));
         }
@@ -414,7 +414,7 @@ impl Chat<'_> {
     /// How `note` came to be done, or answered: by the message `by`, or as
     /// the developer marked it there.
     pub(super) fn done_by(&self, note: &Note, by: usize) -> String {
-        let done = done(note);
+        let done = note.done();
         match self.record.entries.get(by.wrapping_sub(1)) {
             Some(Entry::Told(_)) => format!("marked {done} in #{by}"),
             _ => format!("{done} by {}", self.came_from(by)),
@@ -654,12 +654,11 @@ impl Chat<'_> {
         lines(&text)
     }
 
-    /// Shows what the agent `rest` names would be sent if the chat moved to
+    /// Shows what the agent called `name` would be sent if the chat moved to
     /// it now.
-    pub(super) fn brief(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+    pub(super) fn brief(&mut self, screen: &mut Screen<'_, '_>, name: &str) -> Result<()> {
         // What changed in the files outside a turn is part of what is sent.
         self.look(screen)?;
-        let name = rest.trim();
         let (slot, id, called) = if name.is_empty() {
             (Some(self.current), String::new(), String::new())
         } else {
@@ -691,17 +690,7 @@ impl Chat<'_> {
     }
 }
 
-/// At most `limit` characters of `text`, and then `more`, where that is not all
-/// of it.
-pub(super) fn cut_to(text: &str, limit: usize, more: &str) -> String {
-    let mut kept: String = text.chars().take(limit).collect();
-    if text.chars().nth(limit).is_some() {
-        kept.push_str(more);
-    }
-    kept
-}
-
-/// The same for an agent. ⚠ Where all of it is, the end of a hand-over says:
+/// [`cut_to`] for an agent. ⚠ Where all of it is, the end of a hand-over says:
 /// the chat's record is nothing it is told of.
 fn cut(text: &str, limit: usize) -> String {
     cut_to(text, limit, " […cut]")
@@ -827,14 +816,6 @@ pub(super) fn no_longer_stands(note: &Note, by: Option<&Note>, again: bool) -> S
     match again {
         false => format!("(⚠ Its {one} {id} no longer stands{how}.)"),
         true => format!("(⚠ It says {one} {id} again, which no longer stands{how}.)"),
-    }
-}
-
-/// What has become of `note` where it is over.
-fn done(note: &Note) -> &'static str {
-    match note.about {
-        About::Question => "answered",
-        _ => "done",
     }
 }
 

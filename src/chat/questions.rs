@@ -199,7 +199,7 @@ impl Chat<'_> {
                 Meant::Neither => return Ok(()),
                 Meant::Answer => {
                     match turn.as_mut() {
-                        Some(turn) => self.answer_ask(screen, turn, &line.text)?,
+                        Some(turn) => self.choose(screen, turn, 0, &line.text)?,
                         None => *turn = self.take(screen, line)?,
                     }
                     return Ok(());
@@ -349,7 +349,7 @@ impl Chat<'_> {
         &mut self,
         screen: &mut Screen<'_, '_>,
         pending: Pending,
-        line: &Line,
+        line: Line,
     ) -> Result<Option<Turn>> {
         if self.edits(&pending.asked, &line.text) {
             self.edit(screen, pending.asked)?;
@@ -359,9 +359,10 @@ impl Chat<'_> {
             return self.shown_anew(screen, pending.asked, line);
         }
         if matches!(pending.asked, Asked::Instead(..)) {
-            return self.goes_on_with(screen, pending, line);
+            return self.goes_on_with(screen, pending, &line);
         }
-        let Some(yes) = screen.confirmation(&line.text)? else {
+        let Some(yes) = yes_or_no(&line.text) else {
+            screen.aside("(answer yes or no)")?;
             self.pending = Some(pending);
             return Ok(None);
         };

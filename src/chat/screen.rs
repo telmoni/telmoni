@@ -15,14 +15,14 @@ use super::danger;
 use super::diff::{diff, undrawn};
 use super::message::{Messages, News};
 use super::names::Name;
-use super::questions::{Line, Meant, TOO_SOON, answers, yes_or_no};
+use super::questions::{Line, Meant, TOO_SOON, answers};
 use super::{Interactive, Terminal};
 use crate::acp::event::{
     Call, Content, FileChange, Kind, Message, Output, Permission, Source, Started, Status, Stop,
     ToolCall,
 };
 use crate::acp::{AUTH_REQUIRED, Goes, RpcError, TO_SIGN_IN};
-use crate::text::{QUOTED, exact, folded, printable};
+use crate::text::{QUOTED, exact, folded, printable, unseen};
 
 /// How a line is drawn where the terminal takes colour.
 #[derive(Clone, Copy)]
@@ -212,14 +212,6 @@ impl<'a, 'b> Screen<'a, 'b> {
         }
         self.aside(TOO_SOON)?;
         Ok(Meant::Neither)
-    }
-
-    /// The yes or no `line` gives; none when it gives neither, which is said.
-    pub(super) fn confirmation(&mut self, line: &str) -> Result<Option<bool>> {
-        match yes_or_no(line) {
-            None => self.aside("(answer yes or no)").map(|()| None),
-            said => Ok(said),
-        }
     }
 
     /// Whether a person at a terminal is shown this.
@@ -474,8 +466,7 @@ impl<'a, 'b> Screen<'a, 'b> {
         if !now && (tool.over || !done) {
             return Ok(());
         }
-        let command = call.runs().then(|| call.command()).flatten();
-        let heading = tool.heading(call, command.as_deref(), done, now);
+        let heading = tool.heading(call, done, now);
         // What it said only as it asked is drawn once that is done.
         let (mut drawn, mut above) = tool.undrawn(call.tells());
         let mut unasked = None;
@@ -529,8 +520,7 @@ impl<'a, 'b> Screen<'a, 'b> {
         if let Some(tool) = self.tools.get_mut(&(whose(source), call.id.clone())) {
             tool.warned = true;
         }
-        let command = call.runs().then(|| call.command()).flatten();
-        let heading = Tool::default().heading(call, command.as_deref(), true, true);
+        let heading = Tool::default().heading(call, true, true);
         self.note(&format!(
             "(⚠ {by} {how}, and nothing says that it ended: it can {can})\n{}",
             heading.unwrap_or_default()
@@ -574,21 +564,6 @@ impl<'a, 'b> Screen<'a, 'b> {
         };
         self.turns_to(Some(source));
         self.draw_tool(&lines, Vec::new())
-    }
-
-    /// Says what the agent called `by` has going on beside its turns, `named`.
-    fn goes_on(&mut self, by: &str, named: &[String]) -> Result<()> {
-        if named.is_empty() {
-            return Ok(());
-        }
-        self.note(&format!("({})", still_has(by, named)))
-    }
-
-    /// Says the same where no turn of that agent's has ended by it: not in
-    /// the middle of what another says.
-    pub(super) fn comes_to_go_on(&mut self, by: &str, named: &[String]) -> Result<()> {
-        let line = self.own(&format!("({})", still_has(by, named)));
-        self.draw_beside_turn(&[line])
     }
 
     /// Puts `request` of the agent called `by` to the person, as whoever is
@@ -674,8 +649,7 @@ impl<'a, 'b> Screen<'a, 'b> {
                 (tool.over, tool.beside) = (false, true);
                 // One that was done with as its turn ended is named anew.
                 if tool.heading.is_none() {
-                    let command = call.runs().then(|| call.command()).flatten();
-                    tool.heading(call, command.as_deref(), true, false);
+                    tool.heading(call, true, false);
                 }
                 going.push(key);
             }
@@ -726,7 +700,10 @@ impl<'a, 'b> Screen<'a, 'b> {
         self.watches(&source.agent, goes_on, by)?;
         self.tools.retain(|_, tool| !tool.over);
         self.ended(result, keeps_refused, by)?;
-        self.goes_on(by, named)
+        if named.is_empty() {
+            return Ok(());
+        }
+        self.note(&format!("({})", still_has(by, named)))
     }
 
     /// Says how a turn of the agent called `by` ended, as [`Self::end_turn`]
@@ -784,9 +761,8 @@ pub(super) fn question(request: &Permission, by: &str) -> String {
 /// as the incremental line renderer. A read tool's result stays private.
 pub(super) fn tool_row(call: &Call, by: &str, cwd: &Path) -> String {
     let mut tool = Tool::default();
-    let command = call.runs().then(|| call.command()).flatten();
     let done = call.is_done();
-    let heading = tool.heading(call, command.as_deref(), done, true);
+    let heading = tool.heading(call, done, true);
     let state = if call.output().running {
         "running"
     } else {
@@ -870,18 +846,13 @@ struct Tool {
 }
 
 impl Tool {
-    /// The line to name `call` by, which runs `command` or none and is `done`
-    /// or not, where that is known by now and is yet to be drawn. One that
-    /// ends when its turn is over by now is named again.
-    fn heading(
-        &mut self,
-        call: &Call,
-        command: Option<&str>,
-        done: bool,
-        now: bool,
-    ) -> Option<String> {
+    /// The line to name `call` by, which is `done` or not, where that is known
+    /// by now and is yet to be drawn. One that ends when its turn is over by
+    /// now is named again.
+    fn heading(&mut self, call: &Call, done: bool, now: bool) -> Option<String> {
+        let command = call.runs().then(|| call.command()).flatten();
         let begun = call.has_begun();
-        let named = match command {
+        let named = match &command {
             Some(command) => Some(format!("$ {}", under("  ", command))),
             // A command not yet named: wait for the update that names it,
             // unless what has begun by now runs on some other input.
@@ -947,17 +918,10 @@ fn under_heading(heading: &str, text: &str) -> Vec<(String, bool)> {
     std::iter::once(plain(heading)).chain(quoted).collect()
 }
 
-/// `text` made printable a line at a time, its newlines and tabs kept.
+/// `text` made printable, its newlines and tabs kept.
 pub(crate) fn lines(text: &str) -> String {
-    text.split('\n')
-        .map(|line| {
-            line.split('\t')
-                .map(printable)
-                .collect::<Vec<_>>()
-                .join("\t")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let kept = |c: &char| matches!(c, '\n' | '\t') || !unseen(*c);
+    text.chars().filter(kept).collect()
 }
 
 #[cfg(test)]

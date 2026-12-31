@@ -10,12 +10,12 @@ use serde_json::{Value, json};
 use super::Chat;
 use super::call::on_one_line;
 use super::diff::diff;
-use super::files::{Last, Step, all_saved, inside, unseen};
+use super::files::{Begun, Last, Step, all_saved, inside, unseen};
 use super::record::{Entry, Told, asked, with};
 use super::screen::Screen;
 use crate::acp::event::FileChange;
-use crate::snapshots::{Change, How, Notes, Store};
-use crate::text::printable;
+use crate::snapshots::{Change, Held, How, Notes, Store};
+use crate::text::{cut_to, printable};
 
 /// The most of a file that is read to show how it changed, in bytes.
 const SHOWN: u64 = 1 << 20;
@@ -97,7 +97,7 @@ impl Chat<'_> {
             let older = changes.as_ref().map(|all| self.files.older(&begun, all));
             let row = with(row, "older", older.and_then(|older| all_saved(&older)));
             let row = with(row, "asked", self.record.asked_in(begun.turn));
-            let changed = self.listed(changes, (&before, &now));
+            let changed = self.listed(changes, self.files.notes_on(&before), &now);
             let name = begun.name(&by);
             let line = format!("{name} {how}; since it began, by it or outside it: ");
             self.tell(screen, line, changed, row)?;
@@ -111,7 +111,7 @@ impl Chat<'_> {
             self.files.last = Last::Quiet(now.clone());
             return Ok(Some(now));
         }
-        let changed = self.listed(self.since(seen, &now), (seen, &now));
+        let changed = self.listed(self.since(seen, &now), self.files.notes_on(seen), &now);
         let line = match &self.files.last {
             Last::Blind(_) => {
                 "Files here changed in an agent's turn or outside one, with no snapshot of them \
@@ -124,19 +124,19 @@ impl Chat<'_> {
         Ok(Some(now))
     }
 
-    /// Says what the files tell of the review by `title` that just ended, the
-    /// snapshots `before` and `after` it, each none where it was not taken: that
-    /// some changed, and which of them nothing says the source of. ⚠ Its own
+    /// Says what the files tell of the `review` by `title` that just ended, by
+    /// the snapshots before and `after` it, each none where it was not taken:
+    /// that some changed, and which of them nothing says the source of. ⚠ Its own
     /// agent is told those too, whose findings may be of what they held before.
     pub(super) fn reviewed(
         &mut self,
         screen: &mut Screen<'_, '_>,
         title: &str,
-        before: Option<String>,
+        review: &Begun,
         after: Option<&str>,
     ) -> Result<()> {
         // That it began unseen was said before it was sent.
-        let Some(before) = before else {
+        let Some(before) = &review.before else {
             return Ok(());
         };
         let Some(after) = after else {
@@ -161,14 +161,16 @@ impl Chat<'_> {
         screen.note(&format!(
             "(⚠ {how}. Check the findings against the current files.)"
         ))?;
-        let mut changes = self.since(&before, after);
+        let mut changes = self.since(before, after);
         if let Some(changes) = &mut changes {
             changes.retain(|change| !edited.contains(&change.path));
             if changes.is_empty() {
                 return Ok(());
             }
         }
-        let changed = self.listed(changes, (&before, after));
+        // ⚠ Its end has put its own notes in the place of the last there were.
+        let noted = self.files.notes(review.notes.as_ref());
+        let changed = self.listed(changes, noted, after);
         let row = json!({ "snapshot": after });
         let row = with(row, "notes", self.files.noted(Some(after)));
         let line = "Files changed during review, source unknown: ".to_owned();
@@ -220,11 +222,11 @@ impl Chat<'_> {
             .unwrap_or_else(|| printable(id))
     }
 
-    /// The files that differ from the snapshot `from` to `now`, the one just
-    /// taken, by the `changes` between them, in a line.
-    fn listed(&self, changes: Option<Vec<Change>>, (from, now): (&str, &str)) -> Names {
+    /// The files that differ from an earlier snapshot, `before` being the notes on
+    /// that, to `now`, the one just taken, by the `changes` between them, in a
+    /// line.
+    fn listed(&self, changes: Option<Vec<Change>>, before: Option<Notes>, now: &str) -> Names {
         let read = changes.and_then(|changes| {
-            let before = self.files.notes_on(from);
             let unsure = self.unsure(before, None, now, &changes)?;
             Some(named(&changes, &unsure))
         });
@@ -330,7 +332,6 @@ impl Chat<'_> {
     /// Shows what the last turn changed in the files, and what has changed
     /// since; or how, for the file `rest` names.
     pub(super) fn changes(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
-        self.recover(screen)?;
         let Some(now) = self.look(screen)? else {
             return self.no_snapshot(screen);
         };
@@ -496,7 +497,7 @@ impl Chat<'_> {
                 continue;
             };
             let unsure = self.unsure(noted.0, noted.1, now, &changes);
-            let drawn = drawn(store, change, (from, to), &unsure.unwrap_or_default());
+            let drawn = drawn(store, change, &unsure.unwrap_or_default());
             lines.push((heading, false));
             lines.extend(drawn.into_iter().map(|line| (line, false)));
         }
@@ -545,11 +546,7 @@ pub(super) fn unread(screen: &mut Screen<'_, '_>, why: &anyhow::Error) -> Result
 /// What the person asked, in a line short enough to name a turn by.
 pub(super) fn quoted(asked: &str) -> String {
     let line = printable(asked.lines().next().unwrap_or_default());
-    let mut shown: String = line.chars().take(60).collect();
-    if line.chars().nth(60).is_some() {
-        shown.push('…');
-    }
-    format!("\"{shown}\"")
+    format!("\"{}\"", cut_to(&line, 60, "…"))
 }
 
 /// `count` of `what`, in words.
@@ -719,14 +716,17 @@ fn unchanged(
     })
 }
 
-/// How the file of `change` differs between the snapshots `from` and `to`,
-/// as lines; or why nothing says that it does, where that is `unsure`.
-fn drawn(store: &Store, change: &Change, (from, to): (&str, &str), unsure: &Unsure) -> Vec<String> {
-    let path = &change.path;
-    let name = shown(path);
-    let side = |tree: &str| -> Result<String> {
-        let held = store.read(tree, path, SHOWN)?.unwrap_or_default();
-        Ok(String::from_utf8_lossy(&held).into_owned())
+/// How the file of `change` differs between the two snapshots that is of, as
+/// lines; or why nothing says that it does, where that is `unsure`.
+fn drawn(store: &Store, change: &Change, unsure: &Unsure) -> Vec<String> {
+    let name = shown(&change.path);
+    let mut blobs = store.blobs();
+    let mut side = |held: &Option<Held>| -> Result<String> {
+        let mut text = Vec::new();
+        if let Some((_, id)) = held {
+            blobs.copy(id, SHOWN, &mut text)?;
+        }
+        Ok(String::from_utf8_lossy(&text).into_owned())
     };
     let why = unsure.why(change);
     let sides = if let Some(why) = why {
@@ -734,7 +734,7 @@ fn drawn(store: &Store, change: &Change, (from, to): (&str, &str), unsure: &Unsu
     } else if change.lines.is_none() && !change.mode_alone() {
         Err(anyhow!("it is not text"))
     } else {
-        side(from).and_then(|old| Ok((old, side(to)?)))
+        side(&change.was).and_then(|old| Ok((old, side(&change.is)?)))
     };
     let mut drawn = match sides {
         Ok((old, new)) => diff(

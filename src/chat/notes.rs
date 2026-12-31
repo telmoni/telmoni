@@ -160,12 +160,16 @@ impl Note {
     /// message in which it does.
     pub(super) fn claim(&self) -> Option<(usize, String)> {
         let (number, by) = self.claimed.as_ref()?;
-        let what = match self.about {
+        let claim = format!("{}, says {} in #{number}", self.done(), as_name(by));
+        Some((*number, claim))
+    }
+
+    /// What has become of it where it is over.
+    pub(super) fn done(&self) -> &'static str {
+        match self.about {
             About::Question => "answered",
             _ => "done",
-        };
-        let claim = format!("{what}, says {} in #{number}", as_name(by));
-        Some((*number, claim))
+        }
     }
 
     pub(super) fn stands(&self) -> bool {
@@ -225,7 +229,6 @@ pub(super) enum Asks<'l> {
 
 impl<'l> Asks<'l> {
     pub(super) fn read(line: &'l str) -> Self {
-        let line = line.trim();
         if line.is_empty() {
             return Self::List;
         }

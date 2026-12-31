@@ -75,7 +75,7 @@ pub(super) fn write(path: &Path, text: &str) -> std::io::Result<()> {
 impl Chat<'_> {
     /// Where the agent `id` reads this chat, whether that is there yet or not.
     pub(super) fn copy_of(&self, id: &str) -> Option<PathBuf> {
-        copy_in(self.place.shared.as_deref()?, id, &self.thread)
+        copy_in(self.place.shared.as_deref()?, id, self.place.thread)
     }
 
     /// Writes the copy the agent `id` reads, as the chat is now. ⚠ Where it

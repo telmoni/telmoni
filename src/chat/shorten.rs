@@ -1,6 +1,8 @@
 //! A long message in short, for an agent that missed many: how it begins and
 //! ends, and what in it reads as settled, corrected, ruled out or left open.
 
+use crate::text::cut_to;
+
 /// The most lines of one message that are kept, and of a list or a block that
 /// one of them leads to; and the most of one line.
 const KEPT: usize = 16;
@@ -80,11 +82,7 @@ fn weight(line: &str) -> usize {
 
 /// `line`, no longer than one is kept.
 fn cut(line: &str) -> String {
-    let mut kept: String = line.chars().take(LINE).collect();
-    if line.chars().nth(LINE).is_some() {
-        kept.push('…');
-    }
-    kept
+    cut_to(line, LINE, "…")
 }
 
 /// `said` in short, and how many of its lines that leaves out: none where it

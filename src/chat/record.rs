@@ -10,18 +10,18 @@ use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::brief::cut_to;
 use super::files::{Files, read_path, read_paths};
 use super::handoff::Change;
 use super::notes::{Found, Notes};
 use super::review::heeds;
 use super::screen::{Screen, lines};
-use super::seats::not_again;
+use super::seats::how_begun;
 use super::sessions::{Began, Sessions};
 use super::thread::Hidden;
 use super::{Chat, changes};
 use crate::acp::text;
 use crate::snapshots::How;
+use crate::text::cut_to;
 
 /// What is said of a record whose last line has no end.
 const CUT_SHORT: &str = "(⚠ the last line of this chat's record was cut short as the chat ended: \
@@ -111,6 +111,7 @@ pub(super) struct Told {
 
 /// The chat as it happened, for catching agents up and reopening it. ⚠ It
 /// holds what the person typed: private to them, and never sent anywhere.
+#[derive(Default)]
 pub(super) struct Record {
     /// What a record reopened says of the files, until the chat takes it.
     pub(super) files: Files,
@@ -141,19 +142,8 @@ impl Record {
     /// held; why it is kept in memory alone, when it cannot be written.
     pub(super) fn open(path: Option<&Path>, cwd: &Path) -> (Self, Option<String>) {
         let mut record = Self {
-            files: Files::default(),
-            entries: Vec::new(),
-            notes: Notes::default(),
-            hidden: Hidden::default(),
-            sessions: Sessions::default(),
-            reviewers: BTreeSet::new(),
-            reopened: false,
-            wrong: Vec::new(),
-            change: None,
             recording: path.is_some(),
-            file: None,
-            path: None,
-            unwritten: None,
+            ..Self::default()
         };
         let Some(path) = path else {
             return (record, None);
@@ -387,7 +377,7 @@ impl Chat<'_> {
                 "({title} goes on in the session it had here{rest})"
             ));
         }
-        if let Some(why) = not_again(&seat.title, began) {
+        if let Some(why) = how_begun(&seat.title, began) {
             screen.note(&why)?;
         }
         // There is nothing it is to know where all of that is kept from it.

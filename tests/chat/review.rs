@@ -126,6 +126,26 @@ fn a_message_that_asks_another_agent_for_a_review_is_asked_about() {
     }
 }
 
+// ⚠ Where nothing has to be shown first, a no sends the message at once: a yes
+// right behind it, for the question there often is, is no message.
+#[test]
+fn a_yes_behind_the_no_to_a_review_question_is_no_message() {
+    let checkout = Checkout::new();
+    let came = with_other(
+        &checkout,
+        vec![vec![chunk("FOUND ONE")], vec![chunk("FOUND TWO")]],
+        vec![
+            typing("> ", "@other Review the plan."),
+            then("yes or no? ", || vec![line("no"), line("yes")]),
+            ends(),
+        ],
+    );
+    came.held.unwrap();
+    assert_eq!(came.sent, [["Review the plan."]], "{}", came.hints);
+    let told = "(not sent: \"yes\". Nothing was asked)";
+    assert!(came.hints.contains(told), "{}", came.hints);
+}
+
 // ⚠ The agent at work can stop while the person is asked how another is to review:
 // that one has the chat all the same, as they answer.
 #[test]
@@ -605,6 +625,26 @@ fn files_that_change_during_a_review_are_said_and_not_the_reviewers() {
     assert!(!came.hints.contains("(this turn changed"), "{}", came.hints);
     assert!(came.sent[1][0].contains("Files changed during review, source unknown"));
     assert_eq!(checkout.read("a.txt").as_deref(), Some("two\n"));
+}
+
+// ⚠ A file that no snapshot could hold when the review began may have been there all
+// along: that it is seen since is not told as a file that was added.
+#[test]
+fn a_file_that_came_into_sight_during_a_review_is_not_said_to_be_added() {
+    use std::os::unix::fs::PermissionsExt;
+    let checkout = Checkout::new();
+    checkout.write("locked/a.txt", "one\n");
+    let locked = checkout.work().join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0)).unwrap();
+    let opens = shell("/bin/chmod 755 locked; echo new >b.txt");
+    let came = with_other(
+        &checkout,
+        vec![vec![opens, chunk("FOUND ONE")]],
+        in_turn(&["/reviewer @other look at it", "yes"]),
+    );
+    came.held.unwrap();
+    let told = "source unknown: added b.txt, 1 file that no snapshot covered before)\n";
+    assert!(came.drawn.contains(told), "{}", came.drawn);
 }
 
 /// Holds a chat in which Fake changes a.txt, and b.txt comes from nobody known

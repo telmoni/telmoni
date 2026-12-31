@@ -241,20 +241,16 @@ impl Files {
         self.step(turn).is_some_and(|step| step.back.contains(path))
     }
 
-    /// What putting back as `plan` says is to do to each of its files.
-    fn planned(&self, plan: &Plan) -> Result<Vec<Back>> {
-        let (Some(store), Some(sides)) =
-            (&self.store, self.step(plan.turn).and_then(Step::changed))
-        else {
-            bail!("no snapshot holds it");
-        };
+    /// What putting back as `plan` says is to do to each of its files: none
+    /// where the snapshots cannot say it of all of them.
+    fn planned(&self, plan: &Plan) -> Option<Vec<Back>> {
+        let (before, after) = self.step(plan.turn)?.changed()?;
+        let changes = self.store.as_ref()?.changes(before, after).ok()?;
         let wanted: BTreeSet<&Path> = plan.backs.iter().map(|back| back.path.as_path()).collect();
-        let changes = store.changes(sides.0, sides.1)?;
-        Ok(changes
-            .into_iter()
-            .filter(|change| wanted.contains(change.path.as_path()))
-            .map(|change| back(change, plan.redo))
-            .collect())
+        let changes = changes.into_iter();
+        let its = changes.filter(|change| wanted.contains(change.path.as_path()));
+        let backs: Vec<Back> = its.map(|change| back(change, plan.redo)).collect();
+        (backs.len() == plan.backs.len()).then_some(backs)
     }
 
     /// Tidies up after a putting back the chat was cut short in the middle
@@ -270,8 +266,7 @@ impl Files {
         let mut cut = self.cut.clone()?;
         self.open();
         // By the paths in the record alone where no snapshot can be read.
-        let planned = self.planned(&cut.plan).ok();
-        let planned = planned.filter(|backs| backs.len() == cut.plan.backs.len());
+        let planned = self.planned(&cut.plan);
         let known = planned.is_some();
         cut.plan.backs = planned.unwrap_or(cut.plan.backs);
         Some(Recovery {
@@ -535,7 +530,6 @@ impl Chat<'_> {
         redo: bool,
         all: bool,
     ) -> Result<()> {
-        self.recover(screen)?;
         let Some(now) = self.look(screen)? else {
             return self.no_snapshot(screen);
         };

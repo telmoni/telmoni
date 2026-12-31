@@ -804,7 +804,7 @@ pub(super) fn opens(_found: &Metadata) -> Option<u32> {
 mod tests {
     use std::os::unix::fs::symlink;
 
-    use super::super::tests::{World, beside, held, paths, take};
+    use super::super::tests::{World, beside, held, paths, read, take};
     use super::*;
 
     thread_local! {
@@ -1011,7 +1011,7 @@ mod tests {
         std::fs::remove_file(objects.join(folder).join(file)).unwrap();
 
         let why = "its snapshot is no longer whole".to_owned();
-        let read = store.read(&first, Path::new("a.txt"), 1024);
+        let read = read(&store, &first, "a.txt", 1024);
         assert_eq!(format!("{:#}", read.unwrap_err()), why);
         let back = backs(&store, &second, &first, &paths(&["a.txt", "b.txt"]));
         let left = put_back(&store, &back);
@@ -1064,8 +1064,8 @@ mod tests {
             names.len() + usize::from(cfg!(target_os = "linux"))
         );
         for name in &names[..8] {
-            let read = store.read(&first, Path::new(name), 64).unwrap();
-            assert_eq!(read.unwrap(), b"one\r\ntwo\r\n", "{name:?}");
+            let read = read(&store, &first, name, 64).unwrap();
+            assert_eq!(read, b"one\r\ntwo\r\n", "{name:?}");
         }
 
         let every: Vec<PathBuf> = all.keys().cloned().collect();
@@ -1085,7 +1085,7 @@ mod tests {
         for name in &names[..8] {
             assert_eq!(world.read(name), b"one\r\ntwo\r\n", "{name:?}");
         }
-        assert!(store.read(&first, Path::new("a b.txt"), 4).is_err());
+        assert!(read(&store, &first, "a b.txt", 4).is_err());
     }
 
     /// A folder and a file can trade places between two snapshots, and are
