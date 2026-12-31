@@ -1,6 +1,8 @@
 //! `telmoni chat`: a chat with the agents the person added, starting with
 //! one of them; and `resume` and `forget`, for the chats already held.
 
+mod interactive;
+
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io::{BufRead as _, IsTerminal as _};
@@ -71,17 +73,17 @@ impl Edge {
 
 /// Executes `telmoni chat`: starts the chosen agent, and any other the
 /// person names, and chats until the input ends, then stops them.
-pub fn execute(agent: Option<&String>) -> Result<()> {
+pub fn execute(agent: Option<&String>, screen: bool) -> Result<()> {
     let edge = Edge::here()?;
     let record = edge
         .chats
         .join(format!("{}-{}.jsonl", now(), std::process::id()));
-    hold(agent, edge, record, false)
+    hold(agent, edge, record, false, screen)
 }
 
 /// Executes `telmoni resume`: lists the chats held in this folder, newest
 /// first, or reopens the one named.
-pub fn resume(chat: Option<String>, agent: Option<&String>) -> Result<()> {
+pub fn resume(chat: Option<String>, agent: Option<&String>, screen: bool) -> Result<()> {
     let edge = Edge::here()?;
     let dir = edge.chats.clone();
     let Some(chat) = chat else {
@@ -141,7 +143,7 @@ pub fn resume(chat: Option<String>, agent: Option<&String>) -> Result<()> {
             printable(id)
         );
     }
-    hold(agent.or(held.last_agent.as_ref()), edge, path, true)
+    hold(agent.or(held.last_agent.as_ref()), edge, path, true, screen)
 }
 
 /// Executes `telmoni forget <CHAT>`: deletes a chat's record and its
@@ -348,7 +350,13 @@ pub(super) fn ago(seconds: u64) -> String {
 
 /// Holds a chat, recorded at `record`, starting with the agent `wanted`, or
 /// the first the person added.
-fn hold(wanted: Option<&String>, edge: Edge, record: PathBuf, reopened: bool) -> Result<()> {
+fn hold(
+    wanted: Option<&String>,
+    edge: Edge,
+    record: PathBuf,
+    reopened: bool,
+    screen: bool,
+) -> Result<()> {
     // ⚠ A line typed under a question nobody saw would answer it.
     if edge.at_terminal && !edge.seen {
         bail!(
@@ -436,7 +444,10 @@ fn hold(wanted: Option<&String>, edge: Edge, record: PathBuf, reopened: bool) ->
     // Before any other thread starts, so that each holds the signal back, and
     // a key pressed during the first turn never ends the program.
     interrupts(&edge.sender)?;
-    typed_lines(edge.sender.clone(), edge.at_terminal);
+    let interactive = screen && interactive::supported();
+    if !interactive {
+        typed_lines(edge.sender.clone(), edge.at_terminal);
+    }
     let first = start(id, 0)?;
     let place = Place {
         thread: record
@@ -465,20 +476,24 @@ fn hold(wanted: Option<&String>, edge: Edge, record: PathBuf, reopened: bool) ->
         shared: Some(edge.shared.clone()),
     };
     let wide = Cell::new(None);
-    let held = run(
-        first,
-        &edge.events,
-        &mut std::io::stdout().lock(),
-        &mut std::io::stderr(),
-        edge.at_terminal.then_some(Terminal {
-            names: None,
-            settle: SETTLE,
-            columns: &|| columns(&wide),
-            colour: edge.colour,
-            whole: std::io::stdout().is_terminal(),
-        }),
-        place,
-    );
+    let held = if interactive {
+        interactive::hold(first, &edge.events, &edge.sender, place, edge.colour)
+    } else {
+        run(
+            first,
+            &edge.events,
+            &mut std::io::stdout().lock(),
+            &mut std::io::stderr(),
+            edge.at_terminal.then_some(Terminal {
+                names: None,
+                settle: SETTLE,
+                columns: &|| columns(&wide),
+                colour: edge.colour,
+                whole: std::io::stdout().is_terminal(),
+            }),
+            place,
+        )
+    };
     match held {
         // A reader that has gone, as `head` does, ends the chat quietly.
         Err(err)

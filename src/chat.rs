@@ -12,6 +12,7 @@ mod diff;
 mod files;
 mod folder;
 mod handoff;
+mod interactive;
 mod limit;
 mod mentions;
 mod message;
@@ -34,6 +35,7 @@ mod undo;
 mod usage;
 
 pub use handoff::EDITED;
+pub use interactive::{Interactive, Key};
 pub use names::Name;
 pub use permission::Answer;
 pub use record::{Rows, Said, WRITTEN_AS, from_person, now, record_rows, said};
@@ -204,6 +206,43 @@ pub fn run_with_events(
     place: Place<'_>,
     report: &mut dyn FnMut(&Source, &AgentEvent),
 ) -> Result<()> {
+    let screen = Screen::new(out, beside, place.cwd, terminal);
+    run_chat(first, events, screen, place, report)
+}
+
+/// The same chat with an interactive display. Its owner reads keys and
+/// paints frames independently, even while the chat waits for an agent.
+pub fn run_interactive(
+    first: Process,
+    events: &Receiver<Event>,
+    place: Place<'_>,
+    display: &Interactive,
+    report: &mut dyn FnMut(&Source, &AgentEvent),
+) -> Result<()> {
+    let terminal = Terminal {
+        names: None,
+        settle: display.settle,
+        columns: &|| usize::MAX,
+        colour: false,
+        whole: true,
+    };
+    let (mut out, mut beside) = (std::io::sink(), std::io::sink());
+    let mut screen = Screen::new(&mut out, &mut beside, place.cwd, Some(terminal));
+    screen.live = Some(display);
+    let cwd = place.cwd;
+    run_chat(first, events, screen, place, &mut |source, event| {
+        display.hear(source, event, cwd);
+        report(source, event);
+    })
+}
+
+fn run_chat(
+    first: Process,
+    events: &Receiver<Event>,
+    mut screen: Screen<'_, '_>,
+    place: Place<'_>,
+    report: &mut dyn FnMut(&Source, &AgentEvent),
+) -> Result<()> {
     let (mut record, unrecorded) = Record::open(place.record.as_deref(), place.cwd);
     let files = std::mem::take(&mut record.files).kept_in(place.files.clone(), place.cwd);
     let mut chat = Chat {
@@ -234,7 +273,6 @@ pub fn run_with_events(
         thread: Arc::from(place.thread),
         place,
     };
-    let mut screen = Screen::new(out, beside, chat.place.cwd, terminal);
     // A line can be typed, and so name something, while the first agent starts.
     if let Some(names) = screen.names() {
         names(chat.names());

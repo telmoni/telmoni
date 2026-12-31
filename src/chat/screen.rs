@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use anyhow::Result;
 
-use super::Terminal;
 use super::beside::still_has;
 use super::call::{on_one_line, under, whole};
 use super::danger;
@@ -17,6 +16,7 @@ use super::diff::{diff, undrawn};
 use super::message::{Messages, News};
 use super::names::Name;
 use super::questions::{Line, Meant, TOO_SOON, answers, yes_or_no};
+use super::{Interactive, Terminal};
 use crate::acp::event::{
     Call, Content, FileChange, Kind, Message, Output, Permission, Source, Started, Status, Stop,
     ToolCall,
@@ -53,6 +53,7 @@ impl Terminal<'_> {
 
 /// What the person sees: text as it streams, and a line for everything else.
 pub(super) struct Screen<'a, 'b> {
+    pub(super) live: Option<&'a Interactive>,
     out: &'a mut dyn Write,
     /// Where what is no part of the chat is written: what is asked, and why
     /// a line did nothing.
@@ -106,6 +107,7 @@ impl<'a, 'b> Screen<'a, 'b> {
         terminal: Option<Terminal<'b>>,
     ) -> Self {
         Self {
+            live: None,
             out,
             beside,
             cwd,
@@ -136,6 +138,10 @@ impl<'a, 'b> Screen<'a, 'b> {
             waiting.push_str(text);
             return Ok(());
         }
+        if let Some(live) = self.live {
+            live.note(text);
+            return Ok(());
+        }
         if self.unread {
             return Ok(());
         }
@@ -148,6 +154,12 @@ impl<'a, 'b> Screen<'a, 'b> {
 
     /// Asks `question` beside the chat. It stands until [`Self::settle`].
     pub(super) fn stand(&mut self, question: &str) -> Result<()> {
+        if let Some(live) = self.live {
+            self.settle()?;
+            live.confirm(Some(question));
+            self.waiting = Some(String::new());
+            return Ok(());
+        }
         self.put(&[(question.to_owned(), Tone::Own)])
     }
 
@@ -163,7 +175,12 @@ impl<'a, 'b> Screen<'a, 'b> {
     /// drawn.
     pub(super) fn settle(&mut self) -> Result<()> {
         match self.waiting.take() {
-            Some(waiting) => self.draw(&waiting),
+            Some(waiting) => {
+                if let Some(live) = self.live {
+                    live.confirm(None);
+                }
+                self.draw(&waiting)
+            }
             None => Ok(()),
         }
     }
@@ -212,6 +229,9 @@ impl<'a, 'b> Screen<'a, 'b> {
 
     /// `text` for a person at a terminal, and for nobody else.
     pub(super) fn hint(&mut self, text: &str) -> Result<()> {
+        if self.live.is_some() && text == "> " {
+            return Ok(());
+        }
         if let Some(at) = &self.terminal {
             self.above.clear();
             let line = text.strip_suffix('\n');
@@ -223,6 +243,10 @@ impl<'a, 'b> Screen<'a, 'b> {
     }
 
     fn write_beside(&mut self, text: &str) -> Result<()> {
+        if let Some(live) = self.live {
+            live.note(text);
+            return Ok(());
+        }
         if self.unseen {
             return Ok(());
         }
@@ -391,6 +415,17 @@ impl<'a, 'b> Screen<'a, 'b> {
         if whole && !now && !said.knows(message.id.as_deref()) {
             return Ok(());
         }
+        if let Some(live) = self.live {
+            // Only text the chat actually shows can enter the transcript.
+            // A child agent's conversation is private to its parent.
+            let news = said.hear(message, false);
+            if whole && let Some(id) = &message.id {
+                live.say(source, Some(id), by, &said.named(id), true);
+            } else if let News::Text(part) = news {
+                live.say(source, message.id.as_deref(), by, &part, false);
+            }
+            return Ok(());
+        }
         let shown = match said.hear(message, open) {
             News::Text(text) => lines(&text),
             News::TakenBack => {
@@ -418,6 +453,9 @@ impl<'a, 'b> Screen<'a, 'b> {
         by: &str,
         now: bool,
     ) -> Result<()> {
+        if self.live.is_some() {
+            return Ok(());
+        }
         let call = &*told.call;
         let key = (whose(source), call.id.clone());
         // ⚠ An id may be that of another call that was drawn before.
@@ -444,13 +482,7 @@ impl<'a, 'b> Screen<'a, 'b> {
         if done {
             let undone = call.status.is_undone();
             let undone = undone.then(|| format!("  ({})", call.status.name()));
-            // ⚠ What any other returns is what it read, say: that is for the
-            // model, and nobody else asked for it. Why it failed is told.
-            let mut end = if call.runs() || undone.is_some() {
-                printed(&call.output())
-            } else {
-                Vec::new()
-            };
+            let mut end = output_lines(call);
             end.extend(undone);
             // An end said again is drawn again only where it says more: where
             // that comes behind what is drawn of it, that alone.
@@ -466,8 +498,8 @@ impl<'a, 'b> Screen<'a, 'b> {
             // ⚠ Nothing can hold up what its agent does without asking: that it
             // did not is said, once, under what it did.
             let first = !std::mem::replace(&mut tool.over, true);
-            if first && !call.was_asked_for() && call.status != Status::Cancelled {
-                unasked = danger::by_command(call, self.cwd);
+            if first {
+                unasked = warning(call, by, self.cwd);
             }
         }
         if tool.over {
@@ -476,8 +508,7 @@ impl<'a, 'b> Screen<'a, 'b> {
         if let Some(heading) = heading {
             drawn.insert(0, self.own(&heading));
         }
-        if let Some(can) = unasked {
-            let line = format!("  (⚠ {by} did not ask before that: it can {can})");
+        if let Some(line) = unasked {
             drawn.push(self.own(&line));
         }
         if now {
@@ -552,6 +583,9 @@ impl<'a, 'b> Screen<'a, 'b> {
         // What it asks about may be among what comes to be drawn now.
         self.settle()?;
         let shown = Instant::now();
+        if self.live.is_some() {
+            return Ok(shown);
+        }
         let whole = self.terminal.as_ref().is_some_and(|at| at.whole);
         let call = &request.call;
         let above = whole && call.changes().all(|change| self.above.contains(change));
@@ -560,7 +594,12 @@ impl<'a, 'b> Screen<'a, 'b> {
                 "({by} changed what it asks: this takes the place of the question before)"
             ))?;
         }
-        let mut asked = call.described(by, above);
+        self.put(&Self::question(request, by, above))?;
+        Ok(shown)
+    }
+
+    fn question(request: &Permission, by: &str, above: bool) -> Vec<(String, Tone)> {
+        let mut asked = request.call.described(by, above);
         // Its words for it stand under what it would do, where that has not
         // got them already.
         for (at, said) in (1..).zip(said(request)) {
@@ -599,8 +638,7 @@ impl<'a, 'b> Screen<'a, 'b> {
         if let Some(line) = request.warns(by) {
             question.push((format!("  {line}"), Tone::Own));
         }
-        self.put(&question)?;
-        Ok(shown)
+        question
     }
 
     /// The calls among what `goes_on` beside the turns of `agent`, there and
@@ -712,6 +750,58 @@ impl<'a, 'b> Screen<'a, 'b> {
             }
         }
     }
+}
+
+/// In a live view every question stands alone, even if the diff was just
+/// shown in the transcript.
+pub(super) fn question(request: &Permission, by: &str) -> String {
+    Screen::question(request, by, false)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A complete tool row, using the same command, file and output formatting
+/// as the incremental line renderer. A read tool's result stays private.
+pub(super) fn tool_row(call: &Call, by: &str, cwd: &Path) -> String {
+    let mut tool = Tool::default();
+    let command = call.runs().then(|| call.command()).flatten();
+    let done = call.status.is_over() && !call.output().running;
+    let heading = tool.heading(call, command.as_deref(), done, true);
+    let state = if call.output().running {
+        "running"
+    } else {
+        call.status.name()
+    };
+    let mut rows = vec![format!(
+        "{}  ({state})",
+        heading.as_deref().unwrap_or("· tool")
+    )];
+    rows.extend(tool.undrawn(call.tells()).0);
+    if done && !call.is_given_up() {
+        rows.extend(output_lines(call));
+        rows.extend(warning(call, by, cwd));
+    }
+    rows.join("\n")
+}
+
+/// A command's output and the reason for a failure are public. What
+/// another tool returns, such as a file it read, is for the model alone.
+fn output_lines(call: &Call) -> Vec<String> {
+    if call.runs() || call.status.is_undone() {
+        printed(&call.output())
+    } else {
+        Vec::new()
+    }
+}
+
+fn warning(call: &Call, by: &str, cwd: &Path) -> Option<String> {
+    if call.was_asked_for() || call.status == Status::Cancelled {
+        return None;
+    }
+    let can = danger::by_command(call, cwd)?;
+    Some(format!("  (⚠ {by} did not ask before that: it can {can})"))
 }
 
 /// What a v2 agent says of its asking, `request`: in a few words, then at

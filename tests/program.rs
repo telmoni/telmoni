@@ -5577,3 +5577,105 @@ fn an_agent_whose_message_never_ends_is_done_with() {
         stderr(&out)
     );
 }
+
+#[test]
+fn requesting_a_screen_on_a_pipe_preserves_the_line_chat() {
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let out = typed(&sandbox, &["chat", "--screen"], &path, b"hello\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "Fake 1.0\nhi there\n");
+    assert!(!stderr(&out).contains('\x1b'));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
+    use serde_json::json;
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, chunk, done, expect, expect_all, opening};
+
+    let sandbox = Sandbox::new();
+    let request = |id: u64, command: &str| {
+        Step::Send(json!({
+            "jsonrpc":"2.0", "id":id, "method":"session/request_permission",
+            "params":{"sessionId":"s1","toolCall":{"toolCallId":format!("tool{id}"),
+            "title":command,"kind":"execute","rawInput":{"command":command}},
+            "options":[{"optionId":"once","name":"Allow","kind":"allow_once"},
+            {"optionId":"no","name":"Reject","kind":"reject_once"}]}
+        }))
+    };
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"café""#),
+        chunk("Checking\u{1b}[2J now"),
+        request(11, "make all"),
+        request(12, "rm -rf out"),
+        expect_all(&[r#""id":12"#, r#""optionId":"once""#]),
+        expect_all(&[r#""id":11"#, r#""optionId":"no""#]),
+        chunk("Finished both."),
+        done(3, "end_turn"),
+        expect(r#""text":"stop me""#),
+        chunk("Waiting to stop."),
+        expect(r#""method":"session/cancel""#),
+        done(4, "cancelled"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let begin = "export TERM=xterm; /bin/stty rows 24 cols 92; before=$(/bin/stty -g)";
+    let checked = |command: &str| {
+        format!("{command} --screen && test \"$before\" = \"$(/bin/stty -g)\" && echo restored")
+    };
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, &checked("chat"));
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    let ready = read_until(&screen, "Fake 1.0");
+    assert!(ready.contains("\x1b[?1049h"), "{ready}");
+    keys.write_all("cafex\x7f\x7fé\n".as_bytes()).unwrap();
+    let first = read_until(&screen, "Tab · next");
+    assert!(
+        first.contains("Checking[2J now") && !first.contains("\x1b[2J"),
+        "{first}"
+    );
+    read_until(&screen, "? $ make all");
+    keys.write_all(b"\t").unwrap();
+    read_until(&screen, "? $ rm -rf out");
+    // The row breaks where the folder's name, which differs by run, puts it.
+    let warned = read_until(&screen, "once)");
+    let unbroken = warned.replace("\\\r\r\n\x1b[2K    ", "");
+    assert!(
+        unbroken.contains("only yes, in full, allows it"),
+        "{warned}"
+    );
+    std::thread::sleep(Duration::from_millis(600));
+    keys.write_all(b"1\n").unwrap();
+    read_until(&screen, "Type yes in full");
+    keys.write_all(b"yes\n").unwrap();
+    read_until(&screen, "Permission 12 · answered · Allow");
+    read_until(&screen, "? $ make all");
+    std::thread::sleep(Duration::from_millis(600));
+    keys.write_all(b"no\n").unwrap();
+    read_until(&screen, "Permission 11 · answered · Reject");
+    read_until(&screen, "Finished both.");
+    keys.write_all(b"stop me\n").unwrap();
+    read_until(&screen, "Waiting to stop.");
+    keys.write_all(b"\x03").unwrap();
+    read_until(&screen, "(stopped)");
+    keys.write_all(b"/quit\n").unwrap();
+    let end = read_until(&screen, "restored");
+    assert!(end.contains("\x1b[?1049l"), "{end}");
+    assert!(output_of(chat).status.success());
+
+    let mut reopened = opening();
+    reopened.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin/opencode"), &reopened);
+    let again = checked(&format!("resume {}", sandbox.held()));
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, &again);
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "Finished both.");
+    keys.write_all(b"\x04").unwrap();
+    read_until(&screen, "restored");
+    assert!(output_of(chat).status.success());
+}

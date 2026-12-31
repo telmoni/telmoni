@@ -87,9 +87,15 @@ Sign in with each agent's own program: `telmoni agent list` shows where that is.
 cd my-project
 telmoni chat                        # starts with the first agent you added
 telmoni chat --agent codex-acp      # or with another
+telmoni chat --screen               # open the interactive screen
+telmoni resume CHAT_ID --screen     # reopen a chat on that screen
 ```
 
-Type a message and press Enter. The agents work in the folder you started in. A line typed during a turn waits until the turn ends. A line longer than your terminal takes (4,095 bytes on Linux) isn't sent, because its end is lost. Put long text in a file and ask the agent to read it.
+Type a message and press Enter. The agents work in the folder you started in. A line typed during a turn waits until the turn ends. In the line-by-line chat, a line longer than your terminal takes (4,095 bytes on Linux) isn't sent, because its end is lost. Put long text in a file and ask the agent to read it.
+
+On a Unix terminal, `--screen` shows streaming replies and updates messages and tool calls in place. Page Up and Page Down scroll through the chat. Backspace deletes a character and Ctrl-U clears the input. Ctrl-C stops a turn and `/quit` exits. The screen needs at least 32 columns and 8 rows. Pipes, redirected output and simple terminals keep the line-by-line chat.
+
+When several approvals are waiting, Tab switches between them. Check the command or change and the agent asking for it. Use Page Down to read a long question through to the end. Type your choice and press Enter. Each answer goes only to the question you saw. When that question changes, you must read it and answer again. Your draft stays separate from the answer.
 
 You see what the agent says, each command with the first 40 lines it printed, and each change to a file. What an agent only reads isn't shown.
 
@@ -105,7 +111,7 @@ When an agent asks for permission, you see everything it told Telmoni it would d
 
 Some commands can destroy work: `rm`, `git reset --hard`, a database's `DROP`, `terraform destroy` and others like them, also inside another command. The question for one of those says so, with the agent and the folder. Only `yes` in full allows it, and only this once where the agent offers that. Deleting a file with an agent's own tool counts too. An agent decides for itself what it asks about, so one of these that ran without asking is marked below the command. Telmoni knows the common ones, not all of them.
 
-Telmoni's questions and notes are bold, and so is the line that names a command or tool. What an agent writes never is, so it can't pass for those. With `NO_COLOR` set, nothing is bold. A row that ends in `\` goes on in the next one.
+In the line-by-line chat, Telmoni's questions and notes are bold, and so is the line that names a command or tool. What an agent writes never is, so it can't pass for those. With `NO_COLOR` set, nothing is bold. A row that ends in `\` goes on in the next one.
 
 | In the chat | What it does |
 | --- | --- |

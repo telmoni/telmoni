@@ -27,12 +27,18 @@ struct Cli {
 enum Command {
     /// Chat with the agents you added, in this folder
     Chat {
+        /// Use the interactive screen on a supported terminal
+        #[arg(long)]
+        screen: bool,
         /// The agent to start with, by default the first you added
         #[arg(long, value_name = "ID")]
         agent: Option<String>,
     },
     /// List the chats held in this folder, or reopen one
     Resume {
+        /// Use the interactive screen on a supported terminal
+        #[arg(long)]
+        screen: bool,
         /// The chat to reopen, as `telmoni resume` lists it
         chat: Option<String>,
         /// The agent to reopen it with, by default the last that worked in it
@@ -152,8 +158,12 @@ fn main() -> ExitCode {
             keeper::keep(settings::this_program().as_deref(), &agent, started);
             Ok(())
         }
-        Command::Chat { agent } => local(commands::chat::execute(agent.as_ref())),
-        Command::Resume { chat, agent } => local(commands::chat::resume(chat, agent.as_ref())),
+        Command::Chat { agent, screen } => local(commands::chat::execute(agent.as_ref(), screen)),
+        Command::Resume {
+            chat,
+            agent,
+            screen,
+        } => local(commands::chat::resume(chat, agent.as_ref(), screen)),
         Command::Search { words } => local(commands::search::execute(&words)),
         Command::Forget { chat } => local(commands::chat::forget(&chat)),
         Command::Agent(command) => local(commands::agent::execute(command)),

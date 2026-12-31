@@ -331,6 +331,9 @@ impl Chat<'_> {
         let row = with(row, "began", seen.map(|_| millis()));
         let row = with(row, "attempt", self.record.attempt(handoff, index));
         self.files.heed(&row);
+        if let Some(live) = screen.live {
+            live.begin(&title, &delivery.message);
+        }
         let entry = Entry::Developer {
             to: title,
             text: delivery.message,

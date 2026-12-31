@@ -115,6 +115,15 @@ impl Messages {
         id.is_some() && self.pieces.iter().any(|piece| piece.id.as_deref() == id)
     }
 
+    /// The current contents of a named message, including any replacement.
+    pub(super) fn named(&self, id: &str) -> String {
+        self.pieces
+            .iter()
+            .filter(|piece| piece.id.as_deref() == Some(id))
+            .map(|piece| piece.text.as_str())
+            .collect()
+    }
+
     /// Something that is no message came: text on either side of it is two
     /// things said.
     pub(super) fn breaks(&mut self) {

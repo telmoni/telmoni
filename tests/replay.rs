@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use support::{Shared, Step, kept, plant_agent, quoted, watched};
 use telmoni::acp::event::{AgentEvent, Permission, Source, Usage};
 use telmoni::acp::{Incoming, Offered, Process, Protocol};
-use telmoni::chat::{Event, Place, run_with_events};
+use telmoni::chat::{Event, Interactive, Key, Place, run_interactive, run_with_events};
 
 const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recordings");
 
@@ -59,6 +59,7 @@ enum Did {
 
 /// The person, who does each thing when an agent waits for what comes of it.
 struct Person {
+    display: Option<Arc<Interactive>>,
     sender: Sender<Event>,
     does: VecDeque<Did>,
     /// How many of those the agent has come to.
@@ -96,7 +97,18 @@ impl Person {
                     let asked = &self.asked[&id];
                     let at = asked.options.iter().position(|one| one.id == picked);
                     let number = at.expect("the answer picked then is one to pick from now") + 1;
-                    Event::Line(asked.answer(number).unwrap())
+                    let line = asked.answer(number).unwrap();
+                    if let Some(display) = &self.display {
+                        let at = std::time::Instant::now();
+                        for c in line.chars() {
+                            display.key(Key::Text(c), at);
+                        }
+                        display
+                            .key(Key::Enter, at)
+                            .expect("the displayed choice can be answered")
+                    } else {
+                        Event::Line(line)
+                    }
                 }
                 Some(Did::Interrupted(_)) => Event::Interrupt,
                 Some(Did::Left) | None => Event::InputClosed,
@@ -267,6 +279,7 @@ fn sent(messages: impl Iterator<Item = Value>) -> Vec<Value> {
 
 /// A conversation as it was held again.
 struct Held {
+    questions: Vec<String>,
     /// What was told of, an event a line.
     told: Vec<String>,
     drawn: String,
@@ -281,6 +294,12 @@ impl Held {
 
 /// Holds the conversation at `path` again: what the chat sends is the same.
 fn replay(path: &Path) -> Held {
+    show(path, false)
+}
+
+fn show(path: &Path, interactive: bool) -> Held {
+    let display = interactive.then(|| Arc::new(Interactive::new(std::time::Duration::ZERO)));
+    let mut questions = Vec::new();
     static RUN: AtomicU64 = AtomicU64::new(1);
     let run = RUN.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().unwrap().to_str().unwrap();
@@ -295,6 +314,7 @@ fn replay(path: &Path) -> Held {
 
     let (sender, events) = channel();
     let person = Arc::new(Mutex::new(Person {
+        display: display.clone(),
         sender: sender.clone(),
         does: person.into(),
         due: 0,
@@ -332,39 +352,59 @@ fn replay(path: &Path) -> Held {
         }
         event => {
             if let AgentEvent::PermissionRequest(request) = event {
-                let asked = &mut person.lock().unwrap().asked;
-                asked.insert(request.id.to_string(), request.clone());
-                drawn.borrow_mut().asks(request);
+                let mut person = person.lock().unwrap();
+                let id = request.id.to_string();
+                person.asked.insert(id.clone(), request.clone());
+                if let Some(screen) = &display {
+                    let frame = screen
+                        .frame(240, 80)
+                        .unwrap()
+                        .join("\n")
+                        .replace(&folder, FOLDER);
+                    questions.push(frame);
+                    person.read.insert(id);
+                    person.act();
+                } else {
+                    drawn.borrow_mut().asks(request);
+                }
             }
             told.push(support::told::told(source, event).replace(&folder, FOLDER));
         }
     };
     let (held, stuck) = watched(&sender, || {
-        run_with_events(
-            agent.unwrap(),
-            &events,
-            &mut Shared(&drawn),
-            &mut Shared(&drawn),
-            None,
-            Place {
-                thread: "recorded",
-                cwd: &dir,
-                first: "agent",
-                offered: &|_| Offered::UpTo(offered),
-                agents: Vec::new(),
-                called: Vec::new(),
-                reviews: None,
-                folders: None,
-                shared: None,
-                others: &|_| Vec::new(),
-                start: &|_, _| anyhow::bail!("no other agent is here"),
-                record: None,
-                files: None,
-            },
-            &mut follow,
-        )
+        let place = Place {
+            thread: "recorded",
+            cwd: &dir,
+            first: "agent",
+            offered: &|_| Offered::UpTo(offered),
+            agents: Vec::new(),
+            called: Vec::new(),
+            reviews: None,
+            folders: None,
+            shared: None,
+            others: &|_| Vec::new(),
+            start: &|_, _| anyhow::bail!("no other agent is here"),
+            record: None,
+            files: None,
+        };
+        if let Some(screen) = &display {
+            run_interactive(agent.unwrap(), &events, place, screen, &mut follow)
+        } else {
+            run_with_events(
+                agent.unwrap(),
+                &events,
+                &mut Shared(&drawn),
+                &mut Shared(&drawn),
+                None,
+                place,
+                &mut follow,
+            )
+        }
     });
-    let drawn = String::from_utf8(drawn.into_inner().text).unwrap();
+    let drawn = match display {
+        Some(screen) => screen.frame(240, 80).unwrap().join("\n"),
+        None => String::from_utf8(drawn.into_inner().text).unwrap(),
+    };
     let drawn = drawn.replace(&folder, FOLDER);
     let now = kept(&file).into_iter().map(|message| {
         let message = message.to_string().replace(&folder, FOLDER);
@@ -378,7 +418,11 @@ fn replay(path: &Path) -> Held {
     assert_eq!(now.len(), before.len(), "messages of {name}\n{drawn}");
     assert!(!stuck, "{name} waited for what never came\n{drawn}");
     held.unwrap_or_else(|why| panic!("{name}: {why:#}\n{drawn}"));
-    Held { told, drawn }
+    Held {
+        questions,
+        told,
+        drawn,
+    }
 }
 
 /// The recordings, by name.
@@ -443,4 +487,64 @@ fn both_versions_of_a_conversation_come_to_the_same() {
         assert_eq!(v1.drawn, v2.drawn, "{conversation}");
     }
     assert!(pairs > 0);
+}
+
+// Run each recording twice, including the actual input and display paths.
+// The line view retains questions. The screen can only show them while open.
+#[test]
+fn both_displays_show_the_same_conversation() {
+    for path in recordings() {
+        let line = replay(&path);
+        let screen = show(&path, true);
+        assert_eq!(line.told, screen.told, "{path:?}");
+        let mut open = screen.questions.iter();
+        let mut transcript = line.drawn.lines();
+        while let Some(row) = transcript.next() {
+            if row.starts_with("? ") {
+                let frame = open.next().expect("each approval has its own frame");
+                let (_, body) = frame.split_once("\nApproval ").expect("approval heading");
+                // The question fills the space between its heading and the
+                // last two rows (keys and input). The next line of the chat
+                // may be an indented tool result.
+                let mut body = body.lines();
+                body.next();
+                body.next_back();
+                body.next_back();
+                assert_eq!(body.next(), Some(row), "approval in {path:?}");
+                for detail in body {
+                    assert_eq!(transcript.next(), Some(detail), "approval in {path:?}");
+                }
+            } else {
+                assert!(
+                    screen.drawn.contains(row.trim()),
+                    "{path:?} missing {row:?} in {}",
+                    screen.drawn
+                );
+            }
+        }
+        assert!(open.next().is_none());
+        assert!(!screen.drawn.contains("Waiting for approval"));
+        assert!(!screen.drawn.contains("1) "));
+        assert!(!screen.drawn.contains("The person wants"));
+        assert!(!screen.drawn.contains("pub fn add"));
+        let count = |text: &str| screen.drawn.matches(text).count();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if name.starts_with("fix.") {
+            assert_eq!(count("$ cargo test"), 2);
+            assert_eq!(count("$ cargo test  (failed)"), 1);
+            assert_eq!(count("$ cargo test  (completed)"), 1);
+            assert_eq!(count("test adds ... ok"), 1);
+            assert_eq!(count("Fixed: `add` now adds, and the test passes."), 1);
+            assert_eq!(count("I left it uncommitted."), 1);
+            assert_eq!(count("answered · Yes"), 1);
+            assert_eq!(count("answered · No"), 1);
+            assert_eq!(count("Finished"), 1);
+        } else if name.starts_with("stopped.") {
+            assert_eq!(count("Permission 101 · cancelled"), 1);
+            assert_eq!(count("(stopped)"), 2);
+        } else if name.starts_with("unknown.") {
+            assert_eq!(count("answered · Ask me tomorrow"), 1);
+            assert_eq!(count("Stopped"), 1);
+        }
+    }
 }
