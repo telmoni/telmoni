@@ -131,10 +131,10 @@ impl Chat<'_> {
             .into_iter()
             .map(|(index, entry)| (index + 1, entry))
             .collect();
-        // A private update can close an item this session knows. Give just
-        // the status when there is no visible history to send.
+        // A private update can close an item this session knows. Its row
+        // may be absent from the shortened history even alongside public news.
         let mut retired = String::new();
-        if missed.is_empty() && record.notes.changed > seen.through {
+        if record.notes.changed > seen.through {
             for note in record.notes.all() {
                 if note.since <= seen.through
                     || !seen.knows(note.kept - 1)
@@ -166,8 +166,8 @@ impl Chat<'_> {
                  it got is not known. Check what is already done before doing it again.\n",
             );
         }
+        text.push_str(&retired);
         if missed.is_empty() {
-            text.push_str(&retired);
             return Some(text);
         }
         if seen.nothing() {
@@ -273,6 +273,8 @@ impl Chat<'_> {
     /// told it: none before their first message, where it is `told` or kept
     /// from the agent `id`, or where they have said since what the chat is
     /// for. ⚠ Also where that was reached, or taken off: it is no task then.
+    /// ⚠ What it settled that no longer stands is said below it: quoted alone,
+    /// a decision that was corrected would read as part of the task.
     fn task(&self, id: &str, told: impl Fn(usize) -> bool) -> Option<String> {
         let mut notes = self.record.notes.all().iter();
         if notes.any(|note| note.about == About::Objective && !self.record.withholds(note, id)) {
@@ -284,10 +286,11 @@ impl Chat<'_> {
             _ => None,
         });
         let kept = |index: usize| told(index) || self.record.hides(index + 1, id);
-        let (_, text) = first.filter(|(index, _)| !kept(*index))?;
+        let (index, text) = first.filter(|(index, _)| !kept(*index))?;
         Some(format!(
-            "\nThe task, as the developer first put it:\n{}\n",
-            cut(text, 2_000)
+            "\nThe task, as the developer first put it:\n{}\n{}",
+            cut(text, 2_000),
+            self.no_longer(index + 1, id)
         ))
     }
 
@@ -560,6 +563,9 @@ impl Chat<'_> {
         let again = again.iter().filter_map(|old| notes.get(*old));
         let again: Vec<String> = again
             .map(|old| {
+                if self.record.withholds(old, id) {
+                    return "something again that no longer stands".to_owned();
+                }
                 let now = notes.in_place_of(old);
                 let now = now.filter(|now| !self.record.withholds(now, id));
                 let now = now.map(|now| format!(": {} took its place", now.id));
@@ -623,7 +629,7 @@ impl Chat<'_> {
             Entry::Agent { by, text, .. } => (as_name(by), text.clone()),
             // ⚠ Whatever it names may be private by now.
             Entry::Told(told) => {
-                let line = self.record.told_to(id, told, true);
+                let line = self.record.told_to(id, number, told, true);
                 ("Telmoni".to_owned(), line)
             }
         };
@@ -672,7 +678,7 @@ impl Chat<'_> {
             match (entry, shape) {
                 (Entry::Told(told), _) => {
                     let private = !told.names.is_disjoint(&private);
-                    let line = self.record.told_to(id, told, private);
+                    let line = self.record.told_to(id, *number, told, private);
                     let line = if whole { line } else { cut(&line, LINE) };
                     text.push_str(&format!("{line}\n"));
                 }
@@ -736,6 +742,13 @@ impl Chat<'_> {
     /// that is told of it.
     fn no_longer(&self, number: usize, id: &str) -> String {
         let gone = self.record.notes.gone_of(number).map(|(note, by, again)| {
+            if self.record.withholds(note, id) {
+                return if again {
+                    "  (⚠ It repeats something that no longer stands.)\n".to_owned()
+                } else {
+                    "  (⚠ Something in this message no longer stands.)\n".to_owned()
+                };
+            }
             let by = by.filter(|by| !self.record.withholds(by, id));
             format!("  {}\n", no_longer_stands(note, by, again))
         });

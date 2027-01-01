@@ -3,6 +3,8 @@
 //! message it came from. All of it is read again from the record as a chat is
 //! reopened.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -16,6 +18,7 @@ const ADDED: usize = 12;
 /// room for the reason, which comes last. ⚠ Only shown: a note is all its line
 /// says, and is known by that.
 const LONGEST: usize = 500;
+const SHORTENED: &str = " (shortened: the copy of the chat has it whole)";
 
 /// What a note is, in the order they are told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -147,6 +150,8 @@ pub(super) struct Note {
     pub(super) why: Option<String>,
     /// The number of the message, or the change, that it came from.
     pub(super) from: Option<usize>,
+    /// The developer named this message as the source of a decision.
+    linked: bool,
     /// The number of the message by which it is kept.
     pub(super) kept: usize,
     /// When the current standing began. A mark can cite a much older edit.
@@ -154,6 +159,8 @@ pub(super) struct Note {
     /// The agent whose word it is, by its name: none where it is the
     /// person's, or they made it theirs.
     pub(super) by: Option<String>,
+    /// The preceding step in this correction chain, if any.
+    replaces: Option<usize>,
     pub(super) standing: Standing,
     /// The message by which an agent says that it is done, or answered, and
     /// that agent's name: ⚠ what is the person's stands until they say so.
@@ -195,12 +202,15 @@ impl Note {
     pub(super) fn as_told(&self, whole: bool) -> String {
         let text = on_one_line(&self.whole());
         if !whole && text.chars().count() > LONGEST {
-            return format!(
-                "{} (shortened: the copy of the chat has it whole)",
-                both_ends(&text)
-            );
+            return format!("{}{SHORTENED}", both_ends(&text));
         }
         text
+    }
+
+    /// A quote can lose its number and attribution. Only accept an excerpt
+    /// that the chat could have made from this note, including its reason.
+    fn says(&self, text: &str) -> bool {
+        repeats(self.about, &self.text, self.why.as_deref(), text)
     }
 
     pub(super) fn stands(&self) -> bool {
@@ -216,6 +226,10 @@ impl Note {
     /// names no other.
     pub(super) fn source(&self) -> usize {
         self.from.unwrap_or(self.kept)
+    }
+
+    fn came_from(&self, number: usize) -> bool {
+        self.kept == number || self.linked && self.from == Some(number)
     }
 
     /// What it is called in a line: a pin, where it is a message that is pinned.
@@ -349,6 +363,8 @@ pub(super) enum Said<'n> {
 #[derive(Default)]
 pub(super) struct Notes {
     all: Vec<Note>,
+    /// What a note announcement depends on, including later marks on the note.
+    sources: BTreeMap<usize, usize>,
     /// The number of the last message by which any of them changed.
     pub(super) changed: usize,
     /// The messages that said again what a note says, by their numbers, each
@@ -359,6 +375,10 @@ pub(super) struct Notes {
 }
 
 impl Notes {
+    pub(super) fn source_of(&self, number: usize) -> Option<usize> {
+        self.sources.get(&number).copied()
+    }
+
     pub(super) fn all(&self) -> &[Note] {
         &self.all
     }
@@ -374,15 +394,8 @@ impl Notes {
 
     /// What `note` took the place of, and what that had: the last one first.
     pub(super) fn before<'n>(&'n self, note: &Note) -> Vec<&'n Note> {
-        let (mut found, mut ids) = (Vec::new(), vec![note.id]);
-        while let Some(id) = ids.pop() {
-            let replaced = self.all.iter();
-            for one in replaced.filter(|one| one.standing == Standing::Replaced(id)) {
-                found.push(one);
-                ids.push(one.id);
-            }
-        }
-        found
+        let preceding = |n: &Note| n.replaces.and_then(|id| self.get(id));
+        std::iter::successors(preceding(note), |old| preceding(old)).collect()
     }
 
     /// Takes in a line of the chat's record, as it is written or read again:
@@ -393,6 +406,9 @@ impl Notes {
             self.changed = number;
         }
         if let Some(new) = row.get("note").and_then(|new| Kept::deserialize(new).ok()) {
+            if let Some(from) = new.from.filter(|from| (1..number).contains(from)) {
+                self.sources.insert(number, from);
+            }
             // Explicit pins and notes have no labelled message to carry this warning.
             if let Some(old) = self.aside_as_another(new.about, explained(new.about, &new.text).0) {
                 self.again.push((number, old.id));
@@ -411,7 +427,7 @@ impl Notes {
                     && note.by.is_none()
                     && note.about == line.about
                     && line.about != About::Objective
-                    && (!alike(&note.text, &line.text) || note.new_reason(line.why.as_deref()))
+                    && (!note.says(&line.text) || note.new_reason(line.why.as_deref()))
                 {
                     self.proposed.push((number, note.id));
                     self.changed = number;
@@ -457,6 +473,12 @@ impl Notes {
                 .get("as")
                 .and_then(|deed| Deed::deserialize(deed).ok())
         {
+            if let Ok(id) = usize::try_from(id)
+                && let Some(note) = self.get(id)
+                && note.kept < number
+            {
+                self.sources.insert(number, note.kept);
+            }
             // ⚠ Only a message there was before it: a record can be damaged.
             let by = marked.get("by").and_then(Value::as_u64);
             let by = by.and_then(|by| usize::try_from(by).ok());
@@ -478,26 +500,39 @@ impl Notes {
                 text: String::new(),
                 why: None,
                 from: None,
+                linked: false,
                 kept: number,
                 since: number,
                 by: None,
+                replaces: None,
                 standing: Standing::Dropped,
                 claimed: None,
             });
         }
         let mut replaced = new.replaces;
+        // Older records could give two corrections in one message the same
+        // predecessor. Never redirect a stale number from a different turn.
+        if let Some(old) = replaced.and_then(|id| self.get(id))
+            && let Some(now) = self.in_place_of(old)
+            && now.kept == number
+            && now.about == new.about
+        {
+            replaced = Some(now.id);
+        }
         // There is one objective at a time, the person's before an agent's.
         if new.about == About::Objective && by.is_none() {
             let mut standing = self.all.iter().filter(|note| note.stands());
             let before = standing.find(|note| note.about == About::Objective);
             replaced = replaced.or(before.map(|note| note.id));
         }
-        for note in &mut self.all {
-            if Some(note.id) == replaced && note.stands() {
+        let replaces = replaced
+            .and_then(|id| self.all.get_mut(id.checked_sub(1)?))
+            .filter(|note| note.stands())
+            .map(|note| {
                 note.standing = Standing::Replaced(new.id);
                 note.since = number;
-            }
-        }
+                note.id
+            });
         // Older records kept the hand-over's inline reason as part of the text.
         if new.why.is_none()
             && let (text, Some(why)) = explained(new.about, &new.text)
@@ -511,9 +546,11 @@ impl Notes {
             text: new.text,
             why: new.why,
             from: new.from.or(by.map(|_| number)),
+            linked: new.linked,
             kept: number,
             since: number,
             by: by.map(str::to_owned),
+            replaces,
             standing: Standing::Stands,
             claimed: None,
         });
@@ -530,10 +567,14 @@ impl Notes {
     /// or another, and what became of it: one that stands before any other,
     /// then the last.
     pub(super) fn said(&self, about: About, text: &str) -> Said<'_> {
-        let same = |note: &&Note| note.about == about && alike(&note.text, text);
+        let same = |note: &&Note| note.about == about && note.says(text);
         let mut same = self.all.iter().rev().filter(same).peekable();
         let last = same.peek().copied();
-        let Some(note) = same.find(|note| note.stands()).or(last) else {
+        let Some(note) = same
+            .find(|note| note.stands())
+            .or(last)
+            .or_else(|| self.copied(about, text))
+        else {
             return Said::Never;
         };
         match note.standing {
@@ -562,17 +603,18 @@ impl Notes {
         pins.find(|note| note.is_message() && note.from == Some(number))
     }
 
-    /// What the message `number` kept that was put aside since, each with what
-    /// took its place, if anything did; then what it said again though that no
-    /// longer stood, each with what stands in its place: those are `true`.
-    /// ⚠ Not a pin that was only taken off: its message says what it did.
+    /// What the message `number` kept that was put aside since; then what it
+    /// said again though that no longer stood: those are `true`. Each with what
+    /// stands in its place now, if anything does. ⚠ Not with what took its
+    /// place first: corrected in turn, that would read as what holds.
+    /// A pin's removal can itself be excluded from the history.
     pub(super) fn gone_of(&self, number: usize) -> impl Iterator<Item = Gone<'_>> {
-        let kept = self.all.iter().filter(move |note| note.kept == number);
-        let kept = kept.filter_map(|note| match note.standing {
-            Standing::Replaced(by) => Some((note, self.get(by), false)),
-            Standing::Dropped if !note.is_message() => Some((note, None, false)),
-            _ => None,
+        let kept = self.all.iter().filter(move |note| {
+            note.put_aside()
+                && (!note.is_message() || note.from.is_some())
+                && note.came_from(number)
         });
+        let kept = kept.map(|note| (note, self.in_place_of(note), false));
         let again = self.again.iter().filter(move |(said, _)| *said == number);
         let again = again.filter_map(|(_, id)| self.get(*id));
         let again = again.filter(|note| note.put_aside());
@@ -586,9 +628,58 @@ impl Notes {
             .filter_map(|(_, id)| self.get(*id))
     }
 
+    /// Either the pin or the decision may come first. Match only pairs
+    /// involving a new note, while the original words are still available.
+    pub(super) fn link_pins<'a>(
+        &mut self,
+        start: usize,
+        message: impl Fn(usize) -> Option<&'a str>,
+    ) {
+        let new = &self.all[start..];
+        let decisions = new.iter().filter(|n| n.about == About::Decision);
+        let check = if decisions.clone().next().is_some() {
+            &self.all[..]
+        } else {
+            new
+        };
+        for pin in check
+            .iter()
+            .filter(|n| n.about == About::Pinned && n.stands())
+        {
+            let (number, text) = if pin.is_message() {
+                let Some(text) = message(pin.source()) else {
+                    continue;
+                };
+                (pin.source(), text)
+            } else {
+                (pin.kept, pin.text.as_str())
+            };
+            let text = decision_in(text);
+            let matched = if pin.id <= start {
+                decisions.clone().find(|note| note.says(text))
+            } else {
+                match self.said(About::Decision, text) {
+                    Said::Stands(note) | Said::Aside(note, _) => Some(note),
+                    _ => None,
+                }
+            };
+            if let Some(old) = matched
+                && !old.came_from(number)
+                && !self.again.contains(&(number, old.id))
+            {
+                self.again.push((number, old.id));
+            }
+        }
+    }
+
     /// The last note of another kind than `about` that said `text` and was
     /// put aside, where none of its kind says that now.
     pub(super) fn aside_as_another(&self, about: About, text: &str) -> Option<&Note> {
+        let text = if about == About::Pinned {
+            decision_in(text)
+        } else {
+            text
+        };
         let others = About::ALL.into_iter().filter(|other| *other != about);
         let aside = others.filter_map(|other| match self.said(other, text) {
             Said::Aside(old, _) => Some(old),
@@ -638,6 +729,7 @@ impl Notes {
                 note,
                 text,
                 why,
+                ..
             } = line;
             let reason = why.as_deref();
             // An agent does not say what the chat is for.
@@ -648,7 +740,7 @@ impl Notes {
             if note.is_none()
                 && let Some(old) = self.copied(about, &text)
             {
-                if old.put_aside() {
+                if old.put_aside() || found.latest(old.id) != old.id {
                     found.says_again(old);
                 } else if old.stands() {
                     found.said_again(old, person);
@@ -679,13 +771,14 @@ impl Notes {
                 }
                 continue;
             }
-            let named = named.filter(|note| note.stands());
+            let named = named.filter(|note| note.about == about);
             if let Some(note) = named {
-                if note.about == about && alike(&note.text, &text) && !note.new_reason(reason) {
+                if found.latest(note.id) == note.id && note.says(&text) && !note.new_reason(reason)
+                {
                     found.said_again(note, person);
                     continue;
                 }
-                if note.about == about && !person && note.by.is_none() {
+                if !person && note.by.is_none() {
                     if let Said::Aside(old, _) = self.said(about, &text) {
                         found.says_again(old);
                     }
@@ -709,16 +802,63 @@ impl Notes {
                     continue;
                 }
             }
-            let mut replaces = named.filter(|note| note.about == about);
+            let target = named.map(|old| old.id).or_else(|| {
+                note.filter(|id| {
+                    found
+                        .kept
+                        .iter()
+                        .any(|one| one.id == *id && one.about == about)
+                })
+            });
+            let mut replaces = target.map(|id| found.latest(id));
+            // Read earlier lines as already in force. Only an explicit correction
+            // of this chain can bring a superseded value back.
+            if let Some(at) = found.kept.iter().rposition(|one| {
+                one.about == about && repeats(about, &one.text, one.why.as_deref(), &text)
+            }) {
+                let id = found.kept[at].id;
+                if let Some(target) = replaces
+                    && found.latest(id) == id
+                {
+                    found.link(at, target);
+                    replaces = Some(found.latest(target));
+                }
+                let latest = found.latest(id);
+                let revised = replaces == Some(id)
+                    && reason.is_some_and(|why| {
+                        found.kept[at]
+                            .why
+                            .as_deref()
+                            .is_some_and(|old| !alike(old, why))
+                    });
+                if latest == id && !revised {
+                    if found.kept[at].why.is_none() {
+                        found.kept[at].why = why;
+                    }
+                    continue;
+                }
+                if replaces != Some(latest) {
+                    if !found.again.contains(&id) {
+                        found.again.push(id);
+                    }
+                    continue;
+                }
+            }
             match self.said(about, &text) {
+                Said::Stands(old) if found.latest(old.id) != old.id => {
+                    if replaces != Some(found.latest(old.id)) {
+                        found.says_again(old);
+                        continue;
+                    }
+                }
                 // A developer giving a different reason is revising the note.
                 // Keep the new source so exclusions apply to the right words.
                 Said::Stands(old)
                     if person
                         && old.new_reason(reason)
-                        && replaces.is_none_or(|named| named.id == old.id) =>
+                        && replaces.is_none_or(|id| id == old.id) =>
                 {
-                    replaces = Some(old);
+                    replaces = Some(old.id);
                 }
                 Said::Stands(note) if about == About::Done && reworked(note.source()) => {
                     found.settle(note.id);
@@ -730,7 +870,7 @@ impl Notes {
                 }
                 // Put back by the one that took its place, it is said anew.
                 Said::Aside(old, now)
-                    if now.is_none() || now.map(|now| now.id) != replaces.map(|note| note.id) =>
+                    if now.is_none() || now.map(|now| found.latest(now.id)) != replaces =>
                 {
                     found.says_again(old);
                     continue;
@@ -743,16 +883,6 @@ impl Notes {
                 Said::Over(_) if !person => continue,
                 Said::Never | Said::Aside(..) | Said::Over(_) => {}
             }
-            if let Some(kept) = found
-                .kept
-                .iter_mut()
-                .find(|kept| kept.about == about && alike(&kept.text, &text))
-            {
-                if kept.why.is_none() {
-                    kept.why = why;
-                }
-                continue;
-            }
             // What was put aside as something else still needs a warning.
             if let Some(old) = self.aside_as_another(about, &text) {
                 found.says_again(old);
@@ -763,19 +893,43 @@ impl Notes {
                 text,
                 why,
                 from: None,
-                replaces: replaces.map(|note| note.id),
+                linked: false,
+                replaces,
             });
         }
         found
     }
 
     fn copied(&self, about: About, text: &str) -> Option<&Note> {
-        let (label, body) = text.split_once("): ")?;
-        let (id, source) = label.rsplit_once(" (#")?;
-        let id = id.split_once(", said by ").map_or(id, |(id, _)| id);
-        let note = self.get(id.parse().ok()?)?;
-        let source = source.split(',').next()?.parse::<usize>().ok()?;
-        if note.about != about || note.source() != source {
+        let text = unquoted(text);
+        let text = text
+            .strip_prefix("- ")
+            .or_else(|| text.strip_prefix("It took the place of "))
+            .unwrap_or(text);
+        let (label, body) = text.split_once(": ")?;
+        let (label, source) = match label.strip_suffix(')').and_then(|s| s.rsplit_once("(#")) {
+            Some((label, source)) => (
+                label.trim_end(),
+                Some(source.split(',').next()?.parse::<usize>().ok()?),
+            ),
+            None => (label, None),
+        };
+        let id = label.split_once(", said by ").map_or(label, |(id, _)| id);
+        let note = match id.parse() {
+            Ok(id) => self.get(id)?,
+            // An attribution alone can refer to several notes from one reply.
+            Err(_) => {
+                let source = source?;
+                return self.all.iter().find(|note| {
+                    note.about == about
+                        && note.source() == source
+                        && (label.is_empty()
+                            || note.by.as_deref().is_some_and(|by| as_name(by) == label))
+                        && note.says(body)
+                });
+            }
+        };
+        if note.about != about || source.is_some_and(|source| note.source() != source) {
             return None;
         }
         // A copied line can include the status Telmoni appended to the text.
@@ -790,8 +944,7 @@ impl Notes {
                         && rest.ends_with("file changes undone, check the work")
             })
         };
-        (alike(&note.text, body) || matches(&note.whole()) || matches(&note.as_told(false)))
-            .then_some(note)
+        (note.says(body) || matches(&note.whole()) || matches(&note.as_told(false))).then_some(note)
     }
 }
 
@@ -819,6 +972,41 @@ pub(super) struct Found {
 }
 
 impl Found {
+    /// Follow only the corrections in this message, in order.
+    fn latest(&self, mut id: usize) -> usize {
+        for prior in &self.kept {
+            if prior.replaces == Some(id) {
+                id = prior.id;
+            }
+        }
+        id
+    }
+
+    /// A later numbered line can supply the target of an unnumbered one.
+    /// Keep intervening corrections in the order the writer gave them.
+    fn link(&mut self, at: usize, mut target: usize) {
+        let (early, later) = self.kept.split_at_mut(at + 1);
+        let first = &mut early[at];
+        if first.replaces.is_some() || first.id == target {
+            return;
+        }
+        for step in later.iter_mut().rev() {
+            if step.id != target {
+                continue;
+            }
+            match step.replaces {
+                Some(previous) if previous > first.id => target = previous,
+                _ => {
+                    first.replaces = step.replaces.replace(first.id);
+                    return;
+                }
+            }
+        }
+        if target < first.id {
+            first.replaces = Some(target);
+        }
+    }
+
     fn settle(&mut self, id: usize) {
         if !self.settled.contains(&id) {
             self.settled.push(id);
@@ -871,6 +1059,8 @@ pub(super) struct Kept {
     pub(super) why: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) from: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) linked: bool,
     /// The one it takes the place of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) replaces: Option<usize>,
@@ -892,7 +1082,7 @@ pub(super) fn explained(about: About, text: &str) -> (&str, Option<&str>) {
     if about == About::Pinned {
         return (text, None);
     }
-    let Some(inner) = text.strip_suffix(')') else {
+    let Some(inner) = sentence(text).strip_suffix(')') else {
         return (text, None);
     };
     let mut depth = 0;
@@ -918,6 +1108,54 @@ pub(super) fn explained(about: About, text: &str) -> (&str, Option<&str>) {
     (text, None)
 }
 
+/// Keep a pin verbatim but compare the decision it quotes.
+fn decision_in(text: &str) -> &str {
+    let body = match label(&Bare::of(text)) {
+        Some((About::Decision, _, body, _)) => body,
+        _ => text,
+    };
+    explained(About::Decision, body).0
+}
+
+fn sentence(text: &str) -> &str {
+    text.trim_end_matches(['.', '!', '?', ',', ';']).trim_end()
+}
+
+/// A quotation can surround the whole row or only the words after its label.
+fn unquoted(text: &str) -> &str {
+    let (open, close) = match text.chars().next() {
+        Some('“') => ('“', '”'),
+        Some('‘') => ('‘', '’'),
+        Some(mark @ ('"' | '\'' | '`')) => (mark, mark),
+        _ => return text,
+    };
+    sentence(text)
+        .strip_prefix(open)
+        .and_then(|inner| inner.strip_suffix(close))
+        .map_or(text, str::trim)
+}
+
+/// Compare a quotation with the same part of the note as the hand-over showed.
+fn repeats(about: About, original: &str, why: Option<&str>, text: &str) -> bool {
+    if alike(original, text) {
+        return true;
+    }
+    let quoted = unquoted(text);
+    let body = sentence(quoted).strip_suffix(SHORTENED).unwrap_or(quoted);
+    if !body.contains(" … ") && !body.ends_with('…') {
+        return quoted != text && alike(original, explained(about, quoted).0);
+    }
+    let whole = on_one_line(&with_why(original, why));
+    if whole.chars().count() <= LONGEST {
+        return false;
+    }
+    prefix_of(&whole, body)
+        || alike(
+            explained(about, &both_ends(&whole)).0,
+            explained(about, body).0,
+        )
+}
+
 /// `text` with the reason `why`, where one was given.
 fn with_why(text: &str, why: Option<&str>) -> String {
     match why {
@@ -935,6 +1173,7 @@ fn alike(one: &str, other: &str) -> bool {
         let closes = [
             '.', ',', ';', ':', '!', '?', ')', ']', '"', '\'', '`', '”', '’',
         ];
+        let text = unmarked(text);
         let bare = text.trim_start_matches(opens).trim_end_matches(closes);
         if !bare.is_empty() {
             return unmarked(bare);
@@ -949,6 +1188,7 @@ fn alike(one: &str, other: &str) -> bool {
     let bare = |text: &str| -> String {
         let text = text.to_lowercase();
         let mut result = String::new();
+        let mut open: Option<(&str, usize)> = None;
         let mut words = text.split_whitespace().peekable();
         while let Some(token) = words.next() {
             if !result.is_empty()
@@ -960,12 +1200,42 @@ fn alike(one: &str, other: &str) -> bool {
             if !result.is_empty() {
                 result.push(' ');
             }
-            if let Some((key, value)) = token.split_once('=') {
-                result.push_str(word(key));
-                result.push('=');
-                result.push_str(word(value));
-            } else {
-                result.push_str(word(token));
+            // Emphasis can span an assignment. Preserve the separator and
+            // compare punctuation used as a value in its own right.
+            for (part, piece) in token.splitn(2, '=').enumerate() {
+                if part > 0 {
+                    result.push('=');
+                }
+                let token = word(piece);
+                // A pair can surround several words. Keep an unmatched
+                // opening mark, as in *args, until we see its other half.
+                // ⚠ Asterisks get miscounted, as in ***two spaces**: any
+                // run of them closes another.
+                if let Some((mark, start)) = open
+                    && let Some(end) = match mark.starts_with('*') {
+                        true => {
+                            Some(token.trim_end_matches('*')).filter(|end| end.len() < token.len())
+                        }
+                        false => token.strip_suffix(mark),
+                    }
+                    && !end.is_empty()
+                    && !end.starts_with(mark)
+                    && !end.ends_with(mark)
+                {
+                    result.replace_range(start..start + mark.len(), "");
+                    result.push_str(word(end));
+                    open = None;
+                    continue;
+                }
+                if let Some(mark) = EMPHASIS.into_iter().find(|mark| token.starts_with(mark))
+                    && let Some(rest) = token.strip_prefix(mark)
+                    && !rest.is_empty()
+                    && !rest.starts_with(mark)
+                    && !rest.ends_with(mark)
+                {
+                    open = Some((mark, result.len()));
+                }
+                result.push_str(token);
             }
         }
         result
@@ -973,13 +1243,31 @@ fn alike(one: &str, other: &str) -> bool {
     !one.is_empty() && (one == other || (!one.trim().is_empty() && bare(one) == bare(other)))
 }
 
+// The longest first: bold italics would else leave an asterisk behind.
+const EMPHASIS: [&str; 5] = ["***", "**", "*", "__", "_"];
+
 /// `text` without the marks that set all of it in bold or the like: a pair of
 /// them, the same before and behind. ⚠ One alone is a sign of what is said, as
 /// in `*args`, and so are two underscores around a name.
 fn unmarked(text: &str) -> &str {
-    let pair = ["**", "*", "_"].into_iter().find_map(|mark| {
+    // ⚠ Asterisks get miscounted, as in ***two spaces**: a run at each end
+    // is emphasis where none is within and the words reach both.
+    let inner = text.trim_start_matches('*');
+    let within = inner.trim_end_matches('*');
+    if inner.len() < text.len()
+        && within.len() < inner.len()
+        && !within.contains('*')
+        && within == within.trim()
+        && !within.is_empty()
+    {
+        return within;
+    }
+    let pair = EMPHASIS.into_iter().find_map(|mark| {
         let inner = text.strip_prefix(mark)?.strip_suffix(mark)?;
-        let apart = !inner.is_empty() && !inner.starts_with(mark) && !inner.ends_with(mark);
+        let apart = !inner.is_empty()
+            && (mark != "__" || inner.contains(char::is_whitespace))
+            && !inner.starts_with(mark)
+            && !inner.split_whitespace().any(|word| word.ends_with(mark));
         apart.then_some(inner)
     });
     pair.unwrap_or(text)
@@ -987,21 +1275,34 @@ fn unmarked(text: &str) -> &str {
 
 /// Recover a shortened line or the reason an older record left in the
 /// original message. A match belongs to just one note from that message.
-fn whole_of(kept: &Kept, said: &mut Vec<Labelled>) -> Option<Labelled> {
-    let short = kept.text.chars().count();
-    let begins = kept.text.strip_suffix('…').filter(|_| short == LONGEST + 1);
+fn whole_of<'a>(kept: &Kept, said: &mut Vec<Labelled<'a>>) -> Option<Labelled<'a>> {
     let at = said.iter().position(|line| {
         if line.about != kept.about {
             return false;
         }
-        if line.text == kept.text {
-            return true;
-        }
-        let longer = line.text.chars().count() > LONGEST;
-        let same = begins.is_some_and(|begins| line.text.starts_with(begins));
-        longer && (same || both_ends(&line.text) == kept.text)
+        // ⚠ An older record shortened the line with its reason still in it:
+        // left as it is, the note would not be known when it is said again.
+        line.text == kept.text
+            || shortened(&line.text, &kept.text)
+            || line
+                .unsplit
+                .is_some_and(|whole| shortened(whole, &kept.text))
     })?;
     Some(said.remove(at))
+}
+
+/// The first records kept a prefix. Later ones kept both ends.
+fn shortened(whole: &str, short: &str) -> bool {
+    if whole.chars().count() <= LONGEST {
+        return false;
+    }
+    prefix_of(whole, short) || both_ends(whole) == short
+}
+
+fn prefix_of(whole: &str, short: &str) -> bool {
+    short
+        .strip_suffix('…')
+        .is_some_and(|prefix| prefix.chars().count() == LONGEST && whole.starts_with(prefix))
 }
 
 /// A line as it is without what marks it as part of a list or a heading.
@@ -1073,6 +1374,11 @@ fn label<'l>(line: &Bare<'l>) -> Option<(About, Option<usize>, &'l str, bool)> {
         if let Some(about) = About::named(bare)
             && !(number.is_some() && counted(bare))
         {
+            // The same label said twice is still the one line.
+            let said = match colon(said) {
+                Some((again, inner)) if About::named(again.trim()) == Some(about) => inner,
+                _ => said,
+            };
             return Some((about, number, said, false));
         }
     }
@@ -1096,14 +1402,15 @@ const MARKS: [char; 3] = ['*', '_', '`'];
 /// that set either apart.
 fn colon(text: &str) -> Option<(&str, &str)> {
     let (label, rest) = text.split_once(':')?;
-    // Marks that open before the label and close it are its own; those that do
-    // not close there end the line, and are no part of it either.
-    let closed = rest.trim_start_matches(MARKS);
-    let open = label.starts_with(['*', '_']) && closed.len() == rest.len();
-    let said = if open {
-        closed.trim_end_matches(['*', '_'])
+    // The closing mark can precede the colon, follow it or end the line.
+    let bare = label.trim_start_matches(MARKS);
+    let mark = &label[..label.len() - bare.len()];
+    let said = if !mark.is_empty() && !bare.ends_with(mark) {
+        rest.strip_prefix(mark)
+            .or_else(|| sentence(rest).strip_suffix(mark))
+            .unwrap_or(rest)
     } else {
-        closed
+        rest
     };
     Some((label.trim_matches(MARKS), unmarked(said.trim())))
 }
@@ -1146,7 +1453,7 @@ pub(super) fn both_ends(text: &str) -> String {
 }
 
 /// A line of a message that says itself what it is.
-struct Labelled {
+struct Labelled<'a> {
     about: About,
     /// `Answered N:` can only resolve a question.
     answer: bool,
@@ -1155,9 +1462,12 @@ struct Labelled {
     text: String,
     /// The reason given inline or on the lines below.
     why: Option<String>,
+    /// The line with the reason it gives in brackets still in it, as an
+    /// older record kept it: none where it gives no such reason.
+    unsplit: Option<&'a str>,
 }
 
-impl Labelled {
+impl Labelled<'_> {
     fn explain(&mut self, why: &str) {
         if !why.chars().any(char::is_alphanumeric) {
             return;
@@ -1174,7 +1484,7 @@ impl Labelled {
 /// begins with the word for it and a colon, or in the list right below such a
 /// heading; each with the reason that follows it. ⚠ Not what is quoted or in a
 /// block of code: that is said of something else.
-fn labelled(said: &str) -> Vec<Labelled> {
+fn labelled(said: &str) -> Vec<Labelled<'_>> {
     let mut found = Vec::<Labelled>::new();
     let (mut fenced, mut under) = (false, None);
     // Whether the last line said such a thing, or why, and whether it is right
@@ -1246,7 +1556,8 @@ fn labelled(said: &str) -> Vec<Labelled> {
             (Some(false), About::Done) if note.is_none() => (About::Todo, false),
             _ => (about, answer),
         };
-        let (text, why) = explained(about, text.trim());
+        let whole = text.trim();
+        let (text, why) = explained(about, whole);
         // One that says it is done need say no more.
         let says = text.chars().any(char::is_alphanumeric);
         if about != About::Pinned && (says || about == About::Done && note.is_some()) {
@@ -1260,6 +1571,7 @@ fn labelled(said: &str) -> Vec<Labelled> {
                 note,
                 text: text.to_owned(),
                 why: why.map(str::to_owned),
+                unsplit: why.map(|_| whole),
             });
             says_why = true;
         }
@@ -1338,6 +1650,46 @@ mod tests {
         }
     }
 
+    /// ⚠ A record of before shortened a long line with the reason it gives
+    /// still in it, and the cut can fall in that reason: read again, the note
+    /// is what its message decided with the reason beside it, and saying the
+    /// line once more after a correction does not make it stand.
+    #[test]
+    fn a_shortened_line_of_an_older_record_keeps_its_reason_apart() {
+        let long = format!("{}LATER {}end", "a ".repeat(300), "b ".repeat(300));
+        let brief = format!("{}LATER", "a ".repeat(237));
+        let lengthy = format!("{}so support asked", "the importer reads it, ".repeat(9));
+        for (text, why) in [
+            (&long, "the linter wants it"),
+            (&long, lengthy.as_str()),
+            (&brief, "the linter wants it"),
+            (&brief, lengthy.as_str()),
+        ] {
+            let whole = format!("{text} (reason: {why})");
+            assert!(whole.chars().count() > LONGEST, "{whole}");
+            let said = format!("Here it is.\nDecision: {whole}\nTo do: test it");
+            let begins: String = whole.chars().take(LONGEST).collect();
+            for short in [format!("{begins}…"), both_ends(&whole)] {
+                let mut notes = Notes::default();
+                let row = json!({ "by": "fake", "text": said, "kept": [
+                    { "id": 1, "about": "decision", "text": short },
+                    { "id": 2, "about": "todo", "text": "test it" } ] });
+                notes.heed(&row, 2, Some("Fake"));
+                let note = notes.get(1).unwrap();
+                assert_eq!(
+                    (note.text.as_str(), note.why.as_deref()),
+                    (text.as_str(), Some(why)),
+                    "{short}"
+                );
+                let corrected = json!({ "note": { "id": 3, "about": "decision",
+                    "text": "short", "replaces": 1 } });
+                notes.heed(&corrected, 3, None);
+                let again = notes.found(&said, false);
+                assert_eq!((again.kept, again.again), (vec![], vec![1]), "{short}");
+            }
+        }
+    }
+
     #[test]
     fn the_delimiter_is_part_of_the_decision() {
         assert!(!alike("delimiter=','", "delimiter=';'"));
@@ -1387,6 +1739,7 @@ mod tests {
         notes.heed(&note(2, "use tabs", Some(1)), 2, None);
         for said in [
             "**Decision: use spaces**",
+            "**Decision: use spaces**.",
             "Decision: *use spaces*",
             "Decision: use _spaces_",
             "__Decision:__ **use spaces**",
@@ -1401,6 +1754,70 @@ mod tests {
         // Said while it stood, a message is known to have said it.
         let found = notes.found("Decision: use tabs", false);
         assert_eq!((found.kept.len(), found.echoed), (0, vec![2]));
+    }
+
+    #[test]
+    fn emphasis_across_words_and_a_punctuated_reason_do_not_change_a_decision() {
+        let mut notes = Notes::default();
+        notes.heed(
+            &json!({"note":{"id":1,"about":"decision","text":"use two spaces"}}),
+            1,
+            None,
+        );
+        notes.heed(
+            &json!({"note":{"id":2,"about":"decision","text":"use tabs","replaces":1}}),
+            2,
+            None,
+        );
+        for said in [
+            "use **two spaces**.",
+            "use **two spaces.**",
+            "use __two spaces__",
+            "use two **spaces.**",
+            "use ***two spaces***",
+            "***use two spaces***.",
+            "use two ***spaces***",
+            "**use** **two spaces**",
+            "***use two spaces**",
+            "**use two spaces***",
+            "use *two spaces**.",
+            "use ***two spaces**",
+            "Decision: use two spaces",
+            "**Decision:** use **two spaces**",
+            "use *two spaces* (why: style).",
+            "use _two spaces_ (reason: style (v2))!",
+            "use two spaces (reason: a different reason).",
+        ] {
+            for person in [false, true] {
+                let found = notes.found(&format!("Decision: {said}"), person);
+                assert_eq!((found.kept, found.again), (vec![], vec![1]), "{said}");
+            }
+        }
+        assert!(alike("use snake_case", "use _snake_case_"));
+        assert!(!alike("use *args", "use args"));
+        assert!(!alike("use __init__", "use init"));
+        assert!(!alike("use **kwargs", "use kwargs"));
+        assert!(!alike("pass ***", "pass **"));
+        assert!(!alike("pass *args and **kwargs", "pass args and kwargs"));
+        assert_eq!(
+            labelled("Decision: Decision 1: tabs")[0].text,
+            "Decision 1: tabs"
+        );
+        assert_eq!(labelled("To do: Decision: tabs")[0].text, "Decision: tabs");
+        assert!(alike("set tab_width=2", "set **tab_width=2**."));
+        assert!(alike("set tab_width=2", "**set tab_width=2**."));
+        assert!(alike("set tab_width=2", "set **tab_width**=**2**"));
+        assert!(alike("set delimiter=','", "set **delimiter=','**"));
+        assert!(!alike("set **delimiter=','**", "set **delimiter=';'**"));
+        assert_eq!(
+            labelled("**Decision**: use __init__")[0].text,
+            "use __init__"
+        );
+        assert_eq!(labelled("Decision:*args")[0].text, "*args");
+        assert_eq!(
+            explained(About::Decision, "call f(x)."),
+            ("call f(x).", None)
+        );
     }
 
     /// What a line after `/note` asks for is told by its first word, with a
@@ -1770,6 +2187,197 @@ mod tests {
             false,
         );
         assert_eq!((copied.kept, copied.again), (vec![], vec![1]));
+        for body in [short.as_str(), short.strip_suffix(SHORTENED).unwrap()] {
+            for person in [false, true] {
+                let repeated = notes.found(&format!("Decision: {body}"), person);
+                assert_eq!((repeated.kept, repeated.again), (vec![], vec![1]));
+            }
+            assert!(matches!(
+                notes.said(About::Decision, body),
+                Said::Aside(_, Some(_))
+            ));
+        }
+        let row = format!("1, said by Fake (#2): {short}");
+        assert!(matches!(
+            notes.said(About::Decision, &row),
+            Said::Aside(_, Some(_))
+        ));
+    }
+
+    #[test]
+    fn quotation_marks_do_not_turn_a_shortened_note_into_a_new_decision() {
+        for given in [
+            format!("Decision: CSV (reason: {}support)", "legacy ".repeat(90)),
+            format!("Decision: {}CSV (reason: support)", "word ".repeat(130)),
+        ] {
+            let mut notes = Notes::default();
+            let first = notes.found(&given, false);
+            notes.heed(&json!({"kept":first.kept}), 2, Some("Fake"));
+            let short = notes.get(1).unwrap().as_told(false);
+            notes.heed(
+                &json!({"note":{"id":2,"about":"decision","text":"JSON","replaces":1}}),
+                3,
+                None,
+            );
+            for body in [&*short, short.strip_suffix(SHORTENED).unwrap()] {
+                for line in [
+                    format!("\"{body}\""),
+                    format!("`{body}`."),
+                    format!("“- 1, said by Fake (#2): {body}”"),
+                    format!("1 (#2): \"{body}\""),
+                    format!("1: {body}"),
+                    format!("Fake (#2): {body}"),
+                ] {
+                    for person in [false, true] {
+                        let found = notes.found(&format!("Decision: {line}"), person);
+                        assert_eq!((found.kept, found.again), (vec![], vec![1]), "{line}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shortened_decision_with_a_short_reason_is_also_recognized() {
+        let mut notes = Notes::default();
+        let given = format!("Decision: {}end (reason: style)", "word ".repeat(130));
+        let found = notes.found(&given, false);
+        notes.heed(&json!({"kept":found.kept}), 2, Some("Fake"));
+        let short = notes.get(1).unwrap().as_told(false);
+        notes.heed(
+            &json!({"note":{"id":2,"about":"decision","text":"JSON","replaces":1}}),
+            3,
+            None,
+        );
+        for line in [
+            short.strip_suffix(SHORTENED).unwrap().to_owned(),
+            format!("{short}."),
+            format!("- 1, said by Fake (#2): {short}"),
+            format!("It took the place of 1, said by Fake (#2): {short}"),
+        ] {
+            let again = notes.found(&format!("Decision: {line}"), false);
+            assert_eq!((again.kept, again.again), (vec![], vec![1]), "{line}");
+            let (body, _) = explained(About::Decision, &line);
+            assert!(matches!(
+                notes.said(About::Decision, body),
+                Said::Aside(_, Some(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn successive_corrections_in_one_message_form_one_chain() {
+        for person in [false, true] {
+            for said in [
+                "Decision 1: spaces\nDecision 1: four spaces",
+                "Decision 1: spaces\nDecision 2: four spaces",
+                "Decision: spaces\nDecision 1: spaces\nDecision 1: four spaces",
+            ] {
+                let mut notes = Notes::default();
+                let by = (!person).then_some("Fake");
+                let first = notes.found("Decision: tabs", person);
+                notes.heed(&json!({"kept":first.kept}), 1, by);
+                let found = notes.found(said, person);
+                let pairs: Vec<_> = found
+                    .kept
+                    .iter()
+                    .map(|one| (one.id, one.replaces))
+                    .collect();
+                assert_eq!(pairs, [(2, Some(1)), (3, Some(2))]);
+                notes.heed(&json!({"text":said,"kept":found.kept}), 2, by);
+                assert_eq!(notes.all().iter().filter(|n| n.stands()).count(), 1);
+                let now = notes.in_place_of(notes.get(1).unwrap()).unwrap();
+                assert_eq!((now.id, now.text.as_str()), (3, "four spaces"));
+                assert_eq!(notes.found("Decision: spaces", person).again, [2]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_numbered_correction_can_restore_an_earlier_value_in_the_same_reply() {
+        for person in [false, true] {
+            let by = (!person).then_some("Fake");
+            for (said, history) in [
+                (
+                    "Decision 1: spaces\nDecision 2: tabs",
+                    vec!["tabs", "spaces", "tabs"],
+                ),
+                (
+                    "Decision 1: spaces\nDecision 1: tabs",
+                    vec!["tabs", "spaces", "tabs"],
+                ),
+                (
+                    "Decision: four spaces\nDecision 1: spaces\nDecision 1: four spaces",
+                    vec!["tabs", "four spaces", "spaces", "four spaces"],
+                ),
+                (
+                    "Decision 1: spaces\nDecision 2: four spaces\nDecision 3: spaces",
+                    vec!["tabs", "spaces", "four spaces", "spaces"],
+                ),
+            ] {
+                let mut notes = Notes::default();
+                let first = notes.found("Decision: tabs", person);
+                notes.heed(&json!({"kept":first.kept}), 1, by);
+                let found = notes.found(said, person);
+                notes.heed(&json!({"kept":found.kept, "text":said}), 2, by);
+                let chain: Vec<_> = notes.all().iter().map(|n| n.text.as_str()).collect();
+                assert_eq!(chain, history, "{said}");
+                for note in notes.all() {
+                    let next = if note.id == history.len() {
+                        Standing::Stands
+                    } else {
+                        Standing::Replaced(note.id + 1)
+                    };
+                    assert_eq!(note.standing, next, "{said}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_numbered_line_restores_a_value_from_this_reply() {
+        let notes = Notes::default();
+        for person in [false, true] {
+            let restored =
+                notes.found("Decision: tabs\nDecision: spaces\nDecision 2: tabs", person);
+            let links: Vec<_> = restored.kept.iter().map(|note| note.replaces).collect();
+            assert_eq!(links, [None, Some(1), Some(2)]);
+            let repeated =
+                notes.found("Decision: tabs\nDecision 1: spaces\nDecision: tabs", person);
+            assert_eq!(repeated.again, [1]);
+            assert_eq!(repeated.kept.len(), 2);
+            let revised = notes.found(
+                "Decision: tabs\nDecision 1: spaces (reason: style)\nDecision 2: spaces (reason: lint)",
+                person,
+            );
+            assert_eq!(revised.kept[1].why.as_deref(), Some("style"));
+            assert_eq!(revised.kept[2].why.as_deref(), Some("lint"));
+            assert_eq!(revised.kept[2].replaces, Some(2));
+        }
+    }
+
+    #[test]
+    fn older_corrections_of_the_same_note_in_one_reply_are_read_in_order() {
+        let mut notes = Notes::default();
+        notes.heed(
+            &json!({"kept": [{"id":1,"about":"decision","text":"tabs"}]}),
+            2,
+            Some("Fake"),
+        );
+        notes.heed(
+            &json!({"kept": [
+                {"id":2,"about":"decision","text":"spaces","replaces":1},
+                {"id":3,"about":"decision","text":"four spaces","replaces":1}
+            ]}),
+            4,
+            Some("Fake"),
+        );
+        let now = notes.get(3).unwrap();
+        assert!(now.stands());
+        assert_eq!(
+            notes.before(now),
+            [notes.get(2).unwrap(), notes.get(1).unwrap()]
+        );
     }
 
     /// The rows of a record give the same notes as when they were written: one

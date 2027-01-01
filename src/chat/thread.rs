@@ -98,17 +98,14 @@ impl Record {
     /// word of a note that came from such a one: as a pin of the line that
     /// keeps a note is, however many lines lie between. A note is from a
     /// message before the one that keeps it: this ends.
-    pub(super) fn rests_on(&self, number: usize, kept: &dyn Fn(usize) -> bool) -> bool {
-        if kept(number) {
-            return true;
+    pub(super) fn rests_on(&self, mut number: usize, kept: &dyn Fn(usize) -> bool) -> bool {
+        while !kept(number) {
+            let Some(from) = self.notes.source_of(number) else {
+                return false;
+            };
+            number = from;
         }
-        let told = number.checked_sub(1).and_then(|at| self.entries.get(at));
-        if !matches!(told, Some(Entry::Told(_))) {
-            return false;
-        }
-        let notes = self.notes.all().iter().filter(|note| note.kept == number);
-        let mut from = notes.filter_map(|note| note.from.filter(|from| *from < number));
-        from.any(|from| self.rests_on(from, kept))
+        true
     }
 
     /// Whether `note` was kept by a message, or came from one, that
@@ -134,14 +131,25 @@ impl Record {
     /// The line of `told` as the agent `id` may read it, with the names of its
     /// files or, `unnamed`, without. ⚠ It names a turn by what was asked for
     /// it: a message kept from that agent is named by its number instead.
-    pub(super) fn told_to(&self, id: &str, told: &Told, unnamed: bool) -> String {
+    pub(super) fn told_to(&self, id: &str, number: usize, told: &Told, unnamed: bool) -> String {
         let line = if unnamed { &told.unnamed } else { &told.line };
+        let mut line = line.clone();
+        // The announcement of a public correction can name a private
+        // predecessor. Only redact the reference Telmoni itself wrote.
+        if line.contains(", in the place of note ")
+            && let Some(old) =
+                self.notes.all().iter().find(|old| {
+                    old.since == number && matches!(old.standing, Standing::Replaced(_))
+                })
+            && self.withholds(old, id)
+        {
+            line = line.replacen(&format!(", in the place of note {}", old.id), "", 1);
+        }
         // One written before a line said which message it quotes may quote any.
         let of = match told.asked {
             Some(number) => [number].into(),
             None => self.hidden.numbers(),
         };
-        let mut line = line.clone();
         for number in of {
             let said = number.checked_sub(1).and_then(|at| self.entries.get(at));
             if let Some(Entry::Developer { text, .. }) = said
@@ -343,14 +351,22 @@ impl Chat<'_> {
     }
 
     /// The note `id`, where it still stands: else why nothing is done is said.
+    /// ⚠ With what stands there now, where what took its place was corrected in
+    /// turn: named alone, that one would read as the note to correct.
     fn standing_note(&self, screen: &mut Screen<'_, '_>, id: usize) -> Result<Option<&Note>> {
-        let why = match self.record.notes.get(id) {
+        let notes = &self.record.notes;
+        let why = match notes.get(id) {
             Some(note) if note.stands() => return Ok(Some(note)),
-            Some(Note {
-                standing: Standing::Replaced(by),
-                ..
-            }) => format!("note {by} took the place of note {id}"),
-            Some(_) => format!("note {id} no longer stands"),
+            Some(note) => match (note.standing, notes.in_place_of(note)) {
+                (Standing::Replaced(by), Some(now)) if now.id != by => format!(
+                    "note {by} took the place of note {id}, and note {} stands there now",
+                    now.id
+                ),
+                (Standing::Replaced(by), Some(_)) => {
+                    format!("note {by} took the place of note {id}")
+                }
+                _ => format!("note {id} no longer stands"),
+            },
             None => format!("there is no note {id}"),
         };
         screen.aside(&format!("({why}: /note lists them; nothing was changed)"))?;
@@ -435,7 +451,8 @@ impl Chat<'_> {
                 }
             }
         }
-        // ⚠ Only guessed at, the message is no reason to keep this from any.
+        // A guessed source is not evidence that the message said this.
+        let linked = about == About::Decision && from.is_some();
         let open = |number: &usize| self.kept_from(*number).is_none();
         let from = from.or_else(|| self.record.last_said().filter(open));
         let id = self.record.notes.next();
@@ -460,6 +477,7 @@ impl Chat<'_> {
             text: body.to_owned(),
             why: why.map(str::to_owned),
             from,
+            linked,
             replaces,
         };
         self.tell_all(screen, line.clone(), "note", json!(kept))?;
@@ -740,13 +758,16 @@ impl Chat<'_> {
             short => format!("{short} (whole in /thread {})", note.kept),
         };
         let from = format!(" ({})", self.came_from(note.source()));
-        let by = note.by.as_ref().map_or_else(String::new, |by| {
-            format!(
+        // ⚠ One that was put aside cannot be made theirs: it never stands again.
+        let by = match &note.by {
+            Some(by) if note.put_aside() => format!(", said by {}", printable(by)),
+            Some(by) => format!(
                 ", said by {}: /note {} keep makes it yours",
                 printable(by),
                 note.id
-            )
-        });
+            ),
+            None => String::new(),
+        };
         let done = self.progress(note, None);
         format!("{}. {text}{from}{by}{done}", note.id)
     }
@@ -795,24 +816,38 @@ impl Chat<'_> {
         };
         let notes = &self.record.notes;
         let pin = notes.pin_of(number).filter(|pin| pin.stands());
-        // ⚠ Never the pin of another message, which has that message's number.
         let noted = notes.get(number).filter(|_| !rest.starts_with('#'));
         let noted = noted.filter(|note| note.stands() && note.about == About::Pinned);
+        // ⚠ Never the pin of another message, which has that message's number:
+        // /note lists it under this one, so which message's it is is said.
+        let elsewhere = noted.filter(|note| note.is_message());
+        let elsewhere = elsewhere.and_then(|note| note.from);
+        let elsewhere = elsewhere.filter(|from| *from != number);
         let noted = noted.filter(|note| !note.is_message());
         // One number can be two pins: the message's goes, and the other is
         // named, as it stays.
-        let other = noted.filter(|_| pin.is_some()).map(|_| ());
-        let Some(id) = pin.or(noted).map(|note| note.id) else {
-            return screen.aside(&format!(
-                "(nothing pinned by the number {number}: /note lists what is)"
-            ));
-        };
-        self.mark(screen, id, Deed::Drop, None)?;
-        match other {
-            Some(_) => screen.aside(&format!(
+        let stays = match (pin, noted, elsewhere) {
+            (Some(_), Some(_), _) => Some(format!(
                 "(note {number} is a pinned instruction, and stays: /note {number} drop takes \
                  that off)"
             )),
+            (Some(_), None, Some(from)) => Some(format!(
+                "(note {number} is the pin of #{from}, and stays: /unpin {from} takes that off)"
+            )),
+            _ => None,
+        };
+        let Some(id) = pin.or(noted).map(|note| note.id) else {
+            return screen.aside(&match elsewhere {
+                Some(from) => format!(
+                    "(note {number} is the pin of #{from}: /unpin {from} takes that off; nothing \
+                     was changed)"
+                ),
+                None => format!("(nothing pinned by the number {number}: /note lists what is)"),
+            });
+        };
+        self.mark(screen, id, Deed::Drop, None)?;
+        match stays {
+            Some(stays) => screen.aside(&stays),
             None => Ok(()),
         }
     }

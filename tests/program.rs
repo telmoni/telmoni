@@ -2126,6 +2126,100 @@ fn what_stands_and_why_reaches_other_agents_once_the_chat_is_opened_again() {
     }
 }
 
+// Pins, a pin that was taken off and a correction that was corrected in turn
+// outlast the program: once the chat is opened again, an agent new to it is
+// told what stands now under every message that decided otherwise, and saying
+// the first decision again brings nothing back.
+#[test]
+fn pins_and_corrections_hold_once_the_chat_is_opened_again() {
+    use support::{opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let kept = |name: &str| sandbox.root.join(format!("to-{name}"));
+    let path = added_agent(&sandbox, &hello_agent());
+    for (id, title, says) in [
+        ("one", "One", "Got it."),
+        ("two", "Two", "Decision: use tabs"),
+    ] {
+        let steps = answering(
+            &kept(id),
+            opening_as(title, serde_json::Value::Null),
+            &[says],
+        );
+        another_agent(&sandbox, &path, id, &steps);
+    }
+    let first = typed(
+        &sandbox,
+        &["chat", "--agent", "one"],
+        &path,
+        b"Decision: use tabs\n\
+          /pin 1\n\
+          /pin never push to main\n\
+          /pin keep the public API stable\n\
+          /note 1: use spaces\n\
+          /note 5: use four spaces\n\
+          /unpin 4\n",
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+
+    let listed = stdout(&sandbox.run(&["resume"], &[]));
+    let id = listed.lines().nth(1).unwrap();
+    let id = id.split_whitespace().next().unwrap();
+    let reopened = typed(
+        &sandbox,
+        &["resume", id, "--agent", "two"],
+        &path,
+        b"/note\n/thread 1\n/unpin 2\n/note 1: use tabs after all\nwrite it\nyes\n/note\n",
+    );
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    let (shown, beside) = (stdout(&reopened), stderr(&reopened));
+    // Listed twice, the same: what Two said again was not kept.
+    let stands = "Decisions\n  6. use four spaces (#2)\nPinned\n  2. #1, whole: Decision: use tabs \
+                  (its decision 1 no longer stands)\n  3. never push to main (#2)\nNo longer \
+                  standing\n  1. use tabs (#1) [note 5 took its place]\n  5. use spaces (#2) [note \
+                  6 took its place]\n  4. keep the public API stable (#2) [taken off]\n";
+    assert_eq!(shown.matches(stands).count(), 2, "{shown}");
+    let marked = "(⚠ Its decision 1 no longer stands: 6 took its place.)\n";
+    for said in [
+        marked,
+        "(note 2 is the pin of #1: /unpin 1 takes that off; nothing was changed)\n",
+        "(note 5 took the place of note 1, and note 6 stands there now: /note lists them; nothing \
+         was changed)\n",
+        "(⚠ this says note 1 again, which no longer stands: that stays so; /note lists them)\n",
+    ] {
+        assert!(beside.contains(said), "{said}\n{beside}");
+    }
+
+    let sent = prompts(&kept("two"));
+    assert_eq!(sent.len(), 1, "{beside}");
+    let told = &sent[0][0];
+    let (_, stands) = told
+        .split_once("until the developer confirms it.\n")
+        .unwrap();
+    let (stands, after) = stands.split_once("\nWhat has happened").unwrap();
+    assert_eq!(
+        stands,
+        "Decisions:\n- 6 (#2): use four spaces\n\
+         \x20 It took the place of 5 (#2): use spaces\n\
+         \x20 It took the place of 1 (#1): use tabs\n\
+         Pinned:\n- 2: #1, by the developer, whole:\n> Decision: use tabs\n\
+         \x20 (⚠ Its decision 1 no longer stands: 6 took its place.)\n\
+         - 3 (#2): never push to main\n\
+         No longer standing, whatever is said of it below:\n\
+         - 4 (#2): keep the public API stable\n\n\
+         The task, as the developer first put it:\nDecision: use tabs\n\
+         \x20 (⚠ Its decision 1 no longer stands: 6 took its place.)\n",
+        "{told}"
+    );
+    for said in [
+        "- #1 The developer, to One: Decision: use tabs\n  (⚠ Its decision 1 no longer stands: 6 \
+         took its place.)\n",
+        "): use spaces\n  (⚠ Its decision 5 no longer stands: 6 took its place.)\n",
+    ] {
+        assert!(after.contains(said), "{said}\n{told}");
+    }
+    assert!(!told.contains("5 took its place"), "{told}");
+}
+
 #[test]
 fn reopening_a_chat_keeps_work_linked_to_its_plan_and_its_completion() {
     use support::{opening_as, prompts};
@@ -6004,6 +6098,52 @@ fn requesting_a_screen_on_a_pipe_preserves_the_line_chat() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out), "Fake 1.0\nhi there\n");
     assert!(!stderr(&out).contains('\x1b'));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_and_line_chat_give_the_same_pin_and_correction_replies() {
+    use std::io::Write;
+    for command in ["chat", "chat --screen"] {
+        let sandbox = Sandbox::new();
+        let path = added_agent(&sandbox, &hello_agent());
+        let mut chat = at_a_terminal_after(
+            &sandbox,
+            &path,
+            "export TERM=xterm; /bin/stty rows 35 cols 180",
+            command,
+        );
+        let mut keys = chat.stdin.take().unwrap();
+        let screen = chat.stdout.as_ref().unwrap();
+        read_until(screen, "Fake 1.0");
+        for (input, reply) in [
+            ("hello", "hi there"),
+            ("/pin #2", "(pinned #2, whole (note 1)"),
+            (
+                "/unpin 1",
+                "(note 1 is the pin of #2: /unpin 2 takes that off; nothing was changed)",
+            ),
+            ("/pin 1", "(pinned #1, whole (note 2)"),
+            (
+                "/unpin 1",
+                "(note 1 is the pin of #2, and stays: /unpin 2 takes that off)",
+            ),
+            ("/unpin #2", "(unpinned #2"),
+            ("/pin use tabs", "(kept a pinned instruction (note 3"),
+            ("/note 3: spaces", "in the place of note 3): spaces"),
+            ("/note 4 drop", "(took note 4, a pinned instruction, off"),
+            (
+                "/note 3 keep",
+                "(note 3 no longer stands: /note lists them; nothing was changed)",
+            ),
+        ] {
+            writeln!(keys, "{input}").unwrap();
+            read_until(screen, reply);
+        }
+        writeln!(keys, "/quit").unwrap();
+        let out = output_of(chat);
+        assert!(out.status.success(), "{}", stdout(&out));
+    }
 }
 
 #[cfg(target_os = "linux")]

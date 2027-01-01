@@ -257,7 +257,11 @@ impl Record {
             Entry::Told(told) if told.late => text(line, "signed"),
             _ => None,
         };
+        let start = self.notes.all().len();
         self.notes.heed(line, number, by);
+        self.notes.link_pins(start, |source| {
+            self.entries.get(source.checked_sub(1)?).map(Entry::text)
+        });
         match heeds(line) {
             Some((id, true)) => {
                 self.reviewers.insert(id.to_owned());

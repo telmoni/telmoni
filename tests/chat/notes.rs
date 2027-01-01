@@ -349,6 +349,43 @@ fn a_pin_is_told_until_it_is_taken_off() {
     assert!(told.contains("The developer unpinned #2\n"), "{told}");
 }
 
+#[test]
+fn only_the_developer_can_pin_and_only_existing_messages_by_number() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk(
+            "Pinned: use tabs\nPin: use tabs\nPinned 1: use tabs",
+        )]],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "/pin use spaces",
+            "start",
+            "/pin #99",
+            "/pin 0",
+            "/pin 3",
+            "/pin #3",
+            "/note 2 drop",
+            "/unpin #3",
+            "/other look",
+            "yes",
+        ]),
+    );
+    for expected in [
+        "(no message #99 here:",
+        "(no message #0 here:",
+        "(pinned #3, whole (note 2)",
+        "(#3 is pinned already)",
+        "(unpinned #3;",
+        "(nothing pinned by the number 3:",
+    ] {
+        assert!(came.hints.contains(expected), "{expected}\n{}", came.hints);
+    }
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        assert_eq!(part(text, "Pinned:\n", "\n\n"), "- 1 (#1): use spaces");
+    }
+}
+
 // ⚠ Where a pin is longer than there is room for, its agent is pointed to nothing
 // that it cannot read: the end of it is in the copy it is told of.
 #[test]
@@ -2376,7 +2413,7 @@ fn what_was_done_by_a_message_kept_from_an_agent_is_still_done() {
 
 // A message that said what stood then is marked once that no longer stands;
 // and /unpin with a note's number takes off a pinned instruction, never the
-// pin of another message.
+// pin of another message: whose pin that is, and how it comes off, is said.
 #[test]
 fn a_message_that_repeated_a_decision_is_marked_once_that_is_corrected() {
     let checkout = Checkout::new();
@@ -2395,7 +2432,7 @@ fn a_message_that_repeated_a_decision_is_marked_once_that_is_corrected() {
         ]),
     );
     for said in [
-        "(nothing pinned by the number 2: /note lists what is)\n",
+        "(note 2 is the pin of #4: /unpin 4 takes that off; nothing was changed)\n",
         "#4 Other: Decision: spaces (pinned; says decision 1 again, which no longer stands)\n",
     ] {
         assert!(came.hints.contains(said), "{said}\n{}", came.hints);
@@ -2636,6 +2673,75 @@ fn a_hidden_correction_alone_retires_a_known_note_once() {
     assert_eq!(came.other[2], ["again"]);
     assert!(free(&came.other.concat().concat()));
     assert!(free(&copy_of_other(&checkout)));
+}
+
+#[test]
+fn a_private_change_to_a_known_pin_is_told_beside_public_news() {
+    for change in ["/note 1: SECRET-ONE", "/unpin 2"] {
+        let checkout = Checkout::new();
+        let came = between(
+            &checkout,
+            vec![vec![chunk("Always use tabs.")]],
+            vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+            in_turn(&[
+                "start",
+                "/pin 2",
+                "/other look",
+                "yes",
+                change,
+                "/exclude 6 @other",
+                "/note todo: tests",
+                "go on",
+                "again",
+            ]),
+        );
+        assert!(came.other[0][0].contains("Pinned:\n- 1: #2, by Fake, whole:"));
+        let next = &came.other[1][0];
+        assert!(next.contains("Note 1 no longer stands."), "{next}");
+        assert!(next.contains("To do:") && next.contains("tests"), "{next}");
+        assert_eq!(came.other[2], ["again"]);
+        let copy = copy_of_other(&checkout);
+        assert!(
+            copy.contains("pinned #2, whole (note 1)\n  (⚠ Its pin 1 no longer stands.)"),
+            "{copy}"
+        );
+        for text in [next, &copy] {
+            assert!(free(text) && !text.contains("unpinned #2"), "{text}");
+            assert!(!text.contains("2 took its place"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn a_private_change_to_an_instruction_is_told_even_after_ten_more_notes_were_dropped() {
+    for (change, start) in [("/note 1: SECRET-ONE", 3), ("/unpin 1", 2)] {
+        let checkout = Checkout::new();
+        let mut lines = vec![
+            "start",
+            "/pin Always use tabs.",
+            "/other look",
+            "yes",
+            change,
+            "/exclude 6 @other",
+        ];
+        for id in start..start + 10 {
+            lines.push(made(format!("/note todo: test {id}")));
+            lines.push(made(format!("/note {id} drop")));
+        }
+        lines.extend(["go on", "again"]);
+        let came = between(
+            &checkout,
+            vec![vec![chunk("ok")]],
+            vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+            in_turn(&lines),
+        );
+        assert!(came.other[0][0].contains("Always use tabs."));
+        let next = &came.other[1][0];
+        assert!(next.contains("Note 1 no longer stands."), "{next}");
+        assert!(next.contains("test 10") && free(next), "{next}");
+        assert_eq!(came.other[2], ["again"]);
+        assert!(free(&copy_of_other(&checkout)));
+    }
 }
 
 #[test]
@@ -3030,5 +3136,570 @@ fn a_revised_reason_follows_its_own_exclusions_across_reopen() {
             let source = if command { 2 } else { 3 };
             assert!(text.contains(&format!("Decisions:\n- 2 (#{source}): CSV (reason: SECRET-ONE)\n  It took the place of 1, said by Fake (#2): CSV (reason: easy to parse)")), "{text}");
         }
+    }
+}
+
+// ⚠ The task as the developer first put it is quoted with what became of a
+// decision it made: quoted alone, one that was corrected would read as part of
+// the task. What took its place is named only to an agent that is told of it,
+// and the person is shown all of it before it goes.
+#[test]
+fn the_task_as_first_put_says_what_no_longer_stands_of_it() {
+    let heading = "Before your message, Other would be sent this to catch it up:";
+    for excluded in [false, true] {
+        let checkout = Checkout::new();
+        let mut lines = vec![
+            "Decision: use tabs. Build the exporter.",
+            "/note 1: use SECRET-ONE",
+        ];
+        lines.extend(excluded.then_some("/exclude 3 @other"));
+        lines.extend(["/other go on", "yes"]);
+        let came = between(
+            &checkout,
+            vec![vec![chunk("ok")]],
+            vec![vec![chunk("b")]],
+            in_turn(&lines),
+        );
+        let by = if excluded { "" } else { ": 2 took its place" };
+        let task = format!(
+            "\nThe task, as the developer first put it:\nDecision: use tabs. Build the \
+             exporter.\n\x20 (⚠ Its decision 1 no longer stands{by}.)\n\nWhat has happened in the \
+             chat, in order:\n"
+        );
+        let told = &came.other[0][0];
+        assert_eq!(told.matches(&task).count(), 1, "{excluded}: {told}");
+        assert_eq!(free(told), excluded, "{told}");
+        assert_eq!(*told, quoted(&came.hints, heading), "{excluded}");
+    }
+}
+
+// ⚠ What is said under a message whose decision was corrected names what
+// stands in its place now. Not the correction that was corrected in turn: that
+// would read as what holds. Nothing where what stands is kept from the agent,
+// or was taken off. The person is told the same, and which note to correct.
+#[test]
+fn a_corrected_decision_is_marked_with_what_stands_in_its_place_now() {
+    // All of it told; the correction between kept from Other; the last one
+    // kept from it; the last one taken off.
+    for (then, by, kept_out) in [
+        (None, ": 3 took its place", None),
+        (
+            Some("/exclude 3 @other"),
+            ": 3 took its place",
+            Some("SECRET-ONE"),
+        ),
+        (Some("/exclude 4 @other"), "", Some("SECRET-TWO")),
+        (Some("/note 3 drop"), "", None),
+    ] {
+        let checkout = Checkout::new();
+        let mut lines = vec![
+            "plan it",
+            "/note 1: use SECRET-ONE",
+            "/note 2: use SECRET-TWO",
+            "/note 1: use tabs after all",
+        ];
+        lines.extend(then);
+        if then == Some("/note 3 drop") {
+            lines.extend(["/note 1: use tabs", "/note 1 keep"]);
+        }
+        lines.extend(["/thread 2", "/other go on", "yes"]);
+        let came = between(
+            &checkout,
+            vec![vec![chunk("Decision: use tabs")]],
+            vec![vec![chunk("b")]],
+            in_turn(&lines),
+        );
+        let refused = "(note 2 took the place of note 1, and note 3 stands there now: /note lists \
+                       them; nothing was changed)\n";
+        assert!(came.hints.contains(refused), "{then:?}\n{}", came.hints);
+        if then == Some("/note 3 drop") {
+            let gone = "(note 1 no longer stands: /note lists them; nothing was changed)\n";
+            assert_eq!(came.hints.matches(gone).count(), 2, "{}", came.hints);
+        }
+        // The person is kept from nothing: only what was taken off is not named.
+        let shown = match then {
+            Some("/note 3 drop") => "(⚠ Its decision 1 no longer stands.)\n",
+            _ => "(⚠ Its decision 1 no longer stands: 3 took its place.)\n",
+        };
+        let shown = format!("#2, Fake:\n  | Decision: use tabs\n{shown}");
+        assert!(came.hints.contains(&shown), "{then:?}\n{}", came.hints);
+        let marked = format!(
+            "- #2 Fake answered, in full:\n> Decision: use tabs\n\x20 (⚠ Its decision 1 no longer \
+             stands{by}.)\n"
+        );
+        for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+            assert!(text.contains(&marked), "{then:?}: {marked}\n{text}");
+            // Note 2 holds at no time once note 3 took its place.
+            assert!(!text.contains(": 2 took its place"), "{then:?}\n{text}");
+            if then == Some("/exclude 3 @other") {
+                assert!(!text.contains("in the place of note 2"), "{text}");
+            }
+            for secret in ["SECRET-ONE", "SECRET-TWO"] {
+                let told = text.contains(secret);
+                assert_eq!(told, kept_out != Some(secret), "{then:?}: {secret}\n{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_decision_marks_its_explicit_source_even_after_reopening() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![],
+        in_turn(&[
+            "use tabs",
+            "/note decision: use tabs (#1)",
+            "/pin 1",
+            "/note 1: use spaces",
+            "/note 3: use four spaces",
+        ]),
+    );
+    let came = between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("ok")]],
+        in_turn(&["/thread 1", "/other check", "yes"]),
+    );
+    let warning = "(⚠ Its decision 1 no longer stands: 4 took its place.)";
+    assert!(
+        came.hints.contains(&format!("  | use tabs\n{warning}")),
+        "{}",
+        came.hints
+    );
+    let told = &came.other[0][0];
+    assert!(
+        told.contains(&format!(
+            "as the developer first put it:\nuse tabs\n  {warning}"
+        )),
+        "{told}"
+    );
+    for text in [told, &copy_of_other(&checkout)] {
+        assert!(
+            text.contains(&format!("whole:\n> use tabs\n  {warning}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("#1 The developer, to Fake: use tabs\n  {warning}")),
+            "{text}"
+        );
+        // Note 3 picked #2 automatically. "ok" is not another decision.
+        assert!(!text.contains("> ok\n  (⚠"), "{text}");
+    }
+}
+
+#[test]
+fn a_visible_source_does_not_reveal_an_excluded_decision() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "use tabs",
+            "/note decision: SECRET-ONE (#1)",
+            "/pin 1",
+            "/note 1: SECRET-TWO",
+            "/exclude 3,5 @other",
+            "/other check",
+            "yes",
+        ]),
+    );
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        assert!(text.contains("> use tabs\n"), "{text}");
+        assert!(free(text) && !text.contains("decision 1"), "{text}");
+    }
+}
+
+#[test]
+fn an_excluded_announcement_does_not_leave_a_public_source_unmarked() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "use tabs",
+            "/note decision: use tabs (#1)",
+            "/pin 1",
+            "/note 1: use spaces",
+            "/exclude 3 @other",
+            "/other check",
+            "yes",
+        ]),
+    );
+    let warning = "(⚠ Something in this message no longer stands.)";
+    let told = &came.other[0][0];
+    assert!(
+        told.contains(&format!(
+            "as the developer first put it:\nuse tabs\n  {warning}"
+        )),
+        "{told}"
+    );
+    for text in [told, &copy_of_other(&checkout)] {
+        assert!(
+            text.contains(&format!("whole:\n> use tabs\n  {warning}")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("to Fake: use tabs\n  {warning}")),
+            "{text}"
+        );
+        assert!(
+            !text.contains("note 1") && !text.contains("decision 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("use spaces") && !text.contains("> ok\n  (⚠"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_mark_and_a_pin_of_it_follow_the_exclusions_of_the_marked_note() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk("Decision: SECRET-ONE")]],
+        vec![],
+        in_turn(&[
+            "start",
+            "/note 1 keep",
+            "/note 1: SECRET-TWO",
+            "/note 2 drop",
+            "/pin 5",
+            "/exclude 2,4 @other",
+        ]),
+    );
+    let came = between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&[
+            "/brief @other",
+            "/other check",
+            "yes",
+            "/include 2,4 @other",
+            "check again",
+            "yes",
+        ]),
+    );
+    let first = &came.other[0][0];
+    let next = &came.other[1][0];
+    for mark in ["confirmed note 1", "took note 2", "pinned #5"] {
+        assert!(!first.contains(mark), "{first}");
+        assert!(next.contains(mark), "{next}");
+    }
+    assert!(free(first), "{first}");
+    let reopened = between(
+        &checkout,
+        vec![],
+        vec![],
+        in_turn(&["/exclude 2,4 @other", "/brief @other"]),
+    );
+    for text in [&reopened.hints, &copy_of_other(&checkout)] {
+        assert!(
+            free(text) && !text.contains("took note 2") && !text.contains("confirmed note 1"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_repetition_warns_without_naming_the_private_original() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![
+            vec![chunk("Decision: tabs (reason: SECRET-ONE)")],
+            vec![chunk("ok")],
+        ],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "start",
+            "/note 1: spaces",
+            "Decision: tabs",
+            "/pin 4",
+            "/exclude 2 @other",
+            "/other Decision: tabs",
+            "yes",
+        ]),
+    );
+    let told = &came.other[0][0];
+    assert!(
+        told.contains("says something again that no longer stands"),
+        "{told}"
+    );
+    for text in [told, &copy_of_other(&checkout)] {
+        assert!(
+            text.contains("It repeats something that no longer stands."),
+            "{text}"
+        );
+        assert!(free(text) && !text.contains("decision 1"), "{text}");
+    }
+}
+
+#[test]
+fn a_reply_correcting_a_decision_twice_hands_over_only_the_final_choice() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![
+            vec![chunk("Decision: tabs")],
+            vec![chunk("Decision 1: spaces\nDecision 1: four spaces")],
+        ],
+        vec![vec![chunk("ok")]],
+        in_turn(&["start", "revise", "/note", "/other go", "yes"]),
+    );
+    assert!(
+        came.hints
+            .contains("decision 2 in the place of 1, decision 3 in the place of 2")
+    );
+    assert!(!came.hints.contains("/note 2 keep makes it yours"));
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        assert!(text.contains(
+            "Decisions:\n- 3, said by Fake (#4): four spaces\n  It took the place of 2, said by \
+             Fake (#4): spaces\n  It took the place of 1, said by Fake (#2): tabs\n"
+        ), "{text}");
+        assert!(
+            text.contains("Its decision 1 no longer stands: 3 took its place."),
+            "{text}"
+        );
+        assert!(!text.contains("- 2, said by Fake"), "{text}");
+    }
+}
+
+#[test]
+fn pins_of_the_same_words_warn_on_either_side_of_a_correction() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![],
+        in_turn(&[
+            "/note decision: use tabs",
+            "/pin use tabs",
+            "/note 1: use spaces",
+            "use tabs",
+            "/pin 4",
+        ]),
+    );
+    let came = between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("ok")]],
+        in_turn(&["/thread 4", "/other check", "yes"]),
+    );
+    let warning = "(⚠ It says decision 1 again, which no longer stands: 3 took its place.)";
+    assert!(
+        came.hints.contains(&format!("  | use tabs\n{warning}")),
+        "{}",
+        came.hints
+    );
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        let pins = part(text, "Pinned:\n", "\n\n");
+        assert_eq!(
+            pins,
+            format!(
+                "- 2 (#2): use tabs\n  {warning}\n- 4: #4, by the developer, whole:\n> use tabs\n  {warning}"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_pin_can_predate_the_decision_it_quotes() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![],
+        in_turn(&[
+            "use tabs",
+            "/pin 1",
+            "/pin use tabs",
+            "/note decision: use tabs",
+            "/note 3: use spaces",
+        ]),
+    );
+    let came = between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("ok")]],
+        in_turn(&["/other check", "yes"]),
+    );
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        let pins = part(text, "Pinned:\n", "\n\n");
+        let warning = "(⚠ It says decision 3 again, which no longer stands: 4 took its place.)";
+        assert_eq!(pins.matches(warning).count(), 2, "{text}");
+        assert!(!text.contains("> ok\n  (⚠"), "{text}");
+    }
+}
+
+#[test]
+fn emphasis_on_the_label_preserves_the_emphasis_inside_the_decision() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "/note decision: use two spaces",
+            "/note 1: use four spaces",
+            "**Decision**: use **two spaces**",
+            "/pin **Decision**: use **two spaces**",
+            "/other check",
+            "yes",
+        ]),
+    );
+    assert!(came.fake[0][0].contains("says decision 1 again"));
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        let current = part(text, "Decisions:\n", "Pinned:\n");
+        assert!(
+            current.contains("use four spaces") && current.matches("- ").count() == 1,
+            "{text}"
+        );
+        assert!(text.contains("**Decision**: use **two spaces**\n  (⚠ It says decision 1 again, which no longer stands: 2 took its place.)"), "{text}");
+    }
+}
+
+#[test]
+fn a_reformatted_decision_stays_retired_and_a_verbatim_pin_warns() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("Decision: use **two spaces**")]],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "/note decision: use two spaces (reason: style)",
+            "/note 1: use tabs",
+            "/note decision: use **two spaces**",
+            "Decision: use two spaces (reason: style).",
+            "/note 3 keep",
+            "/pin use two spaces (reason: style)",
+            "/pin Decision: use __two spaces__ (reason: style).",
+            "/other check",
+            "yes",
+        ]),
+    );
+    assert!(
+        came.hints.contains("note 2 stands in its place"),
+        "{}",
+        came.hints
+    );
+    assert!(
+        came.hints.contains("(there is no note 3:"),
+        "{}",
+        came.hints
+    );
+    assert!(
+        came.hints
+            .contains("decision 1 said that, and no longer stands"),
+        "{}",
+        came.hints
+    );
+    assert!(
+        came.fake[0][0].contains("says decision 1 again"),
+        "{:?}",
+        came.fake
+    );
+    for text in [&came.other[0][0], &copy_of_other(&checkout)] {
+        let pinned = "Pinned:\n- 3 (#4): use two spaces (reason: style)\n  (⚠ It says decision 1 \
+                      again, which no longer stands: 2 took its place.)";
+        assert!(text.contains(pinned), "{text}");
+        let labelled = "- 4 (#4): Decision: use __two spaces__ (reason: style).\n  (⚠ It says \
+                        decision 1 again, which no longer stands: 2 took its place.)";
+        assert!(text.contains(labelled), "{text}");
+        assert_eq!(
+            part(text, "Decisions:\n", "Pinned:\n")
+                .matches("- ")
+                .count(),
+            1,
+            "{text}"
+        );
+    }
+}
+
+// A note an agent gave is offered to be made the person's own while that can
+// be done: not once another took its place or it was taken off, where asking
+// for it changes nothing.
+#[test]
+fn a_note_that_was_put_aside_is_not_offered_to_keep() {
+    let checkout = Checkout::new();
+    let plan = "Constraint: add no crates\nDecision: use tabs\nDecision: quote every field\n\
+                To do: write the tests";
+    let came = between(
+        &checkout,
+        vec![vec![chunk(plan)]],
+        vec![],
+        in_turn(&[
+            "plan it",
+            "/note 2: use spaces",
+            "/note 3 drop",
+            "/note 4 done",
+            "/note",
+            "/note 2 keep",
+            "/note 3 keep",
+            "/note 4 keep",
+        ]),
+    );
+    for said in [
+        "Constraints\n  1. add no crates (#2), said by Fake: /note 1 keep makes it yours\n",
+        "  2. use tabs (#2), said by Fake [note 5 took its place]\n",
+        "  3. quote every field (#2), said by Fake [taken off]\n",
+        "  4. write the tests (#2), said by Fake: /note 4 keep makes it yours [marked done in \
+         #5]\n",
+        "(note 5 took the place of note 2: /note lists them; nothing was changed)\n",
+        "(note 3 no longer stands: /note lists them; nothing was changed)\n",
+        "(confirmed note 4, a to-do; each agent is told with its next message)\n",
+    ] {
+        assert!(came.hints.contains(said), "{said}\n{}", came.hints);
+    }
+    for offered in ["/note 2 keep makes", "/note 3 keep makes"] {
+        assert!(!came.hints.contains(offered), "{offered}\n{}", came.hints);
+    }
+}
+
+// /unpin with the number that a pinned message has among the notes takes
+// nothing off, as that is another message's number: the person is told whose
+// pin it is and how it comes off, also where the number's own message is
+// unpinned and that pin stays.
+#[test]
+fn unpin_names_the_message_whose_pin_a_number_is() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![vec![chunk("ok")]],
+        vec![],
+        in_turn(&[
+            "start",
+            "/pin never push",
+            "/pin 1",
+            "/unpin 2",
+            "/unpin #2",
+            "/pin 2",
+            "/unpin 2",
+            "/thread",
+        ]),
+    );
+    let hints = &came.hints;
+    let order = [
+        "(note 2 is the pin of #1: /unpin 1 takes that off; nothing was changed)\n",
+        "(nothing pinned by the number 2: /note lists what is)\n",
+        "(pinned #2, whole (note 3); each agent is told with its next message)\n",
+        "(unpinned #2; each agent is told with its next message)\n(note 2 is the pin of #1, and \
+         stays: /unpin 1 takes that off)\n",
+    ];
+    let mut from = 0;
+    for said in order {
+        let at = hints[from..].find(said);
+        from += at.unwrap_or_else(|| panic!("{said}\n{hints}")) + said.len();
+    }
+    // The pin of the first message was never taken off, and the other's was.
+    for row in ["start (pinned)\n", "#2 Fake: ok\n"] {
+        assert!(hints[from..].contains(row), "{row}\n{hints}");
     }
 }
