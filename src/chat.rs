@@ -491,9 +491,9 @@ struct Chat<'a> {
     /// agents have sent by then is taken.
     bound: Option<usize>,
     astray: Option<Astray>,
-    /// The slot of the agent that a message waits to go to, where the chat has not
+    /// The id of the agent that a message waits to go to, where the chat has not
     /// moved there yet.
-    goes: Option<usize>,
+    goes: Option<String>,
     /// The agent that worked before the chat moved, until the one it moved
     /// to has finished a turn: a first turn that fails goes back to it.
     before: Option<usize>,
@@ -853,7 +853,11 @@ impl Chat<'_> {
                 // ⚠ No agent says when a command of its is over that it no
                 // longer watches, and no chat when it lets go of the folder
                 // that work begun with no message is to have.
-                let looks = !in_turn && (self.folder.is_held() || self.folder.is_wanted());
+                // The idle screen also follows other chats taking or releasing the folder.
+                let looks = !in_turn
+                    && (self.folder.is_held()
+                        || self.folder.is_wanted()
+                        || screen.live.is_some() && self.place.folders.is_some());
                 let next = if looks {
                     self.events.recv_timeout(folder::LOOK)
                 } else {
@@ -932,9 +936,10 @@ impl Chat<'_> {
                 (Command::Model, pick) => return self.pick_model(screen, pick),
                 (Command::Mode, "") => self.list_modes(screen)?,
                 (Command::Mode, pick) => {
-                    let picked = self.pick_mode(screen, pick);
+                    let (mode, agent) = options::mode_pick(pick);
+                    let picked = self.pick_mode(screen, mode, agent);
                     // The screen names the agent too, which a person need not.
-                    if pick.contains(" @") {
+                    if agent.is_some() {
                         screen.took_mode();
                     }
                     picked?;

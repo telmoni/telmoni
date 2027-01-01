@@ -324,9 +324,10 @@ impl Folder {
         Some((word.id.as_deref(), word.reads))
     }
 
-    /// Whether this chat waits for another to let go of it.
-    pub(super) fn is_elsewhere(&self) -> bool {
-        self.waits && self.held.is_none()
+    /// Can an idle chat write here now? Drop the locks immediately, without
+    /// joining the queue or changing any chat's notice.
+    pub(super) fn free_to_edit(&self) -> bool {
+        !self.waits && (self.words.is_none() || matches!(locked(&self.path, false), Ok(Some(_))))
     }
 
     /// An agent told of work beside its turns that no message was sent for.

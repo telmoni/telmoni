@@ -95,7 +95,7 @@ Type a message and press Enter. The agents work in the folder you started in. A 
 
 On a Unix terminal, `--screen` shows streaming replies and updates messages and tool calls in place. The screen needs at least 32 columns and 8 rows. Below 14 rows it leaves out its blank rows and lines. Pipes, redirected output and simple terminals keep the line-by-line chat.
 
-The top of the screen shows the version, the folder and what is happening. Below that is every agent in the chat with its model: `›` marks the one your next message goes to, `●` one that has joined, `○` one that hasn't started, and `✎ can edit` the one that may change files. While nobody works, that is the one your next message goes to. It's nobody while you wait for another chat to finish in the folder. A narrow window leaves out models and idle agents first. An empty chat lists commands to start with.
+The top of the screen shows the version, the folder and what is happening. Below that is every agent in the chat with its model. `›` marks the next recipient, `●` an agent that has joined, `○` one that hasn't started, and `✎ can edit` the agent that may change files. An approved `/retry` points to its recipient even while another agent finishes work. When the chat is idle, the next recipient gets the edit sign only if it can write in the folder. The sign disappears while another chat holds the folder and returns when it is free, even if you stopped waiting. A narrow window leaves out models and idle agents first. An empty chat lists commands to start with.
 
 Each agent has a colour for its name, the bar beside its words and the `›` in the message box. An agent's words and tool calls always have that bar, so they can't pass for yours or Telmoni's. Telmoni's own warnings don't. While a question is open, the box says `Answer ›` instead. Under the box are the mode on the left, and the agent, model and effort on the right. `Ask → Plan` means the agent still has to take the mode you picked, and `(not confirmed)` that it never said it did.
 
@@ -103,7 +103,7 @@ The screen uses only your terminal's own text colours and leaves its background 
 
 | Key | What it does |
 | --- | --- |
-| Shift+Tab | Picks the agent's next mode, as `/mode next` does |
+| Shift+Tab | Picks the next mode of the agent marked `›`. If you cancel a retry to another agent, its pending mode change is discarded. |
 | Page Up, Page Down | Scroll through the chat or a long question |
 | Up, Down | Scroll the chat by a row. In most terminals the mouse wheel does this too |
 | Left, Right, Home, End | Move in what you're typing. Hold Ctrl or Alt with Left or Right to move by a word |

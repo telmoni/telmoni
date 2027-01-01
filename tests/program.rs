@@ -6638,6 +6638,22 @@ fn the_screen_asks_whether_to_wait_or_to_stop_in_its_message_box() {
     assert!(ended.is_some_and(|status| status.success()));
 }
 
+/// Simulate another writer. The idle screen briefly checks the same lock.
+#[cfg(target_os = "linux")]
+fn take_folder(sandbox: &Sandbox) -> std::fs::File {
+    let folder = std::fs::File::open(sandbox.work()).unwrap();
+    let until = std::time::Instant::now() + PATIENCE;
+    loop {
+        match folder.try_lock() {
+            Ok(()) => return folder,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(why) => panic!("could not take the folder: {why}"),
+        }
+    }
+}
+
 // While another chat has the folder nobody here is said to be able to edit, and
 // the one the message goes to is the one it was typed for.
 #[cfg(target_os = "linux")]
@@ -6668,8 +6684,7 @@ fn the_screen_tells_of_no_one_who_can_edit_while_another_chat_has_the_folder() {
     let mut keys = chat.stdin.take().unwrap();
     let screen = chat.stdout.take().unwrap();
     read_until(&screen, "› Fake ✎ can edit   ○ other");
-    let folder = std::fs::File::open(sandbox.work()).unwrap();
-    folder.try_lock().unwrap();
+    let folder = take_folder(&sandbox);
     keys.write_all(b"@other hello\n").unwrap();
     drawn_until(
         &screen,
@@ -6681,6 +6696,393 @@ fn the_screen_tells_of_no_one_who_can_edit_while_another_chat_has_the_folder() {
     drop(keys);
     let ended = ended_within(&mut chat, PATIENCE);
     assert!(ended.is_some_and(|status| status.success()));
+}
+
+/// A chat on the screen at a terminal with 30 rows, and what it drew there since
+/// something was typed last.
+#[cfg(target_os = "linux")]
+struct Shown {
+    chat: std::process::Child,
+    keys: std::process::ChildStdin,
+    screen: std::process::ChildStdout,
+    drawn: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Shown {
+    fn new(sandbox: &Sandbox, path: &str, line: &str) -> Self {
+        // The shell between has Ctrl-C too, and goes on.
+        let begin = "trap ':' INT; unset NO_COLOR; export TERM=xterm; \
+                     /bin/stty rows 30 cols 110";
+        let mut chat = at_a_terminal_after(sandbox, path, begin, line);
+        let (keys, screen) = (chat.stdin.take().unwrap(), chat.stdout.take().unwrap());
+        let drawn = String::new();
+        Self {
+            chat,
+            keys,
+            screen,
+            drawn,
+        }
+    }
+
+    /// Types `keys`, what was there before having been read, and waits until all
+    /// of `parts` are drawn.
+    fn types(&mut self, keys: &str, parts: &[&str]) {
+        use std::io::Write;
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        self.drawn.clear();
+        self.keys.write_all(keys.as_bytes()).unwrap();
+        self.until(parts);
+    }
+
+    fn until(&mut self, parts: &[&str]) {
+        self.wait_for(|drawn| parts.iter().all(|part| drawn.contains(part)));
+    }
+
+    fn wait_for(&mut self, ready: impl Fn(&str) -> bool) {
+        let until = std::time::Instant::now() + PATIENCE;
+        while !ready(&self.drawn) {
+            assert!(std::time::Instant::now() < until, "{:?}", self.drawn);
+            self.drawn += &read_until(&self.screen, "\x1b[?2026l");
+        }
+    }
+
+    /// Has all of the screen drawn again. The list of agents then reads `list`, and
+    /// the message box and the row below it tell of `name` in its `colour`.
+    fn tells(&mut self, list: &str, name: &str, colour: &str) {
+        use std::io::Write;
+        let since = self.drawn.len();
+        self.keys.write_all(b"\x0c").unwrap();
+        let clear = "\x1b[H\x1b[J";
+        self.wait_for(|drawn| drawn[since..].contains(clear));
+        let (_, all) = self.drawn[since..].split_once(clear).unwrap();
+        Self::check_rows(all, list, name, colour);
+    }
+
+    /// Check the last version of each row, including changes just before exit.
+    fn check_rows(all: &str, list: &str, name: &str, colour: &str) {
+        let row = |at: usize| {
+            let (_, row) = all
+                .rsplit_once(&format!("\x1b[{at};1H"))
+                .unwrap_or_else(|| panic!("row {at} was not redrawn: {all:?}"));
+            row.split_once("\x1b[K").unwrap().0
+        };
+        assert_eq!(row(2), list);
+        let (sign, said) = (row(28), row(30));
+        assert!(
+            sign.starts_with(&format!("\x1b[1;{colour}m› \x1b[0m")),
+            "{sign:?}"
+        );
+        assert!(
+            said.ends_with(&format!("\x1b[1;{colour}m{name}\x1b[0m")),
+            "{said:?}"
+        );
+    }
+
+    fn quits(mut self) -> String {
+        self.types("/quit\n", &[]);
+        let last = read_until(&self.screen, "\x1b[?1049l");
+        let ended = ended_within(&mut self.chat, PATIENCE);
+        assert!(ended.is_some_and(|status| status.success()));
+        last
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Shown {
+    /// A test that fails leaves no chat behind.
+    fn drop(&mut self) {
+        let _ = self.chat.kill();
+        let _ = self.chat.wait();
+    }
+}
+
+/// How the list tells of Fake and of Other: here, or next to get a message, and
+/// that one of them can edit.
+#[cfg(target_os = "linux")]
+const LISTED: [&str; 5] = [
+    "\x1b[36m● Fake\x1b[0m",
+    "\x1b[1;36m› Fake\x1b[0m",
+    "\x1b[35m● Other\x1b[0m",
+    "\x1b[1;35m› Other\x1b[0m",
+    "\x1b[1m ✎ can edit\x1b[0m",
+];
+
+/// A chat with Fake whose message `review it` to Other was cut short before it was
+/// sent, the input ending as its question stood: the `PATH` it has, and its name.
+#[cfg(target_os = "linux")]
+fn handoff_cut_short(sandbox: &Sandbox) -> (String, String) {
+    use support::{Step, opening_as};
+    let path = added_agent(sandbox, &hello_agent());
+    let mut other = opening_as("Other", serde_json::json!(null));
+    other.push(Step::UntilInputCloses);
+    another_agent(sandbox, &path, "other", &other);
+    let said = b"hello\n@other review it\n";
+    let begun = typed(sandbox, &["chat", "--agent", "opencode"], &path, said);
+    let asked = stderr(&begun);
+    assert!(asked.contains("? Send it to Other?"), "{asked}");
+    (path, sandbox.held())
+}
+
+// While an approved retry waits for the folder, which another chat has, the screen
+// tells of the agent it is for, and of nobody who can edit. The message is sent once,
+// and a later one to the agent before moves the chat as ever.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_tells_whom_a_retry_that_waits_for_the_folder_goes_to() {
+    use support::{opening, opening_as, plant_agent, prompts};
+    let sandbox = Sandbox::new();
+    let (path, id) = handoff_cut_short(&sandbox);
+    let [to_fake, to_other] = ["to-fake", "to-other"].map(|name| sandbox.root.join(name));
+    let fake = answering(&to_fake, opening(), &["hi there"]);
+    plant_agent(&sandbox.root.join("bin/opencode"), &fake);
+    let other = opening_as("Other", serde_json::json!(null));
+    let other = answering(&to_other, other, &["looks right"]);
+    plant_agent(&sandbox.root.join("other"), &other);
+    let [fake_here, fake_next, other_here, other_next, edits] = LISTED;
+
+    let mut chat = Shown::new(&sandbox, &path, &format!("resume {id} --screen"));
+    chat.until(&["› Fake", "/retry previews"]);
+    chat.types("/retry\n", &["no cancels the retry", "Answer › "]);
+    let folder = take_folder(&sandbox);
+    // The lock changes the idle roster while the question is still open.
+    // Read that frame before checking every frame after approval.
+    chat.until(&[&format!("{fake_next}   \x1b[35m○ Other\x1b[0m")]);
+    chat.types("yes\n", &["Ctrl-C stops waiting)"]);
+    let waits = format!("{fake_here}   {other_next}");
+    chat.tells(&waits, "Other", "35");
+    // It is looked at again a few times a second.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    chat.tells(&waits, "Other", "35");
+    assert!(prompts(&to_other).is_empty());
+    drop(folder);
+    chat.until(&["(the folder is free: going on)", "looks right"]);
+    let frames = chat.drawn.split("\x1b[?2026l");
+    for frame in frames.take_while(|frame| !frame.contains("(the folder is free")) {
+        assert!(!frame.contains("› Fake"), "{frame:?}");
+        assert!(!frame.contains('✎'), "{frame:?}");
+    }
+    chat.tells(&format!("{waits}{edits}"), "Other", "35");
+    let sent = prompts(&to_other);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].last().unwrap(), "review it");
+    assert!(prompts(&to_fake).is_empty());
+
+    chat.types("@opencode hello\n", &["? Send it to Fake?", "Answer › "]);
+    chat.types("yes\n", &["hi there"]);
+    let back = format!("{fake_next}{edits}   {other_here}");
+    chat.tells(&back, "Fake", "36");
+    chat.quits();
+    let sent = prompts(&to_fake);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].last().unwrap(), "hello");
+    assert_eq!(prompts(&to_other).len(), 1);
+}
+
+// A retry that is not sent leaves the screen with the agent that works here: after a
+// no, where the other cannot be started, and where the person would not wait for the
+// folder. Until then it tells of the other, also while that one still starts.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_goes_back_once_a_retry_is_not_sent() {
+    use support::{Step, opening, opening_as, plant_agent, prompts, shell};
+    let sandbox = Sandbox::new();
+    let (path, id) = handoff_cut_short(&sandbox);
+    let [to_fake, to_other, go] = ["to-fake", "to-other", "go"].map(|name| sandbox.root.join(name));
+    let fake = answering(&to_fake, opening(), &[]);
+    plant_agent(&sandbox.root.join("bin/opencode"), &fake);
+    let waits = format!("until [ -e '{}' ]; do /bin/sleep .1; done", go.display());
+    let program = sandbox.root.join("other");
+    plant_agent(&program, &[shell(&waits), Step::Exit(4)]);
+    let [fake_here, fake_next, other_here, other_next, edits] = LISTED;
+    let goes = format!("{fake_here}   {other_next}");
+    let (retry, asks) = ("/retry\n", ["no cancels the retry", "Answer › "]);
+
+    let mut chat = Shown::new(&sandbox, &path, &format!("resume {id} --screen"));
+    chat.until(&["› Fake", "/retry previews"]);
+    let stays = format!("{fake_next}{edits}   \x1b[35m○ Other\x1b[0m");
+    chat.types(retry, &asks);
+    chat.types("no\n", &["retry cancelled; still Fake"]);
+    chat.tells(&stays, "Fake", "36");
+
+    chat.types(retry, &asks);
+    chat.types("yes\n", &["(starting other)"]);
+    chat.tells(&goes, "Other", "35");
+    std::fs::write(&go, "").unwrap();
+    chat.until(&["could not be started", &stays]);
+    chat.tells(&stays, "Fake", "36");
+
+    let other = opening_as("Other", serde_json::json!(null));
+    plant_agent(&program, &answering(&to_other, other, &["looks right"]));
+    let folder = take_folder(&sandbox);
+    chat.types(retry, &asks);
+    chat.types("yes\n", &["Ctrl-C stops waiting)"]);
+    chat.tells(&goes, "Other", "35");
+    let stopped = "(no longer waiting: it was not sent)";
+    chat.types("\x03", &[stopped, "still Fake", fake_next]);
+    let busy = format!("{fake_next}   {other_here}");
+    chat.tells(&busy, "Fake", "36");
+    chat.drawn.clear();
+    drop(folder);
+    // The sign comes back without a keystroke, and goes if the folder is taken again.
+    let free = format!("{fake_next}{edits}   {other_here}");
+    chat.until(&[&free]);
+    chat.tells(&free, "Fake", "36");
+    chat.drawn.clear();
+    let folder = take_folder(&sandbox);
+    chat.until(&[&busy]);
+    drop(folder);
+    assert!(prompts(&to_other).is_empty());
+
+    chat.types(retry, &asks);
+    chat.types("yes\n", &["looks right"]);
+    chat.tells(&format!("{goes}{edits}"), "Other", "35");
+    chat.quits();
+    let sent = prompts(&to_other);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].last().unwrap(), "review it");
+    assert!(prompts(&to_fake).is_empty());
+}
+
+/// A retry approved but held up by another writer. Keep both agents' requests.
+#[cfg(target_os = "linux")]
+fn waiting_retry(sandbox: &Sandbox) -> (Shown, std::fs::File, [PathBuf; 2]) {
+    use support::{opening_as, plant_agent};
+    let (path, id) = handoff_cut_short(sandbox);
+    let sent = ["to-fake", "to-other"].map(|name| sandbox.root.join(name));
+    for (name, program, kept) in [
+        ("Fake", "bin/opencode", &sent[0]),
+        ("Other", "other", &sent[1]),
+    ] {
+        let agent = opening_as(name, provider_modes("usual"));
+        plant_agent(&sandbox.root.join(program), &answering(kept, agent, &[]));
+    }
+    let mut chat = Shown::new(sandbox, &path, &format!("resume {id} --screen"));
+    chat.until(&["› Fake", "/retry previews"]);
+    chat.types("/retry\n", &["no cancels the retry", "Answer › "]);
+    let folder = take_folder(sandbox);
+    chat.types("yes\n", &["Ctrl-C stops waiting)", "› Other"]);
+    (chat, folder, sent)
+}
+
+#[cfg(target_os = "linux")]
+fn only_opened(sent: [PathBuf; 2]) {
+    for file in sent {
+        let calls = support::kept(&file);
+        let methods: Vec<_> = calls.iter().map(|call| &call["method"]).collect();
+        assert_eq!(methods, ["initialize", "session/new"]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_drops_a_mode_picked_for_a_cancelled_retry() {
+    let sandbox = Sandbox::new();
+    let (mut chat, _folder, sent) = waiting_retry(&sandbox);
+    chat.types("\x1b[Z", &["Inspect"]);
+    chat.types("\x03", &["still Fake", "› Fake"]);
+    let refused = "mode not changed: it was picked for Other, and Fake works now";
+    chat.wait_for(|drawn| drawn.contains(refused) || drawn.contains("Answer ›"));
+    assert!(chat.drawn.contains(refused), "{:?}", chat.drawn);
+    assert!(
+        !chat.drawn.contains("? Send it to Fake"),
+        "{:?}",
+        chat.drawn
+    );
+    assert!(!chat.drawn.contains("Answer ›"), "{:?}", chat.drawn);
+    chat.quits();
+    only_opened(sent);
+}
+
+// Only Shift+Tab names a particular agent. A typed command behind it still
+// needs the person's approval before it can change the other agent's mode.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_still_asks_about_input_behind_a_cancelled_mode_pick() {
+    let sandbox = Sandbox::new();
+    let (mut chat, _folder, sent) = waiting_retry(&sandbox);
+    chat.types("\x1b[Z", &["Inspect"]);
+    chat.types("/mode locked\nfollow up\n", &[]);
+    chat.types("\x03", &["still Fake", "? Send it to Fake", "Answer ›"]);
+    assert!(chat.drawn.contains("mode not changed"), "{:?}", chat.drawn);
+    assert!(chat.drawn.contains("| /mode locked"), "{:?}", chat.drawn);
+    assert!(chat.drawn.contains("| follow up"), "{:?}", chat.drawn);
+    assert!(
+        !chat.drawn.contains("/mode locked @other"),
+        "{:?}",
+        chat.drawn
+    );
+    chat.types("no\n", &["dropped: nothing was sent"]);
+    chat.quits();
+    only_opened(sent);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_restores_the_recipient_before_quitting_a_waiting_retry() {
+    let sandbox = Sandbox::new();
+    let (chat, _folder, sent) = waiting_retry(&sandbox);
+    let last = chat.quits();
+    assert!(last.contains("(nothing was sent; still Fake)"), "{last:?}");
+    let [_, fake_next, other_here, _, _] = LISTED;
+    Shown::check_rows(&last, &format!("{fake_next}   {other_here}"), "Fake", "36");
+    only_opened(sent);
+}
+
+// Whom a message waits to go to is not who can edit: that is the agent whose work
+// it waits for, until that is over.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_tells_who_can_edit_apart_from_whom_a_retry_goes_to() {
+    use serde_json::json;
+    use support::{Step, chunk, done, expect, opening, opening_as, prompts, shell, update};
+    let sandbox = Sandbox::new();
+    let [to_other, stops, ends_it] =
+        ["to-other", "stops", "ends-it"].map(|name| sandbox.root.join(name));
+    support::fifo(&ends_it);
+    let command = format!("/bin/cat '{}' >/dev/null &", ends_it.display());
+    let mut fake = opening();
+    fake.extend([
+        expect(r#""text":"hello""#),
+        chunk("hi there"),
+        done(3, "end_turn"),
+        expect(r#""text":"build""#),
+        shell(&command),
+        update(
+            "tool_call",
+            json!({ "toolCallId": "t1", "title": "Build", "kind": "execute",
+                "status": "completed", "rawInput": { "command": command } }),
+        ),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &fake);
+    // It stops as the question stands, which cuts that message short.
+    let mut other = opening_as("Other", json!(null));
+    let waits = format!("until [ -e '{}' ]; do /bin/sleep .1; done", stops.display());
+    other.push(shell(&waits));
+    another_agent(&sandbox, &path, "other", &other);
+    let [fake_here, _, _, other_next, edits] = LISTED;
+
+    let mut chat = Shown::new(&sandbox, &path, "chat --agent opencode --screen");
+    chat.until(&["● Fake 1.0"]);
+    chat.types("hello\n", &["hi there"]);
+    chat.types("@other review it\n", &["? Send it to Other?"]);
+    std::fs::write(&stops, "").unwrap();
+    chat.until(&["still Fake"]);
+    let other = opening_as("Other", json!(null));
+    let other = answering(&to_other, other, &["looks right"]);
+    support::plant_agent(&sandbox.root.join("other"), &other);
+    chat.types("build\n", &["still has this going"]);
+    chat.types("/retry\n", &["no cancels the retry", "Answer › "]);
+    chat.types("yes\n", &["Ctrl-C stops waiting)"]);
+    chat.tells(&format!("{fake_here}{edits}   {other_next}"), "Other", "35");
+    assert!(prompts(&to_other).is_empty());
+    std::fs::write(&ends_it, "\n").unwrap();
+    chat.until(&["looks right"]);
+    chat.tells(&format!("{fake_here}   {other_next}{edits}"), "Other", "35");
+    chat.quits();
+    assert_eq!(prompts(&to_other).len(), 1);
 }
 
 // A chat that is reopened looks as it did: each agent in the colour it had, one

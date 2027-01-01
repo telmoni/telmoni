@@ -647,9 +647,32 @@ impl Chat<'_> {
             }
             return Ok(None);
         }
-        let Some((recipient, mut delivery)) = self.as_edited(screen, recipient, delivery)? else {
+        let Some((recipient, delivery)) = self.as_edited(screen, recipient, delivery)? else {
             return Ok(None);
         };
+        // ⚠ The chat moves to the agent of a retry only as that is sent: until
+        // then the screen has to be told who it is.
+        if let Recipient::Retry(target) = &recipient {
+            self.goes = Some(target.id.clone());
+            self.shows(screen);
+        }
+        let sent = self.approved(screen, recipient, delivery);
+        if retry {
+            self.goes = None;
+            // On /quit there is no next event to refresh the final frame.
+            self.shows(screen);
+        }
+        sent
+    }
+
+    /// Sends `delivery` to `recipient`, the person having said yes to it as it is.
+    fn approved(
+        &mut self,
+        screen: &mut Output<'_, '_>,
+        recipient: Recipient,
+        mut delivery: Delivery,
+    ) -> Result<Option<Turn>> {
+        let retry = matches!(recipient, Recipient::Retry(_));
         let slot = match recipient {
             Recipient::Open(slot) => slot,
             Recipient::Retry(target) => match self.reach(screen, &target, NOT_SENT)? {

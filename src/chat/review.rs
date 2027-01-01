@@ -252,7 +252,7 @@ impl Chat<'_> {
         };
         // A resumed session may already have work running. Drain its updates
         // before the check, then resolve the slot again in case of /stop.
-        self.goes = Some(slot);
+        self.goes = Some(id.clone());
         let free = self.alone(screen, Some(slot), &MESSAGE);
         let free = free.and_then(|free| Ok(free && self.may_end_its(screen, slot)?));
         self.goes = None;

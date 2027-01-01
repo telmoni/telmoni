@@ -17,6 +17,14 @@ const SET_OPTION: &str = "session/set_config_option";
 /// How a session's mode is changed where no option holds its modes.
 const SET_MODE: &str = "session/set_mode";
 
+/// Shift+Tab names the agent as it was shown when the mode was picked.
+pub(super) fn mode_pick(pick: &str) -> (&str, Option<&str>) {
+    match pick.rsplit_once(" @") {
+        Some((mode, id)) => (mode, Some(id)),
+        None => (pick, None),
+    }
+}
+
 /// An agent's modes, and how a change of mode is asked for.
 pub(super) struct Modes {
     /// The id of the session option that holds them; none when they are the
@@ -374,7 +382,12 @@ impl Chat<'_> {
     /// one it is in, its number in the list, its id, or its id or name as a line
     /// gives one. ⚠ A pick that names
     /// no one mode changes nothing.
-    pub(super) fn pick_mode(&mut self, screen: &mut Output<'_, '_>, pick: &str) -> Result<()> {
+    pub(super) fn pick_mode(
+        &mut self,
+        screen: &mut Output<'_, '_>,
+        pick: &str,
+        bound: Option<&str>,
+    ) -> Result<()> {
         let seat = self.seat(self.current)?;
         let (slot, title) = (seat.slot, seat.title.clone());
         if self.reviews(&seat.id) {
@@ -383,17 +396,16 @@ impl Chat<'_> {
         }
         // ⚠ One picked by what the screen showed is that mode of that agent, whatever
         // either has moved to since.
-        let (pick, bound) = match pick.rsplit_once(" @") {
-            Some((mode, id)) => (mode, Some(id)),
-            None => (pick, None),
-        };
-        if bound.is_some_and(|id| id != seat.id) {
-            let of = self.title_of(bound.unwrap_or_default());
+        if let Some(id) = bound.filter(|id| *id != seat.id) {
+            let of = self.title_of(id);
             screen.aside(&format!(
                 "(mode not changed: it was picked for {of}, and {title} works now)"
             ))?;
-            // ⚠ What was typed behind it was meant for that mode.
-            self.strays(format!("mode `{}` of {of}", printable(pick)), true);
+            // A failed switch still guards everything typed for the other agent,
+            // including unbound mode and model choices behind this one.
+            if self.astray.as_ref().is_none_or(|failed| failed.here) {
+                self.strays(format!("mode `{}` of {of}", printable(pick)), true);
+            }
             return Ok(());
         }
         let Some(Modes { offer, .. }) = &seat.modes else {

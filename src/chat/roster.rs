@@ -37,9 +37,9 @@ impl Chat<'_> {
     }
 
     fn who(&self) -> Who {
-        let next = self.goes.unwrap_or(self.current);
-        let current = self.seat(next).ok().filter(|seat| !seat.stopped);
-        let current = current.map_or(self.place.first, |seat| seat.id.as_str());
+        let here = self.seat(self.current).ok().filter(|seat| !seat.stopped);
+        let here = here.map_or(self.place.first, |seat| seat.id.as_str());
+        let next = self.goes.as_deref().unwrap_or(here);
         let added = self.place.agents.iter();
         let mut ids: Vec<(&str, &str)> = added
             .map(|(id, name)| (id.as_str(), name.as_str()))
@@ -51,7 +51,6 @@ impl Chat<'_> {
             }
         }
         let holder = self.folder.holder();
-        let elsewhere = self.folder.is_elsewhere();
         let colours = self.colours();
         let mut agents: Vec<Agent> = Vec::new();
         for (id, name) in &ids {
@@ -80,11 +79,10 @@ impl Chat<'_> {
                     (place, chosen(&modes.offer))
                 }),
                 joined: seat.is_some(),
-                // ⚠ While nobody holds the folder, whom the next message goes to
-                // is who would.
+                // The next recipient can differ from the writer during a hand-off.
                 edits: match holder {
                     Some((of, reads)) => of == Some(*id) && !reads,
-                    None => *id == current && !reviews && !elsewhere,
+                    None => *id == here && next == here && !reviews && self.folder.free_to_edit(),
                 },
                 reviews,
                 modes: modes.map_or_else(Vec::new, |modes| {
@@ -131,7 +129,7 @@ impl Chat<'_> {
         Who {
             gone,
             folder: folder(self.place.cwd),
-            next: ids.iter().position(|(id, _)| *id == current).unwrap_or(0),
+            next: ids.iter().position(|(id, _)| *id == next).unwrap_or(0),
             agents,
             begun: !self.record.entries.is_empty(),
         }

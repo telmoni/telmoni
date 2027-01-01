@@ -228,7 +228,13 @@ impl Chat<'_> {
         // agent that was wanted, unless it is the one here.
         match command(line) {
             Some((Command::Model, pick)) => !astray.here && pick.parse::<usize>().is_ok(),
-            Some((Command::Mode, pick)) => !astray.here && !pick.is_empty(),
+            Some((Command::Mode, pick)) => {
+                // A choice bound to a different agent can only be refused.
+                let (_, agent) = super::options::mode_pick(pick);
+                !astray.here
+                    && !pick.is_empty()
+                    && agent.is_none_or(|id| self.slot_of(id) == Some(self.current))
+            }
             Some(_) => false,
             None => match addressed(line) {
                 Some((name, _)) => self.is_theirs(name),
