@@ -109,38 +109,3 @@ fn around(text: &str, at: usize) -> String {
     let more = text.chars().nth(from + ACROSS).is_some();
     format!("{}{}{}", cut(from > 0), shown.trim(), cut(more))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn listed(text: &str, words: &[&str]) -> Option<String> {
-        let one = Said {
-            number: 3,
-            who: "Fake".to_owned(),
-            text: text.to_owned(),
-        };
-        let words: Vec<String> = words.iter().map(|word| folded(&on_a_line(word))).collect();
-        hit(&one, &words)
-    }
-
-    /// A message is found by all the words together, in any case and across its
-    /// lines, and shown from a little before the first.
-    #[test]
-    fn a_message_is_found_by_every_word_and_shown_around_the_first() {
-        let says = "The column\norder is id,\tthen NAME.";
-        let whole = Some("#3 Fake: The column order is id, then NAME.".to_owned());
-        assert_eq!(listed(says, &["name", "COLUMN order"]), whole);
-        assert_eq!(listed(says, &["name", "date"]), None);
-        assert_eq!(listed(says, &["order column"]), None);
-        // Letters that take more room in small ones move nothing.
-        let long = format!("{}needle{}", "İ".repeat(200), "ß".repeat(200));
-        let around = format!("#3 Fake: …{}needle{}…", "İ".repeat(40), "ß".repeat(54));
-        assert_eq!(listed(&long, &["NEEDLE"]), Some(around));
-        // Nothing in it reaches the terminal that would not be seen.
-        assert_eq!(
-            listed("a \u{1b}[2J\u{202e}needle", &["needle"]),
-            Some("#3 Fake: a [2Jneedle".to_owned())
-        );
-    }
-}

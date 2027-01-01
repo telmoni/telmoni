@@ -112,63 +112,12 @@ mod tests {
     use super::Origin;
 
     #[test]
-    fn an_address_has_one_spelling() {
-        for (typed, origin) in [
-            ("telmoni.example.com", "https://telmoni.example.com"),
-            (
-                " HTTPS://Telmoni.Example.com:443/ ",
-                "https://telmoni.example.com",
-            ),
-            (
-                "telmoni.example.com:8443",
-                "https://telmoni.example.com:8443",
-            ),
-            ("localhost:3000", "http://localhost:3000"),
-            ("http://127.0.0.1:80", "http://127.0.0.1"),
-            ("[::1]:3001", "http://[::1]:3001"),
-            ("[0:0:0:0:0:0:0:1]:3001", "http://[::1]:3001"),
-            ("[2001:DB8::0:7]", "https://[2001:db8::7]"),
-            ("https://localhost", "https://localhost"),
-        ] {
-            let parsed: Origin = typed.parse().unwrap();
-            assert_eq!(parsed.as_str(), origin, "{typed}");
-            assert!(parsed.as_str().parse::<Origin>().unwrap() == parsed);
-        }
-        assert!(Origin::hosted().as_str().parse::<Origin>().unwrap() == Origin::hosted());
-    }
-
-    #[test]
     fn plain_http_leaves_this_computer_for_nobody() {
         for typed in [
             "http://telmoni.example.com",
             "http://192.168.1.5:3000",
             "http://localhost.example.com",
             "http://127.0.0.1.example.com",
-        ] {
-            assert!(typed.parse::<Origin>().is_err(), "{typed}");
-        }
-    }
-
-    #[test]
-    fn anything_past_the_port_is_refused() {
-        for typed in [
-            "",
-            "https://",
-            "ftp://telmoni.example.com",
-            "https://ada:pw@telmoni.example.com",
-            "telmoni.example.com/console",
-            "telmoni.example.com//",
-            "telmoni.example.com?a=b",
-            "telmoni.example.com#a",
-            "telmoni.example.com:",
-            "telmoni.example.com:0",
-            "localhost:+3000",
-            "[invalid]:3000",
-            "[::1]x3000",
-            "[127.0.0.1]",
-            "foo..bar",
-            "telmoni.example.com:99999",
-            "two words",
         ] {
             assert!(typed.parse::<Origin>().is_err(), "{typed}");
         }

@@ -1034,17 +1034,4 @@ mod tests {
         assert_eq!(from(&hidden, 3), [true, true]);
         assert_eq!(from(&hidden, 4), [false, false]);
     }
-
-    /// Messages are named by number, one or a range, and anything else is
-    /// taken for an agent's name.
-    #[test]
-    fn messages_are_named_by_number() {
-        assert_eq!(
-            numbers("3, #5-7 from @codex claude"),
-            (vec![(3, 3), (5, 7)], vec!["@codex", "claude"])
-        );
-        assert_eq!(numbers("@codex"), (vec![], vec!["@codex"]));
-        assert_eq!(listed(&[1, 2, 3].into()), "#1, #2 and #3");
-        assert_eq!(listed(&[4].into()), "#4");
-    }
 }

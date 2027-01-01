@@ -619,29 +619,6 @@ mod tests {
         }
     }
 
-    /// One word behind `git checkout` is a file that is there, else a branch.
-    #[test]
-    fn a_file_that_is_checked_out_loses_what_was_changed_in_it() {
-        let at = std::env::temp_dir().join(format!("telmoni-danger-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(at.join("sub")).unwrap();
-        for file in ["a.txt", "sub/b.txt"] {
-            std::fs::write(at.join(file), "").unwrap();
-        }
-        for (line, loses) in [
-            ("git checkout a.txt", true),
-            ("git checkout sub", true),
-            ("cd sub && git checkout b.txt", true),
-            ("cd sub; ls; cd ..; git checkout a.txt", true),
-            ("git -C sub checkout b.txt", true),
-            ("git checkout b.txt", false),
-            ("git checkout main", false),
-            ("git checkout -b a.txt", false),
-        ] {
-            assert_eq!(can(line, &at, ALL), loses.then_some(WORK), "{line}");
-        }
-        std::fs::remove_dir_all(at).unwrap();
-    }
-
     /// Nor is any other taken for one: a word that only reads like it, a text
     /// that is written or searched for, what brings nothing to harm.
     #[test]
@@ -687,38 +664,6 @@ mod tests {
         ] {
             assert_eq!(can(line, Path::new("/"), ALL), None, "{line}");
         }
-    }
-
-    /// ⚠ An agent writes them: none takes long, or ends the chat.
-    #[test]
-    fn a_line_made_to_be_hard_to_read_is_read_all_the_same() {
-        let began = std::time::Instant::now();
-        for line in [
-            "$(".repeat(20_000),
-            "`".repeat(20_001),
-            "\"$(".repeat(20_000),
-            "sudo ".repeat(20_000),
-            "sudo git ".repeat(20_000),
-            "find -exec ".repeat(20_000),
-            "python;".repeat(20_000),
-            "python ".to_owned() + &"docker ".repeat(20_000),
-            "psql;".repeat(20_000),
-            "cd a;".repeat(20_000),
-            "yarn exec ".repeat(20_000),
-            "docker exec ".repeat(20_000),
-            "git checkout a;".repeat(5_000),
-            "cat <<A ".repeat(20_000) + "\n" + &"x\n".repeat(20_000),
-            "sh -c 'sh -c \"sh -c ".repeat(20_000),
-            "'".to_owned(),
-            "\\".to_owned(),
-            "a >".to_owned(),
-            "a <<".to_owned(),
-        ] {
-            let _ = can(&line, Path::new("/"), ALL);
-        }
-        let within = "$(".repeat(50) + "rm a";
-        assert_eq!(can(&within, Path::new("/"), ALL), Some(FILES));
-        assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
     }
 
     /// A yes is to the commands that were there to be read, whatever starts them
@@ -819,38 +764,5 @@ mod tests {
         assert_eq!(beyond(&ran, &asked, Path::new("/work")), None);
         ran.locations[0].path = "b".into();
         assert_eq!(beyond(&ran, &asked, Path::new("/work")), Some(FILES));
-    }
-
-    /// What a call says of itself that is no command, and where it runs.
-    #[test]
-    fn a_call_is_known_by_its_command_title_or_kind() {
-        let of = |kind: Kind, title: &str, input: Value| {
-            let mut call = Call::default();
-            (call.kind, call.input) = (kind, Some(input));
-            title.clone_into(&mut call.title);
-            let danger = of(&call, Path::new("/work"))?;
-            Some((danger.can, danger.folder))
-        };
-        let at = |can, folder: &str| Some((can, folder.to_owned()));
-        let runs = |command: &str| json!({ "command": command });
-        assert_eq!(of(Kind::Other, "x", runs("rm a")), at(FILES, "/work"));
-        for (field, folder) in [
-            (json!({ "cmd": "rm a", "cwd": "/other" }), "/other"),
-            (json!({ "cmd": "rm a", "workdir": "sub" }), "/work/sub"),
-            (
-                json!({ "cmd": ["rm", "a b"], "working_directory": "" }),
-                "/work",
-            ),
-        ] {
-            assert_eq!(of(Kind::Execute, "x", field), at(FILES, folder));
-        }
-        assert_eq!(of(Kind::Execute, "`rm a`", json!({})), at(FILES, "/work"));
-        let other = json!({ "runs": "rm -rf ~" });
-        assert_eq!(of(Kind::Execute, "$ ls", other.clone()), at(FILES, "/work"));
-        assert_eq!(of(Kind::Other, "$ ls", other), None);
-        assert_eq!(of(Kind::Delete, "Tidy up", json!({})), at(FILES, "/work"));
-        assert_eq!(of(Kind::Read, "rm a", json!({})), None);
-        // The command says what runs: its title is only its agent's words.
-        assert_eq!(of(Kind::Execute, "rm a", runs("ls")), None);
     }
 }

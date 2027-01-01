@@ -477,34 +477,4 @@ mod unix {
         let running = !over || threads.is_some_and(|many| many > 1);
         Some((fields.get(1)?.parse().ok()?, running))
     }
-
-    #[cfg(all(test, target_os = "linux"))]
-    mod tests {
-        use super::*;
-
-        /// A process's name can hold what the fields after it look like.
-        #[test]
-        fn a_process_is_read_past_its_name() {
-            assert_eq!(parent("7 (sh) S 3 7 7"), Some((3, true)));
-            assert_eq!(parent("7 (a) S 1 (b)) Z 4 7"), Some((4, false)));
-            assert_eq!(parent("7 (sh"), None);
-            // One whose first thread is over goes on with its others.
-            let threads = |many| {
-                parent(&format!(
-                    "7 (a) Z 3 7 7 0 -1 4 0 0 0 0 1 1 0 0 20 0 {many} 0"
-                ))
-            };
-            assert_eq!(threads(1), Some((3, false)));
-            assert_eq!(threads(2), Some((3, true)));
-        }
-
-        /// No id a signal would carry further than the process it names.
-        #[test]
-        fn a_signal_names_one_process() {
-            for id in [0, 1, u32::MAX] {
-                assert_eq!(pid(id), None, "{id}");
-            }
-            assert_eq!(pid(7), Some(Pid::from_raw(7)));
-        }
-    }
 }

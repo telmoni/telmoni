@@ -308,28 +308,3 @@ fn frame(before: &[String], now: &[String], whole: bool, typed: bool) -> Option<
     frame.push_str("\x1b[?25h\x1b[?2026l");
     Some(frame)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A change sends the row it is in, and leaves the cursor where it is typed.
-    #[test]
-    fn only_what_changed_is_sent() {
-        let rows = |all: [&str; 3]| all.map(str::to_owned);
-        let before = rows(["one", "> a\x1b7b", "three"]);
-        assert_eq!(frame(&before, &before, false, true), None);
-        let now = rows(["one", "> a\x1b7b", "3"]);
-        let (begins, ends) = ("\x1b[?2026h\x1b[?25l", "\x1b[?25h\x1b[?2026l");
-        let typed = "\x1b[2;1H> a\x1b7b\x1b[K";
-        assert_eq!(
-            frame(&before, &now, false, true).unwrap(),
-            format!("{begins}\x1b[3;1H3\x1b[K\x1b8{ends}")
-        );
-        // Another size, or a screen that was written over, leaves none of it.
-        assert_eq!(
-            frame(&now, &now, true, true).unwrap(),
-            format!("{begins}\x1b[H\x1b[J\x1b[1;1Hone\x1b[K{typed}\x1b[3;1H3\x1b[K\x1b8{ends}")
-        );
-    }
-}

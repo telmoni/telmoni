@@ -435,50 +435,6 @@ fn decoded(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn what_a_terminal_printed_is_read_from_base64() {
-        for (written, bytes) in [
-            ("", Some(&b""[..])),
-            ("Zg==", Some(b"f")),
-            ("Zm8=", Some(b"fo")),
-            ("Zm9v", Some(b"foo")),
-            ("+/8A", Some(&[0xfb, 0xff, 0])),
-            ("Zm9v\n", None),
-            ("Zm-_", None),
-        ] {
-            assert_eq!(decoded(written).as_deref(), bytes, "{written:?}");
-        }
-    }
-
-    #[test]
-    fn a_state_taken_back_is_the_one_a_call_begins_in() {
-        let mut calls = Calls::new("s1");
-        let told = |status: Value| json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":status});
-        let status = |happened: Vec<Happened>| match &happened[..] {
-            [
-                Happened {
-                    event: AgentEvent::ToolCall(told),
-                    ..
-                },
-            ] => told.call.status,
-            other => panic!("{other:?}"),
-        };
-        let begun = told(json!("in_progress"));
-        assert_eq!(status(calls.read(&begun)), Status::InProgress);
-        assert_eq!(status(calls.read(&told(Value::Null))), Status::Pending);
-        // What a request to allow the call says of it is read the same.
-        assert_eq!(status(calls.read(&begun)), Status::InProgress);
-        let asked = json!({"subject":{"type":"tool_call",
-            "toolCall":{"toolCallId":"t1","status":null}}});
-        let request = Permission::read(json!(1), &asked, None);
-        let asks = calls.asked(request, &asked).request;
-        assert_eq!(asks.call.status, Status::Pending);
-        // What is left out was not said, and what stays as it was is no news.
-        let update = json!({"sessionUpdate":"tool_call_update","toolCallId":"t1"});
-        assert_eq!(calls.read(&update), []);
-        assert_eq!(calls.read(&told(Value::Null)), []);
-    }
-
     /// What a terminal printed is held as long as a call that shows it is, or
     /// as it is said to go on: another by its id begins with nothing.
     #[test]

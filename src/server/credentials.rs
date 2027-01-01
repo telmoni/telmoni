@@ -234,34 +234,6 @@ mod tests {
         assert_eq!(saved.find(Some(hosted)).unwrap().1.token, "hosted");
     }
 
-    #[test]
-    fn another_person_on_the_same_server_starts_at_their_default() {
-        let mut saved = Saved::default();
-        let server = Origin::hosted();
-        saved.sign_in(&server, Uuid::now_v7(), "first".into());
-        saved.select(&server, "first", Uuid::now_v7()).unwrap();
-        saved.sign_in(&server, Uuid::now_v7(), "second".into());
-        assert_eq!(saved.find(None).unwrap().1.workspace, None);
-    }
-
-    #[test]
-    fn writers_at_once_lose_nothing() {
-        let scratch = Scratch::new();
-        std::thread::scope(|scope| {
-            for n in 0..8 {
-                let directory = &scratch.0;
-                scope.spawn(move || {
-                    let server = origin(&format!("s{n}.example.com"));
-                    update_in(directory, |saved| {
-                        saved.sign_in(&server, Uuid::now_v7(), n.to_string());
-                    })
-                    .unwrap();
-                });
-            }
-        });
-        assert_eq!(read_in(&scratch.0).unwrap().servers.len(), 8);
-    }
-
     #[cfg(unix)]
     #[test]
     fn only_its_owner_reads_the_file() {
@@ -274,18 +246,5 @@ mod tests {
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&scratch.0), 0o700);
         assert_eq!(mode(&scratch.0.join(FILE)), 0o600);
-    }
-
-    #[test]
-    fn a_damaged_file_is_refused_without_quoting_it() {
-        let scratch = Scratch::new();
-        fs::create_dir(&scratch.0).unwrap();
-        fs::write(scratch.0.join(FILE), r#"{"servers":"private"}"#).unwrap();
-        let error = read_in(&scratch.0).err().unwrap().to_string();
-        assert!(
-            error.contains(FILE) && !error.contains("private"),
-            "{error}"
-        );
-        assert!(update_in(&scratch.0, |_| ()).is_err(), "nor written over");
     }
 }

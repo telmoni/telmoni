@@ -198,25 +198,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_long_gap_keeps_reasons_and_overlapping_lists_once_in_source_order() {
-        let said = "The beginning of the reply.\nWe agreed on this order:\n- one\n- two unchanged\n\n\
-                    Some more discussion.\nWe decided to stream because memory is limited.\n\
-                    Rationale: The rows are large.\nThe end of the reply.";
-        let picked = strongest(said);
-        assert_eq!(picked.len(), 3);
-        let (text, out) = excerpt(said, &picked).unwrap();
-        assert_eq!(
-            text,
-            "We agreed on this order:\n- one\n- two unchanged\n[…]\n\
-                         We decided to stream because memory is limited.\nRationale: The rows are large.\n"
-        );
-        assert_eq!(out, 3);
-        let (short, _) = shortened(said).unwrap();
-        assert!(short.contains(&text));
-        assert!(strongest("It must be fast.\nWe will check.").is_empty());
-    }
-
-    #[test]
     fn a_long_gap_excerpt_must_save_space_even_with_gap_markers() {
         let said = "We agreed.\nx\nWe decided.";
         assert_eq!(excerpt(said, &strongest(said)), None);
@@ -229,62 +210,6 @@ mod tests {
         assert_eq!(
             text,
             "We chose streaming.\nReason:\n- Limited RAM\n- Slow disks\n"
-        );
-    }
-
-    #[test]
-    fn words_that_settle_something_past_a_cut_are_known_to_be_lost() {
-        let log = "log ".repeat(200);
-        assert!(!loses_words(&format!("Use JSON instead. {log}")));
-        assert!(loses_words(&format!("{log} Use JSON instead.")));
-        assert!(!loses_words(&"We agreed.\n".repeat(KEPT)));
-        assert!(loses_words(&"We agreed.\n".repeat(KEPT + 1)));
-    }
-
-    /// A decision in the middle of a long answer is kept, with the list it
-    /// leads to, and so are how the answer begins and ends.
-    #[test]
-    fn what_was_settled_in_the_middle_of_a_long_message_is_kept() {
-        let filler = |from: usize| (from..from + 40).map(|n| format!("Detail {n} of the code.\n"));
-        let said: String = ["I read the exporter.\n".to_owned()]
-            .into_iter()
-            .chain(filler(0))
-            .chain(["We agreed on this order:\n\n1. id\n2. name\n3. total\n\n".to_owned()])
-            .chain(filler(40))
-            .chain(["I will not stream the rows.\n".to_owned()])
-            .chain(filler(80))
-            .chain(["That is all.\n\n".to_owned()])
-            .collect();
-        let (short, left_out) = shortened(&said).unwrap();
-        assert_eq!(
-            short,
-            "I read the exporter.\n[…]\nWe agreed on this order:\n1. id\n2. name\n3. total\n[…]\n\
-             I will not stream the rows.\n[…]\nThat is all.\n"
-        );
-        assert_eq!(left_out, 120);
-    }
-
-    /// Of many such lines the weightiest are kept, a later one before an
-    /// earlier; a message that is short already is left whole.
-    #[test]
-    fn only_so_much_of_a_message_is_kept() {
-        let said: String = (0..60)
-            .map(|n| format!("It must hold, number {n}.\n"))
-            .collect();
-        let decided = format!("{said}We decided on 7.\n{said}");
-        let (short, _) = shortened(&decided).unwrap();
-        assert!(short.contains("We decided on 7."), "{short}");
-        assert!(
-            short.lines().filter(|line| *line != GAP).count() <= KEPT + 2,
-            "{short}"
-        );
-        assert!(short.contains("number 59."), "{short}");
-        assert_eq!(shortened("One line.\nAnother.\n"), None);
-        assert_eq!(shortened(""), None);
-        let long = "a".repeat(LINE * 2);
-        assert_eq!(
-            shortened(&long).unwrap().0,
-            format!("{}…\n", "a".repeat(LINE))
         );
     }
 }

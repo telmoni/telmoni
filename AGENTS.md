@@ -40,3 +40,4 @@ When the user corrects you, add one line here and tell them.
 - Apply `text::printable` once before reading an input as an ID or a displayed name.
 - Test terminal interrupts under Dash, CI's shell.
 - When only documentation changes, skip `cargo xtask check`.
+- Keep test code under 30% of the Rust code. Add a case to an existing test before you write a new one, and break the code once to see it fail.

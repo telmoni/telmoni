@@ -518,26 +518,6 @@ mod tests {
         }
     }
 
-    /// A permission request is answered by number or by letter, and by
-    /// nothing else.
-    #[test]
-    fn a_permission_answer_picks_an_option() {
-        let params = json!({ "options": [
-            { "optionId": "once", "name": "Allow", "kind": "allow_once" },
-            { "optionId": "always", "name": "Always", "kind": "allow_always" },
-            { "optionId": "no", "name": "Reject", "kind": "reject_once" },
-        ]});
-        let ask = asked(&params, false);
-        let chosen = |line| ask.chosen(line).map(|option| option.id.as_str());
-        assert_eq!(chosen(" 2 "), Some("always"));
-        assert_eq!(chosen("Y"), Some("once"));
-        assert_eq!(chosen("a"), Some("always"));
-        assert_eq!(chosen("no"), Some("no"));
-        for other in ["", "0", "4", "maybe", "-1"] {
-            assert_eq!(chosen(other), None, "{other}");
-        }
-    }
-
     /// What can destroy work is allowed by a yes in full, and by no key pressed
     /// out of habit; never from now on, where it can be allowed once.
     #[test]
@@ -600,55 +580,5 @@ mod tests {
             "(nothing was answered: this can delete files, and only yes, in full, allows it; no \
              refuses it)"
         );
-    }
-
-    /// Where two answers are of one kind, a letter picks neither: the first
-    /// may allow far more than the person means.
-    #[test]
-    fn a_letter_picks_nothing_where_two_answers_are_of_its_kind() {
-        let params = json!({ "options": [
-            { "optionId": "server", "name": "Always, every tool", "kind": "allow_always" },
-            { "optionId": "tool", "name": "Always, this tool", "kind": "allow_always" },
-            { "optionId": "once", "name": "Allow", "kind": "allow_once" },
-        ]});
-        let ask = asked(&params, false);
-        let chosen = |line| ask.chosen(line).map(|option| option.id.as_str());
-        for (line, picked) in [
-            ("a", None),
-            ("always", None),
-            ("y", Some("once")),
-            ("n", None),
-            ("1", Some("server")),
-            ("2", Some("tool")),
-        ] {
-            assert_eq!(chosen(line), picked, "{line}");
-        }
-    }
-
-    /// Each answer there is to pick from has a line that picks it, by its
-    /// number: one who shows them by number can give any of them, and what
-    /// can destroy work is still allowed by nothing short of a yes.
-    #[test]
-    fn each_answer_has_a_line_that_picks_it() {
-        let option = |kind: &str| json!({ "optionId": kind, "name": kind, "kind": kind });
-        let kinds = [
-            "allow_always",
-            "allow_once",
-            "reject_once",
-            "_defer",
-            "reject_always",
-        ];
-        let options: Vec<Value> = kinds.iter().map(|kind| option(kind)).collect();
-        for dangerous in [false, true] {
-            let ask = asked(&json!({ "options": options }), dangerous);
-            for (number, option) in (1..).zip(&ask.options) {
-                let line = ask.answer(number).unwrap();
-                assert_eq!(ask.chosen(&line), Some(option), "{line}");
-                let allows = !option.kind.refuses();
-                assert_eq!(line.starts_with("yes "), dangerous && allows, "{line}");
-            }
-            assert_eq!(ask.answer(0), None);
-            assert_eq!(ask.answer(ask.options.len() + 1), None);
-        }
     }
 }

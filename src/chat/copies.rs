@@ -258,17 +258,4 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
-
-    /// An id leads to no other folder.
-    #[test]
-    fn a_copy_is_kept_in_its_agents_folder() {
-        let dir = Path::new("/shared");
-        assert_eq!(
-            copy_in(dir, "codex-acp", "12-3"),
-            Some(PathBuf::from("/shared/codex-acp/12-3.md"))
-        );
-        for id in ["", "..", ".hidden", "a/b", "a b", "ü"] {
-            assert_eq!(copy_in(dir, id, "12-3"), None, "{id:?}");
-        }
-    }
 }

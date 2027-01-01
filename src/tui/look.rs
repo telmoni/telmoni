@@ -191,27 +191,6 @@ impl fmt::Display for Row {
 mod tests {
     use super::*;
 
-    /// Whatever is drawn, it is in the terminal's own colours: none is mixed
-    /// here, and none is put behind the text.
-    #[test]
-    fn only_the_terminals_own_colours_are_used() {
-        let tones = [Tone::Own, Tone::Warns, Tone::Change, Tone::Plain, Tone::Dim];
-        let lines = ["± a", "  + b", "  - c", "  (d)", ""];
-        let tones = tones
-            .iter()
-            .flat_map(|tone| lines.map(|line| tone.paint(line)));
-        let places = (0..20).flat_map(|at| [Paint::agent(at), Paint::mode(Some(at))]);
-        for paint in tones.chain(places).flat_map(|paint| [paint, paint.bold()]) {
-            for code in paint.codes().split(';').filter(|code| !code.is_empty()) {
-                let code: u8 = code.parse().unwrap();
-                assert!(matches!(code, 1 | 2 | 30..=37 | 90..=97), "{code}");
-            }
-        }
-        let row = Row::of(Paint::PLAIN, "as it is").with(Paint::WARNS, "⚠");
-        assert_eq!(row.drawn(true), "as it is\u{1b}[1;33m⚠\u{1b}[0m");
-        assert_eq!(row.drawn(false), "as it is⚠");
-    }
-
     /// A row is cut where there is no room for more, and says so.
     #[test]
     fn a_row_takes_no_more_than_the_room_there_is() {

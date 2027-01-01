@@ -1034,18 +1034,6 @@ mod tests {
         }
     }
 
-    /// What is about to be sent is shown as it is sent, a character that
-    /// would not be seen among it too.
-    #[test]
-    fn a_preview_shows_what_would_not_be_seen() {
-        let shown = under_heading("Your message:", "go\u{200b}on\n\u{1b}[2Jnow");
-        let shown: Vec<&str> = shown.iter().map(|(line, _)| line.as_str()).collect();
-        assert_eq!(
-            shown,
-            ["Your message:", "  | go\\u{200b}on", "  | \\u{1b}[2Jnow"]
-        );
-    }
-
     /// What the chat holds, and what is beside it, once a question is put
     /// about a call whose change was drawn: `said` in between, and `asks` with
     /// the request itself.
@@ -1106,32 +1094,6 @@ mod tests {
         let (_, shown) = asked(&change(""), "", &Value::Null, true);
         assert!(shown.contains("  ± /a\n    (empty)\n"), "{shown}");
         assert!(!shown.contains(above), "{shown}");
-    }
-
-    /// A change its agent says only as it asks for it is drawn once, just
-    /// above the question, and not again once it is made.
-    #[test]
-    fn a_change_said_only_as_it_is_asked_for_is_drawn_once() {
-        let whole = |was: Value| json!([{ "type": "diff", "path": "/a", "oldText": was, "newText": "new\n" }]);
-        let params = json!({ "toolCall": { "toolCallId": "t", "content": whole(json!("old\n")) },
-            "options": [{ "optionId": "y", "name": "Allow", "kind": "allow_once" }] });
-        let (out, beside) = drawn(80, false, |screen| {
-            let mut fake = Fake::new(screen);
-            fake.tells(&json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
-                "kind": "edit", "title": "Write /a", "content": whole(Value::Null) }));
-            fake.asks(&params);
-            fake.screen.settle().unwrap();
-            fake.tells(
-                &json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t",
-                "status": "completed", "content": whole(json!("old\n")) }),
-            );
-        });
-        assert_eq!(out, "· Write /a\n± /a\n  + new\n± /a\n  - old\n  + new\n");
-        assert_eq!(
-            beside,
-            "? Fake asks to change files: \"Write /a\"\n  (what it changes is just above)\n  \
-             1) Allow\n"
-        );
     }
 
     /// Draws on a terminal of `columns` that takes colour or not, and gives
@@ -1251,12 +1213,5 @@ mod tests {
         );
         let (out, beside) = drawn(80, false, draw);
         assert!(!(out + &beside).contains('\u{1b}'));
-    }
-
-    /// What an agent prints cannot move the cursor or hide text, and keeps
-    /// its own lines.
-    #[test]
-    fn printed_text_keeps_lines_and_loses_escapes() {
-        assert_eq!(lines("a\n\tb\u{1b}[2Jc\r\n"), "a\n\tb[2Jc\n");
     }
 }

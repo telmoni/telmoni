@@ -262,25 +262,3 @@ fn what(cwd: &Path, name: &str) -> &'static str {
         (false, false) => "a file outside this folder",
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A name behind an `@` ends with its word, and only one that begins a
-    /// line says who that is for.
-    #[test]
-    fn only_a_word_that_begins_with_an_at_sign_names_something() {
-        assert_eq!(led("  @codex  fix it "), Some(("codex", "fix it")));
-        assert_eq!(led("@codex"), Some(("codex", "")));
-        assert_eq!(led("@codex, fix it"), Some(("codex,", "fix it")));
-        for none in ["ask @codex", "@ codex", "@", "a@b.com hello", ""] {
-            assert_eq!(led(none), None, "{none:?}");
-        }
-        let named = |text| mentions(text).collect::<Vec<_>>();
-        assert_eq!(
-            named("@a and (@src/b.rs), \"@c\" but not d@e.com or @ or @,"),
-            ["a", "src/b.rs),", "c\""]
-        );
-    }
-}

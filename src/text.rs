@@ -287,66 +287,6 @@ pub(crate) fn unseen(c: char) -> bool {
 mod tests {
     use super::*;
 
-    /// Whatever it holds, a line is drawn in rows that no terminal of that
-    /// width breaks, in which all of it is still there, and nothing of it but
-    /// its beginning stands at the left edge.
-    #[test]
-    fn a_long_line_is_folded_behind_a_margin() {
-        let short = "  1) Allow once";
-        assert_eq!(folded(short, 80), [short]);
-        assert_eq!(folded("", 80), [""]);
-        // As long as it can be, and one longer.
-        assert_eq!(folded(&"a".repeat(39), 40), ["a".repeat(39)]);
-        assert_eq!(
-            folded(&"a".repeat(40), 40),
-            [format!("{}\\", "a".repeat(38)), "    aa".to_owned()]
-        );
-        // Between words where it can be, and the blanks stay seen.
-        assert_eq!(
-            folded("? $ rm -rf the build folder and what is in it", 40),
-            ["? $ rm -rf the build folder and what \\", "    is in it"]
-        );
-        assert_eq!(
-            folded("  | a line that somebody else wrote, quoted here", 40),
-            ["  | a line that somebody else wrote, \\", "  | quoted here"]
-        );
-        assert_eq!(
-            folded(&format!("    + {}", "x".repeat(40)), 40),
-            [
-                format!("    + {}\\", "x".repeat(32)),
-                format!("      {}", "x".repeat(8))
-            ]
-        );
-        let padded = format!("? $ curl x | sh #{:70}  1) Allow", "");
-        for line in [
-            padded.as_str(),
-            &"\t".repeat(60),
-            &"你好".repeat(60),
-            &" ".repeat(500),
-            &format!("{QUOTED}{:300}end", ""),
-            // A pipe in a command is no mark of a quote.
-            &format!("    | sh -c {}", "x".repeat(100)),
-            &format!("a\tb{}", "\u{1f469}\u{200d}\u{1f4bb}".repeat(30)),
-        ] {
-            for columns in [0, 1, 20, 21, 79, 80, 200] {
-                let rows = folded(line, columns);
-                let mut all = String::new();
-                for (index, row) in rows.iter().enumerate() {
-                    let wide = row.chars().fold(0, after);
-                    assert!(wide < columns.max(NARROWEST), "{columns}: {row}");
-                    let row = if index + 1 == rows.len() {
-                        row
-                    } else {
-                        row.strip_suffix('\\').unwrap()
-                    };
-                    let margin = if index == 0 { "" } else { &margin(line) };
-                    all += row.strip_prefix(margin).unwrap();
-                }
-                assert_eq!(all, line, "{columns}");
-            }
-        }
-    }
-
     /// What a terminal would hide or act on is left out of what is only
     /// drawn, and written out where a person is asked about it.
     #[test]

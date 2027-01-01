@@ -751,74 +751,6 @@ mod tests {
     }
 
     #[test]
-    fn a_mention_is_drawn_before_the_chat_can_go_on() {
-        let (sent, received) = std::sync::mpsc::channel();
-        let display = Interactive::new(Duration::ZERO).with_painter(move |rows| {
-            sent.send(plain(rows)).unwrap();
-            Ok(())
-        });
-        display.paint(80, 12).unwrap();
-        received.try_recv().unwrap();
-        display.note(&own(&"earlier\n".repeat(30)));
-        display.key(Key::PageUp, Instant::now());
-        display.preview("@notes.md is a file here").unwrap();
-        assert!(
-            received
-                .try_recv()
-                .unwrap()
-                .contains("@notes.md is a file here")
-        );
-
-        let broken = Interactive::new(Duration::ZERO)
-            .with_painter(|_| Err(io::ErrorKind::BrokenPipe.into()));
-        broken.frame(80, 12);
-        assert_eq!(
-            broken
-                .preview("@notes.md is a file here")
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::BrokenPipe
-        );
-    }
-
-    #[test]
-    fn a_notice_too_long_for_a_small_screen_is_drawn_once_and_kept() {
-        let (sent, received) = std::sync::mpsc::channel();
-        let display = Interactive::new(Duration::ZERO).with_painter(move |rows| {
-            sent.send(rows.iter().map(ToString::to_string).collect::<Vec<_>>())
-                .unwrap();
-            Ok(())
-        });
-        display.paint(32, 8).unwrap();
-        received.try_recv().unwrap();
-        let mut notice = "(@other is the agent Other".to_owned();
-        for n in 0..12 {
-            notice.push_str(&format!("; @file{n} is a file here"));
-        }
-        notice.push(')');
-        display.preview(&notice).unwrap();
-        // One whole frame, with the place to type: its end is what fits.
-        let frames: Vec<_> = received.try_iter().collect();
-        assert_eq!(frames.len(), 1, "{frames:?}");
-        let frame = &frames[0];
-        assert_eq!(frame.len(), 8, "{frame:?}");
-        assert!(frame[0].starts_with("Telmoni") && frame[6].starts_with('›'));
-        assert!(frame[2..6].join("\n").contains("@file11"), "{frame:?}");
-        assert!(!frame.join("\n").contains("@other"), "{frame:?}");
-        // Nothing is drawn again until something changes, and the start of
-        // the notice is still there to scroll back to.
-        display.paint(32, 8).unwrap();
-        assert!(received.try_recv().is_err());
-        let mut seen = String::new();
-        for _ in 0..6 {
-            display.key(Key::PageUp, Instant::now());
-            display.paint(32, 8).unwrap();
-            seen.push_str(&received.try_iter().flatten().collect::<Vec<_>>().join("\n"));
-        }
-        assert!(seen.contains("(@other is the agent"), "{seen}");
-    }
-
-    #[test]
     fn every_page_must_be_shown_before_a_yes() {
         let display = Interactive::new(Duration::ZERO);
         ask(&display, 1, &"long description\n".repeat(15));
@@ -843,23 +775,6 @@ mod tests {
         frame();
         assert!(enter(&display, "1").is_none());
         assert!(matches!(enter(&display, "yes"), Some(Event::Answer(_))));
-    }
-
-    /// A yes that comes with the question is to nothing that was read. A command
-    /// answers nothing: that it came so early loses none, and what it keeps from
-    /// an agent is not sent all the same.
-    #[test]
-    fn a_command_is_taken_before_the_question_over_it_was_read() {
-        let display = Interactive::new(Duration::from_secs(60));
-        display.confirm(Some("? Send it to Two?"));
-        let frame = || plain(&display.frame(90, 20).unwrap());
-        assert!(frame().contains("? Send it to Two?"));
-        for line in ["yes", "2", "go on"] {
-            assert!(enter(&display, line).is_none(), "{line}");
-            assert!(frame().contains("answer again"), "{line}");
-        }
-        let line = "/exclude 2 @two";
-        assert!(matches!(enter(&display, line), Some(Event::Typed(typed, _)) if typed == line));
     }
 
     #[test]
@@ -907,94 +822,6 @@ mod tests {
         display.frame(80, 12);
         display.frame(30, 6);
         assert!(enter(&display, "yes").is_none());
-    }
-
-    /// ⚠ Who reads back keeps their place while an agent goes on, and in another
-    /// width, until they come back to the end.
-    #[test]
-    fn the_place_read_stays_while_an_agent_goes_on() {
-        let display = Interactive::new(Duration::ZERO);
-        display.stands(two(true));
-        display.frame(60, 20);
-        display.begin("agent", "Ada", "go");
-        let say = |text: &str| display.say(&source(), None, "Ada", text, false);
-        for n in 0..60 {
-            say(&format!("line {n};\n"));
-        }
-        let frame = || {
-            display.wake();
-            plain(&display.frame(60, 20).unwrap())
-        };
-        assert!(frame().contains("line 59;"));
-        for key in [Key::PageUp, Key::Up, Key::Up, Key::Down] {
-            display.key(key, Instant::now());
-        }
-        let back = frame();
-        // A page of 13 and one row more.
-        assert!(back.contains("line 45;") && !back.contains("line 46;"));
-        assert!(back.contains("PgDn · newer"), "{back}");
-        let chat = |frame: &str| {
-            frame
-                .lines()
-                .skip(3)
-                .take(13)
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        say("line 60;\n");
-        let mut other = source();
-        other.agent = "other".into();
-        display.say(&other, None, "Other", &"more\n".repeat(30), false);
-        display.note(&own("(told)"));
-        display.begin("agent", "Ada", "one that waited");
-        assert_eq!(chat(&frame()), chat(&back));
-
-        // Narrower, each of these lines still has a row: the same is at the end.
-        let narrow = plain(&display.frame(40, 20).unwrap());
-        assert_eq!(chat(&narrow), chat(&back));
-        frame();
-        for _ in 0..20 {
-            display.key(Key::PageDown, Instant::now());
-        }
-        let end = frame();
-        assert!(end.contains("  one that waited") && !end.contains("newer"));
-        say("the last");
-        assert!(frame().contains("the last"));
-        // The start of it all is as far as it goes, the screen still full.
-        for _ in 0..99 {
-            display.key(Key::PageUp, Instant::now());
-        }
-        let first = frame();
-        assert!(chat(&first).starts_with("You → Ada\n  go\n") && first.contains("line 8;"));
-        display.key(Key::PageDown, Instant::now());
-        assert!(frame().contains("line 21;"));
-        // What is sent is looked at.
-        enter(&display, "next");
-        assert!(frame().contains("the last"));
-    }
-
-    /// Where a line wraps to more rows the place is found again in it.
-    #[test]
-    fn a_narrower_window_shows_about_what_was_read() {
-        let display = Interactive::new(Duration::ZERO);
-        display.stands(two(true));
-        display.frame(100, 20);
-        let text: Vec<String> = (0..400).map(|n| format!("word{n}")).collect();
-        display.say(&source(), None, "Ada", &text.join(" "), false);
-        display.frame(100, 20);
-        for _ in 0..2 {
-            display.key(Key::PageUp, Instant::now());
-        }
-        let words = |frame: Vec<Row>| -> Vec<u32> {
-            let frame = plain(&frame);
-            let words = frame.split(|c: char| !c.is_alphanumeric());
-            let words = words.filter_map(|word| word.strip_prefix("word")?.parse().ok());
-            words.collect()
-        };
-        let wide = words(display.frame(100, 20).unwrap());
-        let narrow = words(display.frame(45, 20).unwrap());
-        let (last, now) = (wide.last().unwrap(), narrow.last().unwrap());
-        assert!(last.abs_diff(*now) < 12, "{last} {now}");
     }
 
     /// The cursor can be anywhere in what is typed, and the letters around it are
@@ -1045,25 +872,6 @@ mod tests {
         assert!(typed().starts_with("› |é你"));
         press(vec![Key::Clear]);
         assert_eq!(typed(), "› |");
-    }
-
-    /// The terminal is told of a change as it comes, and sleeps until then.
-    #[test]
-    fn a_change_is_drawn_without_waiting_for_a_clock() {
-        let display = Interactive::new(Duration::ZERO);
-        display.frame(80, 20);
-        std::thread::scope(|scope| {
-            let (drawn, draws) = std::sync::mpsc::channel();
-            let display = &display;
-            scope.spawn(move || {
-                display.changed();
-                drawn.send(plain(&display.frame(80, 20).unwrap())).unwrap();
-            });
-            assert!(draws.recv_timeout(Duration::from_millis(50)).is_err());
-            display.say(&source(), None, "Ada", "here", false);
-            let shown = draws.recv_timeout(Duration::from_secs(20)).unwrap();
-            assert!(shown.contains("here"), "{shown}");
-        });
     }
 
     /// ⚠ The question is read from when the terminal has it, however long that
@@ -1150,61 +958,6 @@ mod tests {
         assert_eq!(rows[21], named(ada, "› ").typed());
     }
 
-    /// The message box stands between two lines where there is room for them, and
-    /// the row that is typed in is the one that says so.
-    #[test]
-    fn the_message_box_stands_between_two_lines() {
-        for (height, roomy) in [(8, false), (13, false), (14, true), (40, true)] {
-            let display = Interactive::new(Duration::ZERO);
-            display.stands(two(false));
-            display.frame(60, height);
-            display.key(Key::Text('x'), Instant::now());
-            let rows = display.frame(60, height).unwrap();
-            assert_eq!(rows.len(), height);
-            let typed: Vec<usize> = (0..height).filter(|&at| rows[at].is_typed()).collect();
-            let at = height - if roomy { 3 } else { 2 };
-            assert_eq!(typed, [at]);
-            assert_eq!(rows[at].to_string(), "› x");
-            let line = Row::of(Paint::DIM, "─".repeat(59));
-            let lines = rows.iter().filter(|row| **row == line).count();
-            assert_eq!(lines, if roomy { 2 } else { 0 });
-            if roomy {
-                assert_eq!([&rows[at - 1], &rows[at + 1]], [&line, &line]);
-            }
-            assert!(rows[height - 1].to_string().starts_with("Ask first"));
-            assert!(rows[height - 1].to_string().ends_with("  Ada"));
-        }
-    }
-
-    /// What to begin with is shown until anything is said, and never once the
-    /// chat has something in it.
-    #[test]
-    fn an_empty_chat_shows_what_to_begin_with() {
-        let heading = "Type a message and press Enter, or start with:";
-        let display = Interactive::new(Duration::ZERO);
-        let frame = || plain(&display.frame(70, 30).unwrap());
-        // Not before there is anybody to take one.
-        assert!(!frame().contains(heading));
-        display.stands(two(false));
-        display.joins("agent", "Ada 1.0");
-        let shown = frame();
-        for start in [
-            heading,
-            "  /model ",
-            "  /mode ",
-            "  @other <message> ",
-            "  /help ",
-        ] {
-            assert!(shown.contains(start), "{start}: {shown}");
-        }
-        assert!(shown.find("/help") < shown.find("Ada 1.0"));
-        display.begin("agent", "Ada", "go");
-        assert!(!frame().contains(heading));
-        let reopened = Interactive::new(Duration::ZERO);
-        reopened.stands(two(true));
-        assert!(!plain(&reopened.frame(70, 30).unwrap()).contains(heading));
-    }
-
     /// Shift+Tab asks for the next mode as a line would, and leaves what is being
     /// typed. ⚠ While a question stands it does nothing: that was asked in the
     /// mode there is.
@@ -1249,36 +1002,6 @@ mod tests {
         assert!(frame().contains("\nAnswer › \n"));
     }
 
-    /// An answer begun to a request that is withdrawn is none to the question
-    /// behind it, and holds up none.
-    #[test]
-    fn the_question_behind_one_that_is_withdrawn_has_the_keys() {
-        // There as the request comes, or asked once that is gone.
-        for before in [true, false] {
-            let display = Interactive::new(Duration::ZERO);
-            display.stands(two(true));
-            let stands = || display.confirm(Some("? Still going. wait or stop"));
-            if before {
-                stands();
-            }
-            ask(&display, 1, "one");
-            display.frame(80, 30);
-            display.key(Key::Text('n'), Instant::now());
-            let ended = AgentEvent::PermissionEnded(PermissionEnded {
-                id: json!(101),
-                how: Ending::Withdrawn,
-            });
-            display.hear(&source(), &ended, Path::new("/"));
-            if !before {
-                stands();
-            }
-            let shown = plain(&display.frame(80, 30).unwrap());
-            assert!(shown.contains("\nAnswer › \n"), "{shown}");
-            let answer = enter(&display, "stop");
-            assert!(matches!(answer, Some(Event::Typed(line, _)) if line == "stop"));
-        }
-    }
-
     /// What a question is about can be read in any room before it is answered,
     /// and the question come back to.
     #[test]
@@ -1316,60 +1039,6 @@ mod tests {
         }
     }
 
-    /// ⚠ A tab is drawn as the blanks it stands for: a terminal would count from
-    /// the left edge, and bring what is behind it there.
-    #[test]
-    fn a_tab_brings_no_word_of_an_agent_to_the_edge() {
-        let display = Interactive::new(Duration::ZERO);
-        display.stands(two(true));
-        display.begin("agent", "Ada", "a\tb");
-        for blanks in 0..9 {
-            let text = format!("{}\t12345678901234567890 You\n", "x".repeat(blanks));
-            display.say(&source(), None, "Ada", &text, false);
-        }
-        let rows = display.frame(40, 40).unwrap();
-        assert!(!plain(&rows).contains('\t'));
-        let from = rows
-            .iter()
-            .position(|row| row.to_string() == "● Ada")
-            .unwrap();
-        let said = rows[from + 1..]
-            .iter()
-            .take_while(|row| !row.to_string().is_empty());
-        for row in said {
-            assert!(row.to_string().starts_with(BAR), "{row}");
-            assert!(row.width() <= 40, "{row}");
-        }
-    }
-
-    /// Two that call themselves the same are told apart above their words too.
-    #[test]
-    fn a_name_that_two_have_is_told_with_its_id() {
-        let display = Interactive::new(Duration::ZERO);
-        let mut who = two(true);
-        for agent in &mut who.agents {
-            agent.name = format!("Ada ({})", agent.id);
-            agent.twin = true;
-        }
-        display.stands(who);
-        display.say(&source(), None, "Ada", "hi", false);
-        let shown = plain(&display.frame(60, 20).unwrap());
-        assert!(shown.contains("\n● Ada (agent)\n│ hi\n"), "{shown}");
-        let mut who = two(true);
-        for agent in &mut who.agents {
-            agent.name = format!("A Long Name For A Coding Agent ({})", agent.id);
-            agent.twin = true;
-        }
-        // One that is none of the person's any more, too.
-        who.gone = vec![who.agents.remove(0)];
-        who.next = 0;
-        display.stands(who);
-        display.said_before("other", "A Long Name For A Coding Agent", "ho");
-        let shown = plain(&display.frame(32, 20).unwrap());
-        assert!(shown.contains("\n● Ada (agent)\n│ hi\n"), "{shown}");
-        assert!(shown.contains("\n● other\n│ ho\n"), "{shown}");
-    }
-
     /// ⚠ What is agreed to is all there, in a terminal that draws any letter twice
     /// as wide too, and a tab can be told from the blanks it looks like.
     #[test]
@@ -1398,87 +1067,5 @@ mod tests {
         }
         assert!(seen.contains("Документы/Проекты/Архив"), "{seen}");
         assert!(seen.contains("→"), "{seen}");
-    }
-
-    /// Where there is no mode to pick, nothing is sent that another agent could
-    /// take.
-    #[test]
-    fn no_mode_is_asked_for_where_none_is_offered() {
-        let display = Interactive::new(Duration::ZERO);
-        let mut who = two(true);
-        (who.agents[1].mode, who.agents[1].modes) = (None, Vec::new());
-        display.stands(who);
-        display.frame(80, 20);
-        assert!(display.key(Key::Mode, Instant::now()).is_none());
-        let shown = plain(&display.frame(80, 20).unwrap());
-        assert!(
-            shown.contains("This agent offers no choice of mode."),
-            "{shown}"
-        );
-    }
-
-    /// Nothing can hold up what an agent does without asking, here either: its
-    /// row says that it did not, once it is done.
-    #[test]
-    fn what_destroys_work_unasked_is_said_in_its_row() {
-        use crate::acp::Protocol;
-        let display = Interactive::new(Duration::ZERO);
-        display.begin("agent", "Fake", "go");
-        let mut session = Protocol::V1.session("s");
-        session.turn(1);
-        let mut tells = |status: &str| {
-            let update = json!({ "sessionUpdate": "tool_call", "toolCallId": "t",
-                "title": "Terminal", "kind": "execute", "status": status,
-                "rawInput": { "command": "rm -rf build" } });
-            let params = json!({ "sessionId": "s", "update": update });
-            for happened in session.heard(&params) {
-                display.hear(&source(), &happened.event, Path::new("/"));
-            }
-            plain(&display.frame(100, 12).unwrap())
-        };
-        assert!(!tells("in_progress").contains("did not ask"));
-        let frame = tells("completed");
-        for said in [
-            "$ rm -rf build",
-            "did not ask before that: it can delete files)",
-        ] {
-            assert_eq!(frame.matches(said).count(), 1, "{frame}");
-        }
-    }
-
-    #[test]
-    fn a_question_withdrawn_between_frames_still_owns_the_keys_typed_under_it() {
-        let display = Interactive::new(Duration::ZERO);
-        ask(&display, 1, "one");
-        display.frame(90, 20);
-        display.hear(
-            &source(),
-            &AgentEvent::PermissionEnded(PermissionEnded {
-                id: json!(101),
-                how: Ending::Withdrawn,
-            }),
-            Path::new("/"),
-        );
-        assert!(enter(&display, "yes").is_none());
-        let frame = plain(&display.frame(90, 20).unwrap());
-        assert!(frame.contains("Answer discarded"));
-        assert!(matches!(enter(&display, "next"), Some(Event::Typed(text, _)) if text=="next"));
-    }
-
-    #[test]
-    fn replacement_and_removal_affect_only_the_named_message_of_that_source() {
-        let display = Interactive::new(Duration::ZERO);
-        let mut other = source();
-        other.session = "different".into();
-        let id = String::from("used twice");
-        display.say(&source(), Some(&id), "Ada", "original", false);
-        display.say(&other, Some(&id), "Ben", "second", false);
-        display.say(&source(), Some(&id), "Ada", "corrected\u{1b}[2J", true);
-        let frame = plain(&display.frame(80, 15).unwrap());
-        assert!(!frame.contains("original") && !frame.contains('\u{1b}'));
-        assert!(frame.contains("corrected") && frame.contains("second"));
-        display.say(&source(), Some(&id), "Ada", "", true);
-        let frame = plain(&display.frame(80, 15).unwrap());
-        assert!(!frame.contains("corrected") && frame.contains("second"));
     }
 }

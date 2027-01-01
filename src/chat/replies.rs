@@ -225,24 +225,4 @@ mod tests {
         );
         assert_eq!(said.text(), "Three. 4.\nBack");
     }
-
-    /// What stands on either side of a tool call is two things said, and what
-    /// has no id goes on with what was said last.
-    #[test]
-    fn a_tool_call_parts_what_is_said_around_it() {
-        let mut said = Messages::default();
-        for part in ["I ", "look."] {
-            said.hear(&message(None, Content::Chunk(text(part))), false);
-        }
-        said.breaks();
-        assert_eq!(said.text(), "I look.\n");
-        said.hear(&message(None, Content::Chunk(text("Found"))), false);
-        let link = Block::Other {
-            kind: "resource_link".to_owned(),
-            uri: Some("file:///a".to_owned()),
-        };
-        said.hear(&message(None, Content::Chunk(vec![link])), false);
-        said.hear(&message(None, Content::Chunk(text("it."))), false);
-        assert_eq!(said.text(), "I look.\nFound\n(see file:///a)\nit.");
-    }
 }

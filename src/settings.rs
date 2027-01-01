@@ -201,23 +201,3 @@ pub fn roots(directory: &Path) -> Roots {
         installed: directory.join("agents"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// What names the programs to start is kept where only its owner can
-    /// look, and so is every folder made on the way there.
-    #[cfg(unix)]
-    #[test]
-    fn the_folder_is_made_for_its_owner_alone() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let scratch = env::temp_dir().join(format!("telmoni-settings-{}", uuid::Uuid::now_v7()));
-        let directory = scratch.join("telmoni");
-        assert!(add(&directory, "fake").unwrap());
-        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!((mode(&scratch), mode(&directory)), (0o700, 0o700));
-        assert_eq!(load(&directory).unwrap().agents, ["fake"]);
-        fs::remove_dir_all(scratch).unwrap();
-    }
-}

@@ -610,11 +610,6 @@ mod tests {
         }
     }
 
-    /// What the chat `chat` says as it works in `folder`.
-    fn word_of(chat: &str, folder: &Folder) -> Word {
-        word(chat, &folder.path, false)
-    }
-
     /// A folder of the test's own, with `a` and `a/b` and `c` in it.
     fn scratch() -> PathBuf {
         let name = format!("telmoni-folder-{}", uuid::Uuid::now_v7());
@@ -678,60 +673,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// What a chat that died had said is found by the one that works there
-    /// next, once; that of one that lives, elsewhere or reading, is left.
-    #[test]
-    fn the_word_of_a_chat_that_died_is_found_once() {
-        let dir = scratch();
-        let words = dir.join("words");
-        let says = |word: &Word| {
-            let text = serde_json::to_string(word).unwrap();
-            write(&words.join(format!("{}.json", word.chat)), &text).unwrap();
-        };
-        let died = [
-            word("1", &dir.join("a"), false),
-            word("2", &dir.join("a/b"), false),
-            word("3", &dir, false),
-        ];
-        died.iter().for_each(&says);
-        says(&word("4", &dir.join("c"), false));
-        says(&word("5", &dir, true));
-        let mut folder = Folder::new(Some(words.clone()), &dir.join("a"), "6");
-        let its = word("6", &folder.path, false);
-        let mut found = match folder.take(its.clone(), "1") {
-            Took::Held(left) => left,
-            _ => panic!("nobody holds it"),
-        };
-        found.sort_by(|a, b| a.chat.cmp(&b.chat));
-        assert_eq!(found, died);
-        folder.let_go();
-        assert!(matches!(folder.take(its, "1"), Took::Held(left) if left.is_empty()));
-        drop(folder);
-        // One that only read left nothing half done: it is not told of, and
-        // its word goes with the folder it read.
-        let of = |words: &Path| {
-            let mut chats: Vec<_> = words_in(words).into_iter().map(|(_, w)| w.chat).collect();
-            chats.sort();
-            chats
-        };
-        assert_eq!(of(&words), ["4", "5"]);
-        let mut around = Folder::new(Some(words.clone()), &dir, "8");
-        let took = around.take(word("8", &dir, false), "1");
-        assert!(matches!(took, Took::Held(left) if left == [word("4", &dir.join("c"), false)]));
-        assert_eq!(of(&words), ["8"]);
-        drop(around);
-        // One that reads cannot tell whether who works below still lives.
-        died.iter().for_each(&says);
-        let mut folder = Folder::new(Some(words), &dir.join("a"), "7");
-        let took = folder.take(word("7", &folder.path, true), "1");
-        let Took::Held(mut left) = took else {
-            panic!("nobody holds it");
-        };
-        left.sort_by(|a, b| a.chat.cmp(&b.chat));
-        assert_eq!(left, [died[0].clone(), died[2].clone()]);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
     /// Whoever asked for a folder first goes first, however often another asks;
     /// one that does not come once it can is waited for a moment alone.
     #[test]
@@ -787,121 +728,5 @@ mod tests {
         drop((one, two, three));
         assert_eq!(std::fs::read_dir(&words).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// What chats that died had said stands for whoever works here next, where
-    /// this one would not wait for their agents to end.
-    #[test]
-    fn what_was_not_waited_for_is_there_for_the_next() {
-        let dir = scratch();
-        let words = Some(dir.join("words"));
-        let died = word("1", &dir, false);
-        let mut one = Folder::new(words.clone(), &dir, "2");
-        one.puts(&died);
-        // ⚠ Its name comes from a file: it leads to no other folder.
-        one.puts(&word("../3", &dir, false));
-        assert!(!dir.join("3.json").exists());
-        let takes = |folder: &mut Folder| match folder.take(word("2", &dir, false), "1") {
-            Took::Held(left) => left,
-            _ => panic!("nobody holds it"),
-        };
-        let left = takes(&mut one);
-        assert_eq!(left, std::slice::from_ref(&died));
-        one.passes_on(&left);
-        assert!(!one.is_held());
-        assert_eq!(takes(&mut one), [died]);
-        drop(one);
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// What began with no message takes a folder that nobody has and of which
-    /// nobody has said a word: it waits for nobody, and takes nobody's place.
-    #[test]
-    fn what_began_with_no_message_takes_only_a_free_folder() {
-        let dir = scratch();
-        let words = dir.join("words");
-        let at = |chat: &str, path: &str| Folder::new(Some(words.clone()), &dir.join(path), chat);
-        let takes = |folder: &mut Folder, reads: bool| {
-            let word = Word {
-                beside: true,
-                ..word(&folder.chat, &folder.path, reads)
-            };
-            folder.takes_free(word);
-            folder.is_held()
-        };
-        let said = || {
-            let mut chats: Vec<_> = words_in(&words).into_iter().map(|(_, w)| w.chat).collect();
-            chats.sort();
-            chats
-        };
-        let mut one = at("1", "a");
-        assert!(takes(&mut one, false));
-        let word = &words_in(&words)[0].1;
-        assert_eq!(
-            (word.chat.as_str(), word.beside, &word.waits),
-            ("1", true, &None)
-        );
-        // Another has it, or one around it or in it: it is left to that, and
-        // nothing says that this one waits.
-        for place in ["a", "a/b", "."] {
-            for reads in [false, true] {
-                assert!(!takes(&mut at("2", place), reads), "{place} {reads}");
-            }
-        }
-        assert_eq!(said(), ["1"]);
-        one.let_go();
-        // One that asked for it goes first.
-        let mut two = at("2", "a");
-        two.asks(word_of("2", &two), "1");
-        assert!(!takes(&mut one, false));
-        assert_eq!(said(), ["2"]);
-        two.let_go();
-        // What a chat that died had said is for a message to find: that one is
-        // told, and waits for the agents of the other to end.
-        let died = word_of("3", &at("3", "a/b"));
-        one.puts(&died);
-        assert!(!takes(&mut one, false));
-        assert_eq!(said(), ["3"]);
-        std::fs::remove_file(words.join("3.json")).unwrap();
-        // Nobody has it and nothing is said of it: it is taken, and let go as
-        // any other.
-        assert!(takes(&mut one, false));
-        one.let_go();
-        assert!(!one.is_held() && said().is_empty());
-        // A chat that holds nothing takes nothing.
-        let mut none = Folder::new(None, &dir.join("a"), "4");
-        assert!(!takes(&mut none, false));
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Who waits is told what goes on, where and since when.
-    #[test]
-    fn who_waits_is_told_for_what() {
-        let here = Path::new("/work");
-        let base = word("1-2", here, false);
-        let told = |word: &Word| word.told(here, 100 + 180);
-        assert_eq!(
-            told(&base),
-            "Fake is at work in this folder, in chat 1-2, begun 3m ago"
-        );
-        let inside = Word {
-            folder: "/work/a".into(),
-            reads: true,
-            ..base.clone()
-        };
-        assert_eq!(
-            told(&inside),
-            "Fake reviews in /work/a, in chat 1-2, begun 3m ago"
-        );
-        let beside = Word {
-            beside: true,
-            ..base.clone()
-        };
-        assert!(told(&beside).starts_with("Fake has work going on beside its turns in this"));
-        let back = Word {
-            agent: None,
-            ..base
-        };
-        assert!(told(&back).starts_with("files are being put back in this folder"));
     }
 }

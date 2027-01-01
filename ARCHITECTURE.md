@@ -56,6 +56,8 @@ Use the [pinned Rust toolchain](rust-toolchain.toml), Git, a C compiler and a li
 
 Use the [scripted agents](tests/support/mod.rs) to specify what a test agent should receive and how it should reply. In [terminal tests](tests/program.rs), wait for all expected changes with `drawn_until`. Only changed rows are drawn, so their order can vary.
 
+Test code stays under 30% of the Rust code, not counting blank lines and comments. Add a case to an existing test before you write a new one, and check that it fails when you break what it protects. A test that only repeats a list from the code protects nothing.
+
 The [local check](xtask/src/main.rs) runs formatting, Clippy with warnings denied, workspace tests and cargo-deny when installed. Run it with `cargo xtask check`. [CI](.github/workflows/ci.yml) installs cargo-deny and also checks the workflows.
 
 To test the built CLI against a sibling checkout of the server, install the [server prerequisites](https://github.com/telmoni/telmoni-server#run-it-locally) first. This check starts PostgreSQL and uses a test database.

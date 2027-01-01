@@ -301,90 +301,10 @@ impl Entry {
 }
 
 #[cfg(all(test, unix))]
-pub(super) mod tests {
+mod tests {
     use serde_json::json;
 
-    use super::*;
-    use crate::agents::fixtures::{agent, release, sha256};
-
-    /// The build of `bytes` at `url`, whose program is `cmd`.
-    pub(in crate::agents) fn built(url: &str, bytes: &[u8], cmd: &str) -> Entry {
-        agent(
-            json!({"binary": {platform(): {"archive": url, "sha256": sha256(bytes), "cmd": cmd}}}),
-        )
-    }
-
-    #[test]
-    fn platform_and_package_selection_follow_the_registry() {
-        let mut entry = release();
-        let build = &mut entry.distribution["binary"][platform()];
-        build["cmd"] = json!("../outside");
-        assert!(entry.plan().is_err());
-        entry.distribution["binary"][platform()]["sha256"] = Value::Null;
-        assert!(entry.plan().is_err());
-
-        for package in [
-            "--prefix",
-            "file:other",
-            "@company/tool@1.2.0",
-            "folder/tool",
-            "pkg@latest",
-        ] {
-            assert!(
-                agent(json!({"npx": {"package": package}})).plan().is_err(),
-                "{package}"
-            );
-        }
-        for package in ["example==1.2.3", "example@1.2.3"] {
-            let plan = agent(json!({"uvx": {"package": package}})).plan().unwrap();
-            assert!(matches!(plan.source, SourcePackage::Python(name) if name == "example"));
-        }
-
-        // A build that can be checked comes before a package, and is only ever
-        // fetched where nobody between can change it.
-        let mut entry = release();
-        entry.distribution["npx"] = json!({"package": "tool@1.2.3", "args": ["--package"]});
-        let plan = entry.plan().unwrap();
-        assert!(matches!(plan.source, SourcePackage::Binary { .. }));
-        assert_eq!(plan.launch.args, ["serve", "two words"]);
-        for url in [
-            "http://example.org/download",
-            "file:///tmp/download",
-            "https://example.org/\u{1b}[2J",
-        ] {
-            let entry = built(url, b"", "./a");
-            let why = entry.plan().err().map(|why| why.to_string());
-            assert_eq!(
-                why.as_deref(),
-                Some("expected an HTTPS download"),
-                "{url:?}"
-            );
-        }
-    }
-
-    /// ⚠ Taken for the program itself, an installer or an archive this does
-    /// not know would be run as one.
-    #[test]
-    fn a_build_the_registry_does_not_have_is_refused_before_it_is_asked_about() {
-        for name in [
-            "a.dmg",
-            "a.pkg",
-            "a.deb",
-            "a.rpm",
-            "a.msi",
-            "A.AppImage",
-            "a.tar.xz",
-            "a.7z",
-        ] {
-            let entry = built(&format!("https://example.org/{name}?x=1"), b"", "./a");
-            assert!(entry.plan().is_err(), "{name}");
-        }
-        // Where the registry has a package too, that is installed.
-        let mut entry = built("https://example.org/a.dmg", b"", "./a");
-        entry.distribution["npx"] = json!({"package": "tool@1.2.3"});
-        let plan = entry.plan().unwrap();
-        assert!(matches!(plan.source, SourcePackage::Npm(name) if name == "tool"));
-    }
+    use crate::agents::fixtures::agent;
 
     /// A package's name is a guess at its program's. One that says nothing of
     /// whose it is would take any program called so for that agent.

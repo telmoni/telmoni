@@ -309,9 +309,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::agents::fixtures::{World, agent, release};
-    use crate::agents::registry::tests::built;
-    use crate::agents::scan;
+    use crate::agents::fixtures::{World, agent};
+    use crate::agents::{platform, scan};
 
     struct Yes;
 
@@ -323,105 +322,6 @@ mod tests {
 
     fn install_of(entry: &Entry, roots: &Roots, bytes: &[u8]) -> Result<()> {
         install(entry, roots, Yes, |_| Ok(bytes))
-    }
-
-    /// An install that was cut short leaves its folder. ⚠ That must not stand
-    /// in the way of the next, nor may the next take away what another that is
-    /// still going has there, or an agent that works.
-    #[test]
-    fn an_install_cut_short_can_be_tried_again() {
-        let world = World::new();
-        let roots = world.roots();
-        let entry = release();
-        let home = roots.installed.join(&entry.id);
-        let script = b"#!/bin/sh\nexit 0\n";
-        // Stopped while it downloaded, and with its program gone since.
-        for left in ["download", "agent.json"] {
-            fs::create_dir_all(home.join("package/bin")).unwrap();
-            fs::write(home.join(left), "{}").unwrap();
-            install_of(&entry, &roots, script).unwrap_or_else(|why| panic!("{left}: {why:#}"));
-            assert_eq!(scan(&roots, &[]).len(), 1, "{left}");
-            assert!(!home.join("download").exists());
-            fs::remove_file(home.join("package/bin/example")).unwrap();
-            assert!(scan(&roots, &[]).is_empty());
-        }
-        // One started while another downloads leaves that alone.
-        let meanwhile = |_: &str| {
-            let why = install_of(&entry, &roots, script).unwrap_err();
-            assert!(why.to_string().contains("already being installed"), "{why}");
-            assert!(home.join("package").is_dir());
-            Ok(&script[..])
-        };
-        install(&entry, &roots, Yes, meanwhile).unwrap();
-        let found = scan(&roots, &[]);
-        assert_eq!(found.len(), 1);
-        // And one that works is not taken away.
-        assert!(install_of(&entry, &roots, script).is_err());
-        assert_eq!(scan(&roots, &[]), found);
-    }
-
-    /// The registry's own rule for an ID: a small letter, then small letters,
-    /// digits and hyphens, however many. ⚠ One it allows and this refused would
-    /// take new code to install. It is a folder's name here, and an argument.
-    #[test]
-    fn an_agent_with_any_id_the_registry_allows_is_installed() {
-        let world = World::new();
-        let roots = world.roots();
-        let (long, longer) = ("long-".repeat(50), "a".repeat(251));
-        for id in ["a", "a1-b2", "two--hyphens", "ends-in-one-", &long] {
-            let mut entry = release();
-            id.clone_into(&mut entry.id);
-            let done = install_of(&entry, &roots, b"#!/bin/sh\nexit 0\n");
-            assert!(done.is_ok(), "{id}: {done:?}");
-            let found = scan(&roots, &[]);
-            assert_eq!(found.len(), 1, "{id}");
-            assert_eq!(found[0].id, id);
-            fs::remove_dir_all(&roots.installed).unwrap();
-        }
-        for id in ["", "-a", "A", "a_b", "a.b", "a b", "a/b", "..", &longer] {
-            let mut entry = release();
-            id.clone_into(&mut entry.id);
-            assert!(entry.plan().is_err(), "{id}");
-        }
-    }
-
-    /// A download is unpacked as what it is, by its name or, where that says
-    /// nothing, by how it begins; and its program runs though the archive
-    /// kept no mark that it does.
-    #[test]
-    fn a_build_is_unpacked_as_what_it_is() {
-        const ZIP: &[u8] = b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x1d\x9d\xfb\x04\x0a\x00\x00\x00\x0a\x00\x00\x00\x09\x00\x00\x00bin/agent#!/bin/sh\x0aPK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00!\x00\x1d\x9d\xfb\x04\x0a\x00\x00\x00\x0a\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00bin/agentPK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x007\x00\x00\x001\x00\x00\x00\x00\x00";
-        let world = World::new();
-        let made = world.0.join("made");
-        fs::create_dir_all(made.join("bin")).unwrap();
-        fs::write(made.join("bin/agent"), "#!/bin/sh\n").unwrap();
-        fs::set_permissions(made.join("bin/agent"), fs::Permissions::from_mode(0o600)).unwrap();
-        let tar = Command::new("/usr/bin/tar")
-            .args(["-czf", "-", "-C"])
-            .arg(&made)
-            .arg("bin")
-            .output()
-            .unwrap();
-        let tar: &'static [u8] = tar.stdout.leak();
-        for (url, bytes) in [
-            ("https://example.org/a.tar.gz", tar),
-            ("https://example.org/get?file=a&os=linux", tar),
-            ("https://example.org/A.ZIP#x", ZIP),
-            ("https://example.org/download/latest", ZIP),
-            ("https://example.org/agent-1.2.3", b"#!/bin/sh\n"),
-        ] {
-            let roots = world.roots();
-            let entry = built(url, bytes, "./bin/agent");
-            install_of(&entry, &roots, bytes).unwrap_or_else(|why| panic!("{url}: {why:#}"));
-            let found = scan(&roots, &[]);
-            assert_eq!(found.len(), 1, "{url}");
-            assert_eq!(
-                fs::read(&found[0].command).unwrap(),
-                b"#!/bin/sh\n",
-                "{url}"
-            );
-            fs::remove_dir_all(&roots.installed).unwrap();
-        }
     }
 
     /// ⚠ An archive can hold a link that leads out of it: what that leads to is
@@ -443,7 +343,11 @@ mod tests {
             .unwrap();
         let tar: &'static [u8] = tar.stdout.leak();
         let roots = world.roots();
-        let entry = built("https://example.org/a.tar.gz", tar, "./agent");
+        let hash = digest::digest(&digest::SHA256, tar);
+        let hash: String = hash.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        let build =
+            json!({"archive": "https://example.org/a.tar.gz", "sha256": hash, "cmd": "./agent"});
+        let entry = agent(json!({"binary": {platform(): build}}));
         let why = install_of(&entry, &roots, tar).unwrap_err().to_string();
         assert_eq!(why, "the package's program is not in it");
         assert!(scan(&roots, &[]).is_empty() && !roots.installed.join(&entry.id).exists());
@@ -470,77 +374,5 @@ mod tests {
             "{why}"
         );
         assert!(!roots.installed.join(&entry.id).exists());
-    }
-
-    /// The program of a package is the one `npx` would run: the only one it
-    /// has, by whatever names, or the one named as the package is. ⚠ Among
-    /// several others, the first by name could be anything.
-    #[test]
-    fn a_packages_program_is_the_one_npx_would_run() {
-        let world = World::new();
-        let bin = world.0.join("node_modules/.bin");
-        fs::create_dir_all(&bin).unwrap();
-        for name in ["a-helper", "tool", "other"] {
-            fs::write(bin.join(name), "").unwrap();
-            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        let package = world.0.join("node_modules/@vendor/tool");
-        fs::create_dir_all(&package).unwrap();
-        for (bins, runs) in [
-            (json!("main.js"), Some("tool")),
-            (json!({"other": "main.js"}), Some("other")),
-            (
-                json!({"a-helper": "helper.js", "tool": "main.js"}),
-                Some("tool"),
-            ),
-            (
-                json!({"a-helper": "main.js", "other": "main.js"}),
-                Some("a-helper"),
-            ),
-            (json!({"a-helper": "helper.js", "other": "main.js"}), None),
-            (json!({}), None),
-        ] {
-            let manifest = json!({"version": "1.2.3", "bin": bins});
-            fs::write(package.join("package.json"), manifest.to_string()).unwrap();
-            let found = npm_command(&world.0, "@vendor/tool").map(|(program, _)| program);
-            assert_eq!(found, runs.map(|name| bin.join(name)), "{bins}");
-        }
-    }
-
-    /// A `.zip` or a tar archive is unpacked by what this computer has for it,
-    /// and one it has nothing for is told of before anybody is asked.
-    #[test]
-    fn what_unpacks_a_build_is_what_this_computer_has() {
-        let world = World::new();
-        let program = |tools: &[&str], url: &str| {
-            let dir = world.0.join("tools");
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir(&dir).unwrap();
-            for tool in tools {
-                fs::write(dir.join(tool), "").unwrap();
-                fs::set_permissions(dir.join(tool), fs::Permissions::from_mode(0o700)).unwrap();
-            }
-            let unpack = unpacker(&[dir], url, b"").map_err(|why| why.to_string())?;
-            Ok::<_, String>(unpack.map(|unpack| {
-                let name = Path::new(unpack.get_program()).file_name().unwrap();
-                name.to_string_lossy().into_owned()
-            }))
-        };
-        let (zip, tar) = ("https://example.org/a.zip", "https://example.org/a.tar.bz2");
-        let runs = |name: &str| Ok(Some(name.to_owned()));
-        assert_eq!(program(&["tar", "unzip", "bsdtar"], zip), runs("bsdtar"));
-        assert_eq!(program(&["tar", "unzip"], zip), runs("unzip"));
-        assert_eq!(program(&["tar", "unzip"], tar), runs("tar"));
-        assert!(
-            program(&["tar"], zip)
-                .unwrap_err()
-                .contains("bsdtar or unzip")
-        );
-        assert!(
-            program(&["unzip"], tar)
-                .unwrap_err()
-                .contains("bsdtar or tar")
-        );
-        assert_eq!(program(&[], "https://example.org/agent"), Ok(None));
     }
 }

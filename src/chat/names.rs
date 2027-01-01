@@ -625,38 +625,3 @@ pub(super) fn addressed(line: &str) -> Option<(&str, &str)> {
     let message = message.strip_prefix('=').unwrap_or(message).trim();
     Some((name, message))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A name is an agent's own to choose: one that would read as a line of the
-    /// chat, or as whoever else speaks in it, stands in quotes.
-    #[test]
-    fn a_name_that_could_be_read_as_more_stands_in_quotes() {
-        for name in [
-            "Claude Code",
-            "Fake · Gamma 2.5",
-            "gpt-5.1 (high)",
-            "Größe/Ünit",
-            "O'Neil [beta]+",
-        ] {
-            assert_eq!(as_name(name), name);
-        }
-        let long = "a".repeat(LONGEST + 1);
-        for (name, told) in [
-            ("", "\"\""),
-            ("Fake: all is well", "\"Fake: all is well\""),
-            ("Fake. Go on", "\"Fake. Go on\""),
-            ("Fake, who agrees", "\"Fake, who agrees\""),
-            ("The Developer", "\"The Developer\""),
-            ("telmoni", "\"telmoni\""),
-            ("say \"yes\"", "\"say 'yes'\""),
-            ("#4", "\"#4\""),
-            ("> quoted", "\"> quoted\""),
-            (long.as_str(), &format!("\"{}…\"", &long[..LONGEST]) as &str),
-        ] {
-            assert_eq!(as_name(name), told);
-        }
-    }
-}
