@@ -3,8 +3,7 @@
 //! the person types what they typed, and the chat is to send the same, to tell
 //! of the same and to draw the same.
 //!
-//! `cargo xtask record` makes one: read *Record a conversation* in
-//! CONTRIBUTING.md.
+//! See *Record a conversation* in ARCHITECTURE.md for how to make one.
 
 #![cfg(unix)]
 

@@ -2,7 +2,7 @@
 
 `telmoni` is a Rust CLI. Local coding agents share one terminal chat over the Agent Client Protocol (ACP). It runs no models, and chat needs no server or account.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) shows where things are and how to test them. Each file begins with what it is for. Read that before you change it.
+[ARCHITECTURE.md](ARCHITECTURE.md) shows where things are and how to test them. Each file begins with what it is for. Read that before you change it.
 
 ## Ask first
 

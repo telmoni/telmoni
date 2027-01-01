@@ -370,6 +370,6 @@ Everything is in `~/.config/telmoni` (`$XDG_CONFIG_HOME/telmoni`, or `%APPDATA%\
 
 ## Contributing
 
-[CONTRIBUTING.md](CONTRIBUTING.md) shows where things are, how to test them and how to send a change. Contributions use the project's [Apache 2.0 license](LICENSE) unless you specify otherwise.
+Read the [CLI architecture](ARCHITECTURE.md) for how the code fits together and how to test it. Follow the [shared contribution guide](https://github.com/telmoni/.github/blob/main/CONTRIBUTING.md) when submitting a change. Contributions use the project's [Apache 2.0 license](LICENSE) unless you specify otherwise.
 
 [Code of conduct](https://github.com/telmoni/.github/blob/main/CODE_OF_CONDUCT.md) · [Report a vulnerability](https://github.com/telmoni/.github/blob/main/SECURITY.md)
