@@ -156,6 +156,8 @@ pub(super) struct Note {
     pub(super) kept: usize,
     /// When the current standing began. A mark can cite a much older edit.
     pub(super) since: usize,
+    /// When the developer adopted the note, independently of when it was done.
+    pub(super) confirmed: Option<usize>,
     /// The agent whose word it is, by its name: none where it is the
     /// person's, or they made it theirs.
     pub(super) by: Option<String>,
@@ -503,6 +505,7 @@ impl Notes {
                 linked: false,
                 kept: number,
                 since: number,
+                confirmed: None,
                 by: None,
                 replaces: None,
                 standing: Standing::Dropped,
@@ -549,6 +552,7 @@ impl Notes {
             linked: new.linked,
             kept: number,
             since: number,
+            confirmed: None,
             by: by.map(str::to_owned),
             replaces,
             standing: Standing::Stands,
@@ -695,7 +699,10 @@ impl Notes {
         match deed {
             Deed::Done => note.standing = Standing::Settled(by),
             Deed::Drop => note.standing = Standing::Dropped,
-            Deed::Keep => note.by = None,
+            Deed::Keep => {
+                note.by = None;
+                note.confirmed = Some(number);
+            }
         }
         if deed != Deed::Keep {
             note.since = number;

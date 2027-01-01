@@ -164,6 +164,16 @@ impl Account {
         let places = places(cwd, name);
         self.renamed.iter().any(|(was, _)| places.contains(was))
     }
+
+    /// A reported name that led through a link to a changed file. The link
+    /// may point elsewhere by the time the user asks about this turn.
+    pub(super) fn alias(&self, cwd: &Path, name: &str) -> Option<(PathBuf, PathBuf)> {
+        let at = cwd.join(name);
+        let target = real(&at).filter(|target| *target != at)?;
+        let path = inside(cwd, Path::new(name))?;
+        let target = inside(cwd, &target)?;
+        (path != target && self.changed.contains(&target)).then_some((path, target))
+    }
 }
 
 /// Whether the file `name` of the folder `cwd` is one no snapshot shows,
@@ -256,6 +266,8 @@ pub(super) struct Step {
     pub(super) edited: BTreeSet<PathBuf>,
     /// Those of them that it renamed.
     pub(super) renamed: Vec<Renamed>,
+    /// Reported paths that led to a different path in the snapshot.
+    pub(super) aliases: BTreeMap<PathBuf, PathBuf>,
     /// The files that held what was older than it when it ended.
     pub(super) older: BTreeSet<PathBuf>,
     /// The files put back as they were before it.
@@ -339,6 +351,7 @@ impl Begun {
             said: Vec::new(),
             edited: BTreeSet::new(),
             renamed: Vec::new(),
+            aliases: BTreeMap::new(),
             older: BTreeSet::new(),
             back: BTreeSet::new(),
         }
@@ -445,14 +458,8 @@ impl Files {
                 let said = said.into_iter().flatten().filter_map(Value::as_str);
                 step.said = said.map(str::to_owned).collect();
                 step.edited = read_paths(row.get("edited"));
-                let renamed = row.get("renamed").and_then(Value::as_array);
-                let names = renamed.into_iter().flatten().filter_map(Value::as_array);
-                step.renamed = names
-                    .filter_map(|names| match names.as_slice() {
-                        [was, is] => Some((read_path(was)?, read_path(is)?)),
-                        _ => None,
-                    })
-                    .collect();
+                step.renamed = path_pairs(row.get("renamed")).collect();
+                step.aliases = path_pairs(row.get("aliases")).collect();
                 step.older = read_paths(row.get("older"));
                 step.notes.1 = notes;
                 step.unfinished = None;
@@ -814,6 +821,16 @@ pub(super) fn all_saved<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Opt
 pub(super) fn read_paths(saved: Option<&Value>) -> BTreeSet<PathBuf> {
     let rows = saved.and_then(Value::as_array).into_iter().flatten();
     rows.filter_map(read_path).collect()
+}
+
+fn path_pairs(saved: Option<&Value>) -> impl Iterator<Item = (PathBuf, PathBuf)> {
+    let rows = saved.and_then(Value::as_array).into_iter().flatten();
+    rows.filter_map(|row| {
+        let [a, b] = row.as_array()?.as_slice() else {
+            return None;
+        };
+        Some((read_path(a)?, read_path(b)?))
+    })
 }
 
 /// The path the record keeps as `saved`: ⚠ only one inside the chat's folder.

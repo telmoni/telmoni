@@ -193,6 +193,120 @@ fn an_agent_goes_on_in_the_session_it_had() {
     }
 }
 
+#[test]
+fn a_session_knows_its_late_reply_even_after_reopening() {
+    for exclude in [false, true] {
+        let checkout = Checkout::new();
+        let can = Can::Resume;
+        let steps = all(
+            checkout.0.join("first"),
+            vec![
+                can.starts("Fake").into(),
+                opens(2).into(),
+                can.turn(3, vec![chunk("answered")]),
+            ],
+        );
+        let mut lines = vec![
+            typing("> ", "start"),
+            then("> ", || {
+                vec![said(0, chunk("late answer\n")), line("/thread")]
+            }),
+        ];
+        if exclude {
+            lines.push(typing("> ", "/exclude 3 @fake"));
+        }
+        lines.push(ends());
+        let (held, _, _, record) = chat_in(&checkout, steps, lines);
+        held.unwrap();
+        assert!(record.contains("late answer"), "{record}");
+
+        let to = checkout.0.join("again");
+        let (open, lines) = if exclude {
+            (opens(2).into(), in_turn(&["continue", "yes"]))
+        } else {
+            (can.asked_again(json!({})), in_turn(&["continue"]))
+        };
+        let steps = all(
+            to.clone(),
+            vec![
+                can.starts("Fake").into(),
+                open,
+                can.turn(3, vec![chunk("ok")]),
+            ],
+        );
+        let (held, _, _, _) = chat_in(&checkout, steps, lines);
+        held.unwrap();
+        let prompts = support::prompts(&to);
+        if exclude {
+            assert_eq!(methods(&to), ["session/new", "session/prompt"]);
+            assert!(prompts[0][0].contains("answered"));
+            assert!(!prompts.concat().concat().contains("late answer"));
+        } else {
+            assert_eq!(methods(&to), ["session/resume", "session/prompt"]);
+            assert_eq!(prompts, [["continue"]]);
+        }
+    }
+}
+
+#[test]
+fn an_agent_learns_once_of_unreported_changes_during_its_own_turn() {
+    for reopen in [false, true] {
+        let checkout = Checkout::new();
+        checkout.write("existing.txt", "old\n");
+        checkout.write("removed.txt", "old\n");
+        let can = Can::Resume;
+        let mut steps = vec![
+            can.starts("Fake").into(),
+            opens(2).into(),
+            can.turn(
+                3,
+                vec![
+                    edit("reported.txt", None, "reported\n"),
+                    shell("echo new >added.txt; echo new >existing.txt; rm removed.txt"),
+                    chunk("original answer"),
+                ],
+            ),
+        ];
+        let mut lines = vec!["original question"];
+        let next = if reopen {
+            let first = all(checkout.0.join("first"), steps);
+            chat_in(&checkout, first, in_turn(&lines)).0.unwrap();
+            steps = vec![can.starts("Fake").into(), can.asked_again(json!({}))];
+            lines.clear();
+            3
+        } else {
+            4
+        };
+        steps.push(can.turn(next, vec![chunk("ok")]));
+        steps.push(can.turn(next + 1, vec![chunk("ok")]));
+        lines.extend(["/brief @fake", "continue", "again"]);
+        let to = checkout.0.join("kept");
+        let (held, _, hints, _) = chat_in(&checkout, all(to.clone(), steps), in_turn(&lines));
+        held.unwrap();
+        let prompts = support::prompts(&to);
+        let [.., follow, again] = prompts.as_slice() else {
+            panic!("{prompts:?}")
+        };
+        let [told, message] = follow.as_slice() else {
+            panic!("{prompts:?}")
+        };
+        assert_eq!(message, "continue");
+        for change in [
+            "added added.txt",
+            "changed existing.txt",
+            "deleted removed.txt",
+        ] {
+            let change = format!("{change} (while Fake worked)");
+            assert!(hints.contains(&change), "{hints}");
+            assert_eq!(told.matches(&change).count(), 1, "{told}");
+        }
+        for known in ["original question", "original answer", "reported.txt"] {
+            assert!(!told.contains(known), "{told}");
+        }
+        assert_eq!(again, &["again"]);
+    }
+}
+
 // What came to be since that session was left goes with the next message, and
 // that alone.
 #[test]

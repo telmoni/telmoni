@@ -817,6 +817,58 @@ fn a_long_answer_that_is_excluded_is_in_no_summary_and_no_copy() {
     }
 }
 
+#[test]
+fn unrelated_news_does_not_repeat_an_approved_or_edited_hand_over() {
+    for edit_first in [true, false] {
+        let checkout = Checkout::new();
+        let mut lines = in_turn(&[
+            "start",
+            "/pin 2",
+            "/note decision: keep the title",
+            "/other look",
+        ]);
+        lines.pop();
+        if edit_first {
+            lines.push(typing("yes or no? ", "edit"));
+            let file = checkout.0.join("chats/one.handover.md");
+            lines.push(then("yes or no? ", move || {
+                std::fs::write(&file, "only this\n").unwrap();
+                vec![line("yes")]
+            }));
+        }
+        lines.push(typing("yes or no? ", "yes"));
+        lines.extend(in_turn(&["/note todo: add tests", "continue", "again"]));
+        let came = between(
+            &checkout,
+            vec![vec![
+                edit("earlier.txt", None, "one\n"),
+                chunk("pinned answer"),
+            ]],
+            vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+            lines,
+        );
+        if edit_first {
+            assert_eq!(came.other[0], ["only this\n", "look"]);
+        } else {
+            assert!(came.other[0][0].contains("Pinned:"));
+            assert!(came.other[0][0].contains("earlier.txt"));
+        }
+        let next = &came.other[1][0];
+        assert!(
+            next.contains("To do:") && next.contains("add tests"),
+            "{next}"
+        );
+        for known in ["Pinned:", "pinned answer", "keep the title", "earlier.txt"] {
+            assert!(!next.contains(known), "{next}");
+        }
+        assert_eq!(came.other[2], ["again"]);
+        let copy = copy_of_other(&checkout);
+        for kept in ["Pinned:", "pinned answer", "keep the title", "add tests"] {
+            assert!(copy.contains(kept), "{copy}");
+        }
+    }
+}
+
 // What an agent would be sent can be changed before it goes, for an agent that
 // comes back to the chat too: it is shown again as it was changed, and only
 // that is sent.
@@ -2588,6 +2640,129 @@ fn a_long_failure_is_shortened_in_a_hand_over_and_whole_in_the_copy() {
     let told = &support::prompts(&to)[0][0];
     assert!(told.contains("Fake said nothing (its turn ended: error: xxx") && told.len() < 4000);
     assert!(copy_of_other(&checkout).contains(&long));
+}
+
+#[test]
+fn an_undone_edit_follows_the_target_at_the_time_of_the_turn() {
+    let checkout = Checkout::new();
+    checkout.write("a.txt", "old\n");
+    checkout.write("b.txt", "other\n");
+    let link = checkout.work().join("alias.txt");
+    std::os::unix::fs::symlink("a.txt", &link).unwrap();
+    between(
+        &checkout,
+        vec![vec![
+            edit("alias.txt", Some("old\n"), "new\n"),
+            chunk("Done: update file"),
+        ]],
+        vec![],
+        in_turn(&["revise", "/undo", "yes"]),
+    );
+    assert_eq!(checkout.read("a.txt").as_deref(), Some("old\n"));
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("b.txt", &link).unwrap();
+    let came = between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&["/other check", "yes", "/redo", "yes", "again"]),
+    );
+    let undone = &came.other[0][0];
+    let redone = &came.other[1][0];
+    for warning in [
+        "file changes undone, check the work",
+        "alias.txt (by Fake; put back since)",
+    ] {
+        assert!(undone.contains(warning), "{undone}");
+        assert!(!redone.contains(warning), "{redone}");
+    }
+    assert!(
+        redone.contains("update file") && redone.contains("alias.txt (by Fake)"),
+        "{redone}"
+    );
+    assert_eq!(checkout.read("a.txt").as_deref(), Some("new\n"));
+    assert_eq!(checkout.read("alias.txt").as_deref(), Some("other\n"));
+}
+
+#[test]
+fn an_undo_updates_only_affected_files_and_counts_the_edits_that_remain() {
+    let checkout = Checkout::new();
+    let came = between(
+        &checkout,
+        vec![
+            vec![
+                edit("twice.txt", None, "first\n"),
+                edit("earlier.txt", None, "first\n"),
+            ],
+            vec![
+                edit("twice.txt", Some("first\n"), "second\n"),
+                edit("later.txt", None, "second\n"),
+            ],
+        ],
+        vec![vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&[
+            "first",
+            "second",
+            "/other check",
+            "yes",
+            "/undo",
+            "yes",
+            "status",
+        ]),
+    );
+    assert_eq!(checkout.read("twice.txt").as_deref(), Some("first\n"));
+    let told = &came.other[1][0];
+    assert!(told.contains("twice.txt (by Fake)"), "{told}");
+    assert!(
+        told.contains("later.txt (by Fake; put back since)"),
+        "{told}"
+    );
+    assert!(!told.contains("earlier.txt"), "{told}");
+}
+
+#[test]
+fn repeating_a_completion_must_rework_the_original_target_of_a_link() {
+    let checkout = Checkout::new();
+    checkout.write("a.txt", "old\n");
+    checkout.write("b.txt", "old\n");
+    let link = checkout.work().join("alias.txt");
+    std::os::unix::fs::symlink("a.txt", &link).unwrap();
+    let update = |path| {
+        vec![
+            edit(path, Some("old\n"), "new\n"),
+            chunk("Done: update file"),
+        ]
+    };
+    let mut lines = in_turn(&["revise", "/undo", "yes"]);
+    lines.pop();
+    lines.push(then("> ", move || {
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("b.txt", &link).unwrap();
+        vec![line("change the other file")]
+    }));
+    lines.extend(in_turn(&["/note", "finish the original", "/note"]));
+    let came = between(
+        &checkout,
+        vec![update("alias.txt"), update("alias.txt"), update("a.txt")],
+        vec![],
+        lines,
+    );
+    let notes: Vec<_> = came
+        .hints
+        .lines()
+        .filter(|line| line.contains("1. update file"))
+        .collect();
+    let [other, original] = notes.as_slice() else {
+        panic!("{}", came.hints)
+    };
+    assert!(
+        other.contains("file changes undone, check the work"),
+        "{other}"
+    );
+    assert!(
+        original.contains("done by") && !original.contains("undone"),
+        "{original}"
+    );
 }
 
 #[test]

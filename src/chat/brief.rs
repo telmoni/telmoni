@@ -121,10 +121,10 @@ impl Chat<'_> {
         let record = &self.record;
         let told = |index: usize| {
             // The message sent again comes after this, and once.
-            seen.own.contains(&index) || again.contains(&index)
+            seen.knows(index) || again.contains(&index)
         };
         let missed = record.entries.iter().enumerate();
-        let missed = missed.filter(|(index, _)| !seen.knows(*index) && !told(*index));
+        let missed = missed.filter(|(index, _)| !told(*index));
         let (left_out, missed): (Vec<_>, Vec<_>) =
             missed.partition(|(index, _)| record.hides(index + 1, id));
         let missed: Vec<(usize, &Entry)> = missed
@@ -151,7 +151,11 @@ impl Chat<'_> {
                 retired.push_str(&format!("\nNote {} {status}.\n", note.id));
             }
         }
-        if missed.is_empty() && !uncertain && retired.is_empty() {
+        let pending = seen.own.iter().any(|&index| {
+            matches!(record.entries.get(index), Some(Entry::Agent { unsaid, .. }) if !unsaid.is_empty())
+                && !record.hides(index + 1, id)
+        });
+        if missed.is_empty() && !pending && !uncertain && retired.is_empty() {
             return None;
         }
         let mut text = String::from(
@@ -167,9 +171,18 @@ impl Chat<'_> {
             );
         }
         text.push_str(&retired);
-        if missed.is_empty() {
+        if missed.is_empty() && !pending {
             return Some(text);
         }
+        let numbers = missed.iter().map(|(number, _)| *number).collect();
+        let asked = missed
+            .iter()
+            .filter_map(|(_, entry)| match entry {
+                Entry::Told(told) => told.asked,
+                _ => None,
+            })
+            .collect();
+        let (files, restored) = self.file_news(id, seen, &numbers, &asked);
         if seen.nothing() {
             text.push_str(&format!("\n{LABELS}\n"));
         }
@@ -178,21 +191,24 @@ impl Chat<'_> {
             .first()
             .is_some_and(|(number, _)| *number <= seen.through);
         if seen.nothing() || record.notes.changed > seen.through || included {
-            text.push_str(&self.what_stands(id, Some(NOTED)));
+            let updated = self.updated_notes(&numbers, &restored, seen);
+            text.push_str(&self.what_stands(id, Some(&updated)));
         }
         if seen.nothing()
             && let Some(task) = self.task(id, told)
         {
             text.push_str(&task);
         }
-        text.push_str(if seen.nothing() {
-            "\nWhat has happened in the chat, in order:\n"
-        } else {
-            "\nWhat happened since you last spoke, in order:\n"
-        });
+        if !missed.is_empty() {
+            text.push_str(if seen.nothing() {
+                "\nWhat has happened in the chat, in order:\n"
+            } else {
+                "\nWhat happened since you last spoke, in order:\n"
+            });
+            let shapes = shapes(&missed, BUDGET);
+            text.push_str(&self.told_of(&missed, &shapes, id, false));
+        }
         let copy = self.copy_of(id).filter(|path| path.is_file());
-        let shapes = shapes(&missed, BUDGET);
-        text.push_str(&self.told_of(&missed, &shapes, id, false));
         let new = left_out.iter().filter(|(index, _)| *index >= seen.through);
         let new = new.count();
         if new > 0 {
@@ -202,33 +218,74 @@ impl Chat<'_> {
                 if new == 1 { "it" } else { "them" }
             ));
         }
+        text.push_str(&files);
+        if let Some(path) = copy {
+            text.push_str(&format!(
+                "\nThe whole chat, as far as you may read it, is in {}, each message under its \
+                 number. Read it when you need an earlier one rather than guessing; what was \
+                 decided there stands unless it says otherwise above, or the developer reopens \
+                 it.\n",
+                path.display()
+            ));
+        }
+        Some(lines(&text))
+    }
+
+    /// Files in missed replies and turns affected by an undo or redo. Return
+    /// the latter replies' numbers too, to update the work linked to them.
+    fn file_news(
+        &self,
+        id: &str,
+        seen: &Seen,
+        missed: &BTreeSet<usize>,
+        asked: &BTreeSet<usize>,
+    ) -> (String, BTreeSet<usize>) {
         let (mut files, mut unsaid) = (BTreeMap::new(), BTreeMap::new());
-        let mut turn = 0;
+        let mut restored = BTreeSet::new();
+        let (mut turn, mut question) = (0, 0);
         for (index, entry) in self.record.entries.iter().enumerate() {
+            let number = index + 1;
             match entry {
-                Entry::Developer { .. } => turn += 1,
-                // What it changed is told by it too.
-                Entry::Agent { .. } if record.hides(index + 1, id) => {}
+                Entry::Developer { .. } => {
+                    turn += 1;
+                    question = number;
+                }
                 Entry::Agent {
                     by,
                     files: said,
                     unsaid: others,
                     ..
                 } => {
+                    let changed = asked.contains(&question);
+                    let tell = missed.contains(&number) || changed;
+                    let tell_others = tell || (!others.is_empty() && seen.own.contains(&index));
+                    // On undo an earlier edit by the same agent can remain.
+                    // Count it without bringing unrelated files back.
+                    if !tell_others && asked.is_empty() {
+                        continue;
+                    }
+                    if self.record.hides(number, id) {
+                        continue;
+                    }
+                    if changed {
+                        restored.insert(number);
+                    }
                     let by = as_name(by);
-                    for file in said {
-                        let back = self.files.went_back(turn, Path::new(file));
-                        list(&mut files, (file, by.clone()), back);
+                    if tell || !asked.is_empty() {
+                        for file in said {
+                            let back = self.files.back_as(turn, Path::new(file)).is_some();
+                            list(&mut files, (file, by.clone()), back, tell);
+                        }
                     }
                     for (how, path) in others {
                         let back = self.files.is_back(turn, path);
-                        list(&mut unsaid, (*how, path, by.clone()), back);
+                        list(&mut unsaid, (*how, path, by.clone()), back, tell_others);
                     }
                 }
                 Entry::Told(_) => {}
             }
         }
-        text.push_str(&some_of(
+        let mut text = some_of(
             "Files the agents changed in this chat; read them in the checkout:",
             &in_order(files),
             // ⚠ The next agent is told to read these: one that may hold a
@@ -238,7 +295,7 @@ impl Chat<'_> {
                 // ⚠ On one line, or a name could be a line of its own.
                 false => format!("- {} (by {by}{})", on_one_line(file), since(*back)),
             },
-        ));
+        );
         text.push_str(&some_of(
             "Files that changed while an agent worked, in ways it did not report: a command it \
              ran, the developer or another program may have changed them:",
@@ -252,21 +309,14 @@ impl Chat<'_> {
                 ),
             },
         ));
-        text.push_str(&some_of(
-            "Uncommitted changes in the checkout now (git status --short, but for private files):",
-            &uncommitted(self.place.cwd, self.files.environment()),
-            String::clone,
-        ));
-        if let Some(path) = copy {
-            text.push_str(&format!(
-                "\nThe whole chat, as far as you may read it, is in {}, each message under its \
-                 number. Read it when you need an earlier one rather than guessing; what was \
-                 decided there stands unless it says otherwise above, or the developer reopens \
-                 it.\n",
-                path.display()
+        if seen.nothing() {
+            text.push_str(&some_of(
+                "Uncommitted changes in the checkout now (git status --short, but for private files):",
+                &uncommitted(self.place.cwd, self.files.environment()),
+                String::clone,
             ));
         }
-        Some(lines(&text))
+        (text, restored)
     }
 
     /// The task as the developer first put it, as an agent new to the chat is
@@ -294,17 +344,50 @@ impl Chat<'_> {
         ))
     }
 
-    /// What the chat keeps that stands, as the agent `id` is told it, what is
-    /// done and what no longer stands: nothing where there is none of them. A
-    /// hand-over has `room` for what agents say, the latest first, and tells
-    /// the last of what is past: it says what it leaves to the copy of the
-    /// chat, which has no `room` and all of it. ⚠ Whose word one is comes
-    /// before it: an agent's could be made to read as another's.
-    pub(super) fn what_stands(&self, id: &str, room: Option<usize>) -> String {
+    /// Select changes before shortening. Repeating every pin here could
+    /// restore a reply the developer edited out of an earlier hand-over.
+    fn updated_notes(
+        &self,
+        missed: &BTreeSet<usize>,
+        restored: &BTreeSet<usize>,
+        seen: &Seen,
+    ) -> BTreeSet<usize> {
+        let notes = &self.record.notes;
+        let mut updated = BTreeSet::new();
+        for &number in missed {
+            for note in notes.proposals(number) {
+                if !note.is_message() {
+                    updated.insert(note.id);
+                }
+            }
+        }
+        for note in notes.all() {
+            let work = match note.standing {
+                Standing::Settled(by) => Some(by),
+                Standing::Stands if note.about == About::Done => Some(note.source()),
+                Standing::Stands => note.claimed.as_ref().map(|(by, _)| *by),
+                _ => None,
+            };
+            if missed.contains(&note.kept)
+                || missed.contains(&note.since)
+                || note.confirmed.is_some_and(|by| missed.contains(&by))
+                || work.is_some_and(|by| missed.contains(&by) || restored.contains(&by))
+                || (note.put_aside() && note.since > seen.through && !seen.knows(note.since - 1))
+            {
+                updated.insert(note.id);
+            }
+        }
+        updated
+    }
+
+    /// The hand-over gives the updated notes with their correction history.
+    /// The agent's copy has every visible note and no length limit.
+    fn what_stands(&self, id: &str, updated: Option<&BTreeSet<usize>>) -> String {
         let record = &self.record;
-        let whole = room.is_none();
+        let whole = updated.is_none();
         let last = |most: usize| if whole { usize::MAX } else { most };
         let all = record.notes.all().iter();
+        let all = all.filter(|note| updated.is_none_or(|ids| ids.contains(&note.id)));
         let all: Vec<&Note> = all.filter(|note| !record.withholds(note, id)).collect();
         let mut told: Vec<(&Note, String)> = Vec::new();
         let mut replaced = BTreeSet::new();
@@ -326,7 +409,7 @@ impl Chat<'_> {
             replaced.extend(before.iter().map(|one| one.id));
             told.push((note, text));
         }
-        let mut left = room.unwrap_or(usize::MAX);
+        let mut left = last(NOTED);
         let mut out = BTreeSet::new();
         for (note, text) in told.iter().rev().filter(|(note, _)| note.by.is_some()) {
             match left.checked_sub(text.chars().count()) {
@@ -481,18 +564,28 @@ impl Chat<'_> {
         if back.is_empty() {
             return false;
         }
+        let Some(step) = &self.files.latest else {
+            return false;
+        };
         let changed: BTreeSet<_> = self
             .changes_in(entry)
             .into_iter()
-            .map(|file| file.path)
+            .map(|file| {
+                if file.said
+                    && let Some(target) = step.aliases.get(&file.path)
+                {
+                    return target.clone();
+                }
+                file.path
+            })
             .collect();
-        back.is_subset(&changed)
+        back.iter().all(|path| changed.contains(path))
     }
 
-    fn undone_files(&self, number: usize) -> (BTreeSet<PathBuf>, usize) {
+    fn undone_files(&self, number: usize) -> (Vec<PathBuf>, usize) {
         let files = self.changed_by(number);
         if files.is_empty() {
-            return (BTreeSet::new(), 0);
+            return (Vec::new(), 0);
         }
         let turn = self
             .record
@@ -504,14 +597,13 @@ impl Chat<'_> {
         let all = files.len();
         let back = files
             .into_iter()
-            .filter(|file| {
+            .filter_map(|file| {
                 if file.said {
-                    self.files.went_back(turn, &file.path)
+                    self.files.back_as(turn, &file.path).cloned()
                 } else {
-                    self.files.is_back(turn, &file.path)
+                    self.files.is_back(turn, &file.path).then_some(file.path)
                 }
             })
-            .map(|file| file.path)
             .collect();
         (back, all)
     }
@@ -900,21 +992,28 @@ fn shapes(entries: &[(usize, &Entry)], budget: usize) -> Vec<Shape> {
     shapes
 }
 
+struct Listed {
+    at: usize,
+    back: bool,
+    tell: bool,
+}
+
 /// Puts `change`, a file and who changed it, in `files` once, with where it
 /// came among them and whether all they did to it was put `back`. ⚠ It is
 /// looked up, not held against each of the others: a turn can change
-/// thousands of files, and every hand-over lists what all turns changed.
-fn list<T: Ord>(files: &mut BTreeMap<T, (usize, bool)>, change: T, back: bool) {
-    let next = files.len();
-    let (_, all) = files.entry(change).or_insert((next, true));
-    *all &= back;
+/// thousands of files.
+fn list<T: Ord>(files: &mut BTreeMap<T, Listed>, change: T, back: bool, tell: bool) {
+    let at = files.len();
+    let file = files.entry(change).or_insert(Listed { at, back, tell });
+    file.back &= back;
+    file.tell |= tell;
 }
 
 /// `files` in the order they were listed, each with whether it was put back.
-fn in_order<T>(files: BTreeMap<T, (usize, bool)>) -> Vec<(T, bool)> {
-    let mut files: Vec<(T, (usize, bool))> = files.into_iter().collect();
-    files.sort_by_key(|(_, (at, _))| *at);
-    let files = files.into_iter().map(|(file, (_, back))| (file, back));
+fn in_order<T>(files: BTreeMap<T, Listed>) -> Vec<(T, bool)> {
+    let mut files: Vec<_> = files.into_iter().filter(|(_, item)| item.tell).collect();
+    files.sort_by_key(|(_, item)| item.at);
+    let files = files.into_iter().map(|(file, item)| (file, item.back));
     files.collect()
 }
 
@@ -1050,17 +1149,15 @@ mod tests {
         }
     }
 
-    /// ⚠ A turn can change thousands of files, and each hand-over lists what
-    /// all turns changed: holding every file against all the others kept a
-    /// chat from taking a line for seconds. Each is held against a few
-    /// hundred at most.
+    /// Comparing every changed file with all the others used to stall the
+    /// chat for seconds. Limit each file to a few hundred comparisons.
     #[test]
     fn thousands_of_files_are_listed_without_holding_each_against_all() {
         let many = 5_000;
         let mut files = Default::default();
         for turn in 0..2 {
             for file in 0..many {
-                list(&mut files, Counted(file), turn == 0);
+                list(&mut files, Counted(file), turn == 0, true);
             }
         }
         let files: Vec<(Counted, bool)> = (0..many).map(|file| (Counted(file), false)).collect();
@@ -1140,7 +1237,7 @@ mod tests {
             ("c", false),
             ("a", true),
         ] {
-            list(&mut files, file, back);
+            list(&mut files, file, back, true);
         }
         assert_eq!(in_order(files), [("b", false), ("a", true), ("c", false)]);
     }

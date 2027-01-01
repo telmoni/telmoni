@@ -740,6 +740,10 @@ impl Chat<'_> {
     /// whose answer is the last entry recorded, now knows of the chat.
     fn stood(&mut self, turn: Turn, failed: bool, result: &Result<Stop, RpcError>) {
         let index = self.record.entries.len().saturating_sub(1);
+        let unreported = matches!(
+            self.record.entries.last(),
+            Some(Entry::Agent { unsaid, .. }) if !unsaid.is_empty()
+        );
         let Ok(seat) = self.seat_mut(turn.slot) else {
             return;
         };
@@ -764,7 +768,13 @@ impl Chat<'_> {
                 seat.standing.seen.spoke(turn.entry);
                 seat.standing.trusted &= !turn.changed;
             }
-            seat.standing.seen.spoke(index);
+            if unreported {
+                // The reply is its own. Leave the snapshot's other changes
+                // pending until the next prompt that carries a hand-over.
+                seat.standing.seen.own.push(index);
+            } else {
+                seat.standing.seen.spoke(index);
+            }
         }
         // ⚠ Where nothing says what became of the message, a session opened
         // again is told of it once more: better twice than never.
@@ -811,6 +821,13 @@ impl Chat<'_> {
                 .map(|(was, is)| json!([saved(was), saved(is)]))
                 .collect()
         });
+        let aliases = account.as_ref().map(|account| {
+            files
+                .iter()
+                .filter_map(|name| account.alias(&self.files.cwd, name))
+                .map(|(name, target)| json!([saved(&name), saved(&target)]))
+                .collect::<Vec<_>>()
+        });
         let mut row = json!({
             "by": id, "signed": signed, "text": said, "files": files, "stopped": stopped,
         });
@@ -825,6 +842,7 @@ impl Chat<'_> {
         let row = with(row, "notes", self.files.noted(after));
         let row = with(row, "edited", edited);
         let row = with(row, "renamed", renamed.filter(|all| !all.is_empty()));
+        let row = with(row, "aliases", aliases.filter(|all| !all.is_empty()));
         let older = account
             .as_ref()
             .and_then(|account| all_saved(&account.older));
@@ -852,8 +870,9 @@ impl Chat<'_> {
             files,
             unsaid,
         };
-        let (row, kept) = self.with_kept(row, &said, &entry);
+        // A repeated completion has to refer to the same targets as before.
         let changed = self.files.heed(&row);
+        let (row, kept) = self.with_kept(row, &said, &entry);
         self.record.push(entry, row);
         (changed.then(|| self.last_changed()).flatten(), kept)
     }

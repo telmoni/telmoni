@@ -150,9 +150,9 @@ Begin a message with `@` and an agent to choose who works next. Later messages s
 
 Before an agent is told what another was asked or said, you see all it would be sent to catch up, and nothing goes until you say `yes`. That includes an agent that comes back, also after another's turn failed or in a chat you reopen with it, and another agent's message that you pinned. `edit` lets you change it first: Telmoni names the file to edit, then shows you the result and asks again. `/exclude`, `/include`, `/note`, `/pin` and `/unpin` work at the question too, and show you what would go by then. If it has to go once more, because the agent refused the message or stopped, Telmoni writes it anew without your changes, says so and asks you first. The agent already at work is told of what you did yourself, such as a note or a file you edited, without a question, and `/handoff` shows what it was sent. Telmoni tells an agent each thing once:
 
-- What the chat [keeps](#keep-what-was-decided), and the task as you first put it.
+- The task as you first put it and what the chat [keeps](#keep-what-was-decided). After that, a session gets new or changed notes and the decisions they affect. An unrelated note won't send a pin again, even if you edited it out of an earlier hand-over.
 - What was said since that agent's last turn. A long answer is told in short, with up to 16 of the lines that settle, correct or rule something out. Long error messages are shortened too.
-- What changed in the files, by hand too, and which turns you undid.
+- What changed in the files, by hand too, and which turns you undid. If files changed during an agent's turn without the agent reporting it, that agent also gets the list with its next message, even after you reopen the chat.
 - Where it can read the whole chat, in a file written for that agent.
 
 Agents' answers are quoted in it, so none can pass for your words. Telmoni names none of the [files it never copies](#see-and-undo-changes) there, though an agent's answer might. Where an agent says how much context it has left, you see that beside the question.
@@ -257,7 +257,9 @@ An ordinary `@agy Review …` message can run with normal permissions. In an int
 
 `telmoni` takes a snapshot of the folder's files before and after each turn: those Git tracks, and new ones it doesn't ignore. Snapshots are kept with the chat, and your repository's index, branches and commits stay as they are.
 
-`/undo` puts back the files that changed as the last turn's agent reported. Run it again to go back one more turn. Files can change in other ways during a turn: a command the agent ran may have written them, or you, or another chat. `/undo` names those and leaves them alone, and `/undo all` asks about them as well.
+`/undo` puts back the files that changed as the last turn's agent reported. Run it again to go back one more turn. If an agent edited a file through a symbolic link, the undo notice follows the original target even if you point the link elsewhere.
+
+You, another chat, or a command the agent ran may also have changed files during the turn. `/undo` names those and leaves them alone, and `/undo all` asks about them as well.
 
 A file you've changed since the turn stays as it is, even if you save it while the others are being put back. So does a file with a second name (a hard link), anything in a Git repository inside the folder, and a file older than the turn that a command moved in, even over another. A file or folder only you could open comes back that way. A change of permissions isn't shown, except whether a file can be run. Where Git began or stopped ignoring a file during the turn, `/changes` says that nothing tells whether it changed. If an undo is cut short, reopen the chat: it tidies up and says which files went back.
 
@@ -273,6 +275,8 @@ telmoni forget 1798517300-835963    # delete its record and snapshots
 ```
 
 Reopen a chat from the folder it started in. Its last messages are shown, and you can still undo its turns. An agent that can reopen its session goes on in it, and is sent only what it missed since, which you see first if another agent worked meanwhile. Another starts afresh, with the model and mode it starts with, so your next message shows you what it would be sent to catch up. A turn that was running when you ended the chat or closed its terminal is kept as far as it went.
+
+If an agent adds to its answer after the turn ends, Telmoni remembers that its session already has those words. If you exclude them from that agent, it starts a fresh session when you reopen the chat.
 
 Chats from earlier versions open too. One that a newer version of Telmoni kept is listed, and only that version can reopen or forget it.
 

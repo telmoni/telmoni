@@ -5510,6 +5510,13 @@ fn a_task_goes_through_three_agents_and_back_with_all_that_was_settled() {
     let told = |of: &[(String, String)], at: usize| of[at].1.clone();
     let (implements, addresses) = (told(&builder, 0), told(&builder, 2));
     let (reviews, back) = (told(&checker, 0), told(&planner, 2));
+    let copy_of = |told: &str| {
+        let (_, copy) = told
+            .split_once("as far as you may read it, is in ")
+            .unwrap();
+        let (copy, _) = copy.split_once(", each message").unwrap();
+        read(Path::new(copy))
+    };
 
     // What was decided stands for each of them as it was corrected, and what
     // they noted themselves only as their word.
@@ -5528,10 +5535,20 @@ fn a_task_goes_through_three_agents_and_back_with_all_that_was_settled() {
     for (told, rest) in [
         (&implements, "\nThe task".to_owned()),
         (&reviews, format!("{built}\nThe task")),
-        (&addresses, format!("{open}{built}\nWhat happened since")),
+        (&copy_of(&addresses), format!("{open}{built}")),
         (&back, format!("{open}{built}{wrote}\nWhat happened since")),
     ] {
         assert!(told.contains(&format!("{decided}{rest}")), "{told}");
+    }
+    // Builder has the corrected plan and wrote the completion itself.
+    // Its copy keeps both. Only the reviewer's question is new here.
+    let update = format!("until the developer confirms it.\n{open}\nWhat happened since");
+    assert!(addresses.contains(&update), "{addresses}");
+    for known in [
+        "The columns are id, name",
+        "The export writes the four columns",
+    ] {
+        assert!(!addresses.contains(known), "{addresses}");
     }
 
     // Those that had not seen the plan have what was settled in the middle of
@@ -5551,11 +5568,7 @@ fn a_task_goes_through_three_agents_and_back_with_all_that_was_settled() {
         assert!(told.contains(plan_told), "{told}");
         let lines = told.lines().filter(|line| line.contains("created_on"));
         assert_eq!(lines.count(), 4, "{told}");
-        let (_, copy) = told
-            .split_once("as far as you may read it, is in ")
-            .unwrap();
-        let (copy, _) = copy.split_once(", each message").unwrap();
-        let copy = read(Path::new(copy));
+        let copy = copy_of(told);
         assert!(copy.contains("> Step 0 ") && copy.contains("> Step 599 "));
     }
 
@@ -5565,7 +5578,12 @@ fn a_task_goes_through_three_agents_and_back_with_all_that_was_settled() {
                    chat or a program: changed export.txt\n";
     let undone = "- #12 The developer undid Builder's turn (\"Put the heading in capitals.\") in \
                   the files, putting 1 file back as before it: export.txt\n";
-    assert!(told(&builder, 1).contains(&format!("in order:\n{by_hand}\nFiles")));
+    let manual = told(&builder, 1);
+    assert!(
+        manual.contains(&format!("in order:\n{by_hand}\nThe whole chat")),
+        "{manual}"
+    );
+    assert_eq!(manual.matches("export.txt").count(), 1, "{manual}");
     for told in [&reviews, &back] {
         assert!(told.contains(by_hand) && told.contains(undone), "{told}");
     }

@@ -117,6 +117,14 @@ impl Sessions {
         self.0.get(id)
     }
 
+    /// A late reply belongs to the same session, even in records where the
+    /// last explicit account of what it knows was written at the turn's end.
+    pub(super) fn spoke_late(&mut self, id: &str, index: usize) {
+        if let Some(kept) = self.0.get_mut(id) {
+            kept.standing.seen.spoke(index);
+        }
+    }
+
     /// The agents whose sessions know one of the messages `numbers`, by their
     /// ids, in order.
     pub(super) fn knowing(&self, numbers: &BTreeSet<usize>) -> Vec<String> {

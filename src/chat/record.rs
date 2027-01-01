@@ -254,7 +254,12 @@ impl Record {
         let number = self.entries.len() + 1;
         let by = match &entry {
             Entry::Agent { by, .. } => Some(by.as_str()),
-            Entry::Told(told) if told.late => text(line, "signed"),
+            Entry::Told(told) if told.late => {
+                if let Some(id) = text(line, "late") {
+                    self.sessions.spoke_late(id, number - 1);
+                }
+                text(line, "signed")
+            }
             _ => None,
         };
         let start = self.notes.all().len();

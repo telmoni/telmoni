@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::Chat;
 use super::changes::{ANYONE, Names, OUTSIDE, most, named, shown, some, unread};
-use super::files::{Files, Renamed, Step, places, read_paths, saved};
+use super::files::{Files, Renamed, Step, inside, places, read_paths, saved};
 use super::folder::{BACK, hold};
 use super::questions::Asked;
 use super::record::{before_deletion, millis, with};
@@ -226,13 +226,24 @@ impl Files {
         self.steps.iter().find(|step| step.turn == turn)
     }
 
-    /// Whether the file `name`, which changed in the chat's turn `turn`, was
-    /// put back as it was before that, and has not been taken back.
-    pub(super) fn went_back(&self, turn: u64, name: &Path) -> bool {
-        self.step(turn).is_some_and(|step| {
-            let places = places(&self.cwd, name);
-            places.iter().any(|path| step.back.contains(path))
-        })
+    /// The path restored for a reported edit, if it is still undone.
+    pub(super) fn back_as(&self, turn: u64, name: &Path) -> Option<&PathBuf> {
+        let step = self.step(turn)?;
+        if step.back.is_empty() {
+            return None;
+        }
+        if let Some(path) = inside(&self.cwd, name) {
+            if let Some(target) = step.aliases.get(&path) {
+                return step.back.get(target);
+            }
+            if step.edited.contains(&path) {
+                return step.back.get(&path);
+            }
+        }
+        // Older records did not keep the target of a reported link.
+        places(&self.cwd, name)
+            .iter()
+            .find_map(|path| step.back.get(path))
     }
 
     /// The same of the file at `path` itself: ⚠ a link is not back because
