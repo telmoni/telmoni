@@ -78,17 +78,27 @@ const NARROWEST: usize = 20;
 /// to break it, blanks in it could bring any part of it to the left edge,
 /// where that would pass for a line of its own.
 pub(crate) fn folded(line: &str, columns: usize) -> Vec<String> {
-    folded_by(line, columns, after)
+    folded_by(line, columns, after, |_, row| row)
+}
+
+/// Each row with the byte where it starts in the line, before layout.
+pub(crate) fn folded_at(line: &str, columns: usize) -> Vec<(usize, String)> {
+    folded_by(line, columns, after, |at, row| (at, row))
 }
 
 /// [`folded`] for what a person is asked to agree to. ⚠ Many letters are drawn
 /// twice as wide by a terminal set up for it, and nothing says whether one is: no
 /// part of this may be off the screen for that.
 pub(crate) fn folded_safely(line: &str, columns: usize) -> Vec<String> {
-    folded_by(line, columns, at_most)
+    folded_by(line, columns, at_most, |_, row| row)
 }
 
-fn folded_by(line: &str, columns: usize, after: fn(usize, char) -> usize) -> Vec<String> {
+fn folded_by<T>(
+    line: &str,
+    columns: usize,
+    after: fn(usize, char) -> usize,
+    make: fn(usize, String) -> T,
+) -> Vec<T> {
     // Some begin another row as soon as one is full: one column is left free.
     let room = columns.max(NARROWEST) - 1;
     let margin = margin(line);
@@ -110,13 +120,14 @@ fn folded_by(line: &str, columns: usize, after: fn(usize, char) -> usize) -> Vec
                 }
             }
         }
+        let start = line.len() - rest.len();
         if whole {
-            rows.push(row + rest);
+            rows.push(make(start, row + rest));
             return rows;
         }
         let end = if word > 0 { word } else { fits };
         let (now, left) = rest.split_at(end);
-        rows.push(format!("{row}{now}\\"));
+        rows.push(make(start, format!("{row}{now}\\")));
         (row, rest) = (margin.clone(), left);
     }
 }

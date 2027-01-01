@@ -35,6 +35,17 @@ pub(crate) struct Agent {
     pub(crate) reviews: bool,
 }
 
+impl Agent {
+    /// How this agent signed its answer, with its ID for names it shared.
+    pub(super) fn signed(&self, signature: &str) -> String {
+        match signature {
+            "" => self.name.clone(),
+            signed if self.twin => format!("{signed} ({})", printable(&self.id)),
+            signed => signed.to_owned(),
+        }
+    }
+}
+
 /// The chat as it stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Who {
@@ -324,7 +335,7 @@ fn between<'i>(id: &'i str, others: &[&str]) -> &'i str {
 }
 
 /// `left` and `right` at the two ends of a row of `room` columns.
-fn apart(left: Row, right: Row, room: usize) -> Row {
+pub(super) fn apart(left: Row, right: Row, room: usize) -> Row {
     let gap = room.saturating_sub(left.width() + right.width());
     if right == Row::default() || gap < 2 {
         return left.cut(room);

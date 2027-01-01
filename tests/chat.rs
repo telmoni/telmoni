@@ -38,8 +38,9 @@ use notes::{ends as close_chat, in_turn};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use support::{
-    Shared, Step, asked, at_work, chunk, done, edit, expect, expect_all, offering, opening,
-    opening_as, opening_offering, plant_agent, reports, reports_rename, shell, update, watched,
+    Shared, Step, asked, at_work, begun, chunk, done, edit, expect, expect_all, offering, opening,
+    opening_as, opening_offering, opening_v2, over, plant_agent, prompt, reports, reports_rename,
+    says, shell, state, taken, update, watched, within,
 };
 use telmoni::acp::event::{
     AgentEvent, Block, Content, Ending, FileChanges, Message, OptionKind, Plan, Priority, Source,
@@ -349,15 +350,6 @@ fn line(text: &str) -> Event {
     Event::Line(text.to_owned())
 }
 
-fn prompt(text: &str) -> Step {
-    expect_all(&[
-        r#""method":"session/prompt""#,
-        r#""sessionId":"s1""#,
-        r#""type":"text""#,
-        &format!(r#""text":"{text}""#),
-    ])
-}
-
 /// The stand-in accepts one prompt and finishes normally after these steps.
 fn one_turn(message: &str, steps: impl IntoIterator<Item = Step>) -> Vec<Step> {
     let mut agent = opening();
@@ -576,48 +568,9 @@ fn no_session_is_opened_under_a_question() {
     );
 }
 
-fn offer_v2() -> Step {
-    expect_all(&[
-        r#""method":"initialize""#,
-        r#""protocolVersion":2"#,
-        r#""capabilities":{}"#,
-        r#""info":{"#,
-        r#""name":"telmoni""#,
-    ])
-}
-
-/// [`opening`] by an agent called `title` that speaks v2.
-fn opening_v2(title: &str) -> Vec<Step> {
-    vec![
-        offer_v2(),
-        Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,
-            "info":{"name":title,"version":"1"},"capabilities":{"session":{}}}})),
-        expect(r#""method":"session/new""#),
-        Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}})),
-    ]
-}
-
-/// A v2 agent's answer to the prompt `id`: its session has it, as `message`.
-fn taken(id: u64, message: &str) -> Step {
-    Step::Send(json!({"jsonrpc":"2.0","id":id,"result":{"messageId":message}}))
-}
-
 /// The refusal of the request `id`, with `code` and why.
 fn refused(id: u64, code: i64, why: &str) -> Step {
     Step::Send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":why}}))
-}
-
-/// Whether a v2 agent is at work, and how that ended where it says.
-fn state(state: &str, reason: Option<&str>) -> Step {
-    update("state_update", json!({"state":state,"stopReason":reason}))
-}
-
-/// A piece of the message `id` of a v2 agent's.
-fn says(id: &str, text: &str) -> Step {
-    update(
-        "agent_message_chunk",
-        json!({"messageId":id,"content":{"type":"text","text":text}}),
-    )
 }
 
 /// The answers a chat with `steps` recorded, each its text and how it
@@ -909,26 +862,6 @@ fn telling_among(
 
 fn telling(steps: Vec<Step>, typed: Vec<Event>, cues: Vec<(&'static str, Vec<Event>)>) -> Held {
     telling_among(steps, Vec::new(), typed, cues)
-}
-
-/// An agent that speaks `v2`, or v1, and is at work on the message "go",
-/// which its session has as `u1`.
-fn begun(v2: bool) -> Vec<Step> {
-    let mut steps = if v2 { opening_v2("Fake") } else { opening() };
-    steps.push(prompt("go"));
-    if v2 {
-        steps.extend([taken(3, "u1"), state("running", None)]);
-    }
-    steps
-}
-
-/// The end of the turn of the request `id`, for `reason`.
-fn over(v2: bool, id: u64, reason: &str) -> Step {
-    if v2 {
-        state("idle", Some(reason))
-    } else {
-        done(id, reason)
-    }
 }
 
 /// The request `id` to allow `call`, or not to, in either version.
@@ -2664,15 +2597,6 @@ fn started(id: &str, fields: serde_json::Value) -> Step {
     let mut fields = fields;
     fields["sessionId"] = json!(id);
     update("subagent_update", fields)
-}
-
-/// `said`, of its session, as of the session `id`.
-fn within(id: &str, said: Step) -> Step {
-    let Step::Send(mut message) = said else {
-        panic!("only a message is said");
-    };
-    message["params"]["sessionId"] = json!(id);
-    Step::Send(message)
 }
 
 /// The snapshot a line of a record names.

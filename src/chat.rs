@@ -841,6 +841,8 @@ impl Chat<'_> {
     /// more than is drawn in any time a person waits.
     fn next_event(&mut self, screen: &Output<'_, '_>, in_turn: bool) -> Result<Event> {
         self.shows(screen);
+        // What an agent said after its turn can get a number between turns.
+        self.replies(screen);
         while in_turn && let Ok(event) = self.events.try_recv() {
             if matches!(event, Event::Interrupt) {
                 return Ok(event);

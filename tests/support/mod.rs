@@ -111,6 +111,83 @@ pub(crate) fn opening_as(title: &str, options: Value) -> Vec<Step> {
     ]
 }
 
+pub(crate) fn prompt(text: &str) -> Step {
+    expect_all(&[
+        r#""method":"session/prompt""#,
+        r#""sessionId":"s1""#,
+        r#""type":"text""#,
+        &format!(r#""text":"{text}""#),
+    ])
+}
+
+fn offer_v2() -> Step {
+    expect_all(&[
+        r#""method":"initialize""#,
+        r#""protocolVersion":2"#,
+        r#""capabilities":{}"#,
+        r#""info":{"#,
+        r#""name":"telmoni""#,
+    ])
+}
+
+/// [`opening`] by an agent called `title` that speaks v2.
+pub(crate) fn opening_v2(title: &str) -> Vec<Step> {
+    vec![
+        offer_v2(),
+        Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":2,
+            "info":{"name":title,"version":"1"},"capabilities":{"session":{}}}})),
+        expect(r#""method":"session/new""#),
+        Step::Send(json!({"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}})),
+    ]
+}
+
+/// A v2 agent's answer to the prompt `id`: its session has it, as `message`.
+pub(crate) fn taken(id: u64, message: &str) -> Step {
+    Step::Send(json!({"jsonrpc":"2.0","id":id,"result":{"messageId":message}}))
+}
+
+/// Whether a v2 agent is at work, and how that ended where it says.
+pub(crate) fn state(state: &str, reason: Option<&str>) -> Step {
+    update("state_update", json!({"state":state,"stopReason":reason}))
+}
+
+/// A piece of the message `id` of a v2 agent's.
+pub(crate) fn says(id: &str, text: &str) -> Step {
+    update(
+        "agent_message_chunk",
+        json!({"messageId":id,"content":{"type":"text","text":text}}),
+    )
+}
+
+/// An agent that speaks `v2`, or v1, and is at work on the message "go",
+/// which its session has as `u1`.
+pub(crate) fn begun(v2: bool) -> Vec<Step> {
+    let mut steps = if v2 { opening_v2("Fake") } else { opening() };
+    steps.push(prompt("go"));
+    if v2 {
+        steps.extend([taken(3, "u1"), state("running", None)]);
+    }
+    steps
+}
+
+/// The end of the turn of the request `id`, for `reason`.
+pub(crate) fn over(v2: bool, id: u64, reason: &str) -> Step {
+    if v2 {
+        state("idle", Some(reason))
+    } else {
+        done(id, reason)
+    }
+}
+
+/// `said`, of its session, as of the session `id`.
+pub(crate) fn within(id: &str, said: Step) -> Step {
+    let Step::Send(mut message) = said else {
+        panic!("only a message is said");
+    };
+    message["params"]["sessionId"] = json!(id);
+    Step::Send(message)
+}
+
 /// A session's options: `models`, each an id and a name, with `current`
 /// chosen, after an option that is no model.
 pub(crate) fn offering(current: &str, models: &[(&str, &str)]) -> Value {

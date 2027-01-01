@@ -625,6 +625,7 @@ impl Chat<'_> {
         let review = self.files.begun.clone().filter(|begun| begun.review);
         let seen = after.as_ref().ok().and_then(Option::as_deref);
         let (changed, kept) = self.ended(&turn, &result, seen);
+        self.replies(screen);
         let used = turn.used;
         self.stood(turn, failed, &result);
         let after = closed.and(after)?;

@@ -23,6 +23,7 @@ use crate::acp::text;
 use crate::snapshots::How;
 use crate::text::cut_to;
 use crate::text::printable;
+use crate::tui::Reply;
 
 /// What is said of a record whose last line has no end.
 const CUT_SHORT: &str = "(⚠ the last line of this chat's record was cut short as the chat ended: \
@@ -120,6 +121,35 @@ struct Origin {
     late: Option<String>,
     /// What of its end is this program's own word.
     own: String,
+}
+
+impl Origin {
+    fn words<'a>(&self, text: &'a str) -> &'a str {
+        text.strip_suffix(&self.own).unwrap_or(text)
+    }
+
+    fn reply(&self, number: usize, entry: &Entry) -> Option<Reply> {
+        let id = self.agent.as_deref()?;
+        let (signed, body, status) = match entry {
+            Entry::Agent {
+                by,
+                text,
+                silent: false,
+                ..
+            } => {
+                // A stop reason may contain an arbitrary error from the agent.
+                let status = if self.own.is_empty() { "" } else { "partial" };
+                (by.as_str(), self.words(text), status)
+            }
+            Entry::Told(told) => (
+                self.late.as_deref()?,
+                told.line.split_once('\n')?.1,
+                "after turn",
+            ),
+            _ => return None,
+        };
+        Reply::new(number, id, signed, body, status)
+    }
 }
 
 /// The chat as it happened, for catching agents up and reopening it. ⚠ It
@@ -538,6 +568,16 @@ impl Chat<'_> {
         (row, found)
     }
 
+    /// Publish only numbered answers. One may span several blocks on the screen.
+    pub(super) fn replies(&self, screen: &Output<'_, '_>) {
+        if let Some(live) = screen.live {
+            let record = &self.record;
+            live.replies(record.entries.len(), |at| {
+                record.from[at].reply(at + 1, &record.entries[at])
+            });
+        }
+    }
+
     /// Draws the end of a reopened chat, from its record, and whether its agent,
     /// whose session `began` so, has seen that.
     pub(super) fn redraw(&self, screen: &mut Output<'_, '_>, began: &Began) -> Result<()> {
@@ -545,6 +585,7 @@ impl Chat<'_> {
         if all.is_empty() {
             return Ok(());
         }
+        self.replies(screen);
         let from = all.len().saturating_sub(REDRAWN);
         let asked = all
             .iter()
@@ -565,7 +606,7 @@ impl Chat<'_> {
                 }
                 Entry::Agent { by, text, .. } => {
                     // ⚠ Its last line can be none of the agent's.
-                    let said = text.strip_suffix(from.own.as_str()).unwrap_or(text);
+                    let said = from.words(text);
                     screen.said_before(id, by, &cut_to(said.trim_end(), 1_000, &more))?;
                     if !from.own.is_empty() {
                         screen.note(&from.own)?;
@@ -839,6 +880,30 @@ mod tests {
         let read = record_rows(b"{\"text\":\"a\xf0b\"}\n");
         assert_eq!(read.damaged, [1]);
         assert_eq!(read.rows, [json!({ "text": "a\u{fffd}b" })]);
+    }
+
+    #[test]
+    fn only_public_words_get_a_place_in_replies() {
+        use crate::tui::{Interactive, Key};
+        let mut record = Record::default();
+        record.recall(&[
+            json!({"by":"developer","to":"a","text":"request"}),
+            json!({"by":"a","text":"","stopped":"cancelled"}),
+            json!({"by":"a","text":"\t\u{202e}\u{1b} \n"}),
+            json!({"told":"notice\nnot an answer"}),
+            json!({"by":"a","signed":"A\u{1b}da","text":"ok\u{200b}","stopped":"error: private"}),
+            json!({"told":"late\nunsigned","late":"a"}),
+        ]);
+        let screen = Interactive::new(std::time::Duration::ZERO);
+        screen.replies(6, |i| record.from[i].reply(i + 1, &record.entries[i]));
+        screen.replies(6, |_| panic!("read twice"));
+        screen.frame(80, 12);
+        screen.key(Key::Replies, std::time::Instant::now());
+        let rows = screen.frame(80, 12).unwrap();
+        assert!(rows[2].to_string().starts_with("#5 Ada partial"));
+        assert_eq!(rows[3].to_string(), "│ ok");
+        assert_eq!(rows[4].to_string(), "");
+        assert_eq!(rows[11].to_string(), "All 1/1");
     }
 
     /// A record that can no longer be written keeps why until it is told.

@@ -27,6 +27,7 @@ impl View {
 
     /// An agent asks for a permission, or asks for it otherwise.
     pub(super) fn asks(&mut self, source: &Source, request: &Permission, by: &str) {
+        self.pause_reader();
         let item = Question {
             source: source.clone(),
             request: request.clone(),

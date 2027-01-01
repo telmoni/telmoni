@@ -1572,6 +1572,10 @@ impl Shown {
         // The shell between has Ctrl-C too, and goes on.
         let begin = "trap ':' INT; unset NO_COLOR; export TERM=xterm; \
                      /bin/stty rows 30 cols 110";
+        Self::start(sandbox, path, begin, line)
+    }
+
+    fn start(sandbox: &Sandbox, path: &str, begin: &str, line: &str) -> Self {
         let mut chat = at_a_terminal_after(sandbox, path, begin, line);
         let (keys, screen) = (chat.stdin.take().unwrap(), chat.stdout.take().unwrap());
         let drawn = String::new();
@@ -1586,11 +1590,22 @@ impl Shown {
     /// Types `keys`, what was there before having been read, and waits until all
     /// of `parts` are drawn.
     fn types(&mut self, keys: &str, parts: &[&str]) {
-        use std::io::Write;
         std::thread::sleep(std::time::Duration::from_millis(600));
+        self.press(keys, parts);
+    }
+
+    fn press(&mut self, keys: &str, parts: &[&str]) {
+        use std::io::Write;
         self.drawn.clear();
         self.keys.write_all(keys.as_bytes()).unwrap();
         self.until(parts);
+    }
+
+    /// All the rows from one repaint, even when only the focus changed.
+    fn frame(&mut self) -> String {
+        self.press("\x0c", &[]);
+        read_until(&self.screen, "\x1b[H\x1b[J");
+        read_until(&self.screen, "\x1b[?2026l")
     }
 
     fn until(&mut self, parts: &[&str]) {
@@ -1652,6 +1667,293 @@ impl Drop for Shown {
     fn drop(&mut self) {
         let _ = self.chat.kill();
         let _ = self.chat.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_compares_replies_without_sending_them() {
+    use serde_json::json;
+    use support::{Step, done, expect, opening, opening_as, prompts, says, update};
+    let sandbox = Sandbox::new();
+    let [fake, other, tty] = ["fake-log", "other-log", "tty"].map(|name| sandbox.root.join(name));
+    let whole = |id: &str, text: &str| {
+        update(
+            "agent_message",
+            json!({"messageId":id, "content":[{"type":"text","text":text}]}),
+        )
+    };
+    let mut first = opening();
+    first.extend([
+        Step::Keep(fake.clone()),
+        expect("hello"),
+        says("m", "obsolete"),
+        update(
+            "tool_call",
+            json!({"toolCallId":"t","title":"tool output","kind":"read","status":"completed"}),
+        ),
+        says("gone", "withdrawn"),
+        whole("gone", ""),
+        whole("m", "private answer"),
+        says("tail", "\u{202e}final word"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &first);
+    let mut named = opening_as("Other", serde_json::Value::Null);
+    named.extend([
+        Step::Keep(other.clone()),
+        expect("review"),
+        says("m", "second answer"),
+        done(3, "end_turn"),
+        expect("my draft"),
+        says("next", "got it"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    another_agent(&sandbox, &path, "other", &named);
+    let begin = format!(
+        "/usr/bin/tty >'{}'; export TERM=xterm; /bin/stty rows 24 cols 120",
+        tty.display()
+    );
+    let mut chat = Shown::start(&sandbox, &path, &begin, "chat --screen --agent opencode");
+    chat.until(&["› Fake"]);
+    chat.press("hello\n", &["1 reply"]);
+    chat.press(
+        "/exclude 2 @other\n@other review\n",
+        &["Send it to Other?", "Answer ›"],
+    );
+    chat.types("yes\n", &["2 replies"]);
+    chat.press(
+        "my daft\x1b[D\x1b[D\x1b[D\x07\x1b[D \x1b[C ",
+        &["Compare A and B"],
+    );
+    for small in [false, true] {
+        if small {
+            let name = std::fs::read_to_string(&tty).unwrap();
+            let resized = Command::new("/bin/stty")
+                .args(["-F", name.trim(), "rows", "8", "cols", "32"])
+                .status()
+                .unwrap();
+            assert!(resized.success());
+            chat.press("", &["\x1b[8;1HCompare A and B"]);
+        }
+        let both = chat.frame();
+        assert_eq!(both.contains("│ final word"), !small);
+        for hidden in ["withdrawn", "obsolete", "tool output", "\u{202e}"] {
+            assert!(!both.contains(hidden), "{both:?}");
+        }
+        for part in [
+            "A  #2 Fake",
+            "│ private answer",
+            "* B  #4 Other",
+            "│ second answer",
+            "Ctrl-G back",
+        ] {
+            assert!(both.contains(part), "{both:?}");
+        }
+    }
+    chat.press("\x07", &["› my d\x1b7aft"]);
+    // Let the return paint finish before typing again. The PTY can forward
+    // its last byte while the writer is still completing that paint.
+    let back = chat.frame();
+    assert!(
+        back.contains("› Other") && back.contains("› my d\x1b7aft"),
+        "{back:?}"
+    );
+    chat.press("r\n", &["got it"]);
+    chat.quits();
+    assert_eq!(prompts(&fake), [["hello"]]);
+    let sent = prompts(&other);
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].last().unwrap(), "review");
+    assert_eq!(sent[1], ["my draft"]);
+    assert!(
+        !sent
+            .iter()
+            .flatten()
+            .any(|block| block.contains("private answer"))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_keeps_what_an_agent_says_once_its_turn_is_over() {
+    use support::{Step, begun, over, says, shell, update, within};
+    for v2 in [false, true] {
+        let sandbox = Sandbox::new();
+        let late = sandbox.root.join("continue");
+        let mut steps = begun(v2);
+        steps.extend([
+            within("elsewhere", says("m", "child")),
+            update(
+                "agent_thought_chunk",
+                serde_json::json!({"messageId":"m","content":{"type":"text","text":"secret"}}),
+            ),
+            says("m", "On it.\n"),
+            over(v2, 3, "end_turn"),
+            shell(&format!(
+                "until [ -e '{}' ]; do /bin/sleep 0.05; done",
+                late.display()
+            )),
+            says("late", "The answer is 42.\n"),
+            Step::UntilInputCloses,
+        ]);
+        let path = added_agent(&sandbox, &steps);
+        let begin = format!(
+            "export TERM=xterm TELMONI_ACP_V2={}; /bin/stty rows 24 cols 120",
+            u8::from(v2)
+        );
+        let mut chat = Shown::start(&sandbox, &path, &begin, "chat --screen");
+        chat.until(&["› Fake"]);
+        chat.press("go\n", &["1 reply"]);
+        std::fs::write(&late, "").unwrap();
+        chat.until(&["The answer is 42."]);
+        chat.press("/thread\n", &["2 replies"]);
+        let check = |mut chat: Shown| {
+            chat.press("\x07\t", &["Fake 2/2"]);
+            chat.press(" \x1b[D ", &["Compare A and B"]);
+            let both = chat.frame();
+            for part in [
+                "A  #3 Fake after turn",
+                "│ The answer is 42.",
+                "B  #2 Fake",
+                "│ On it.",
+            ] {
+                assert_eq!(both.matches(part).count(), 1, "{both:?}");
+            }
+            assert!(!both.contains("secret") && !both.contains("child"));
+            chat.press("\x07", &["2 replies"]);
+            chat.quits();
+        };
+        check(chat);
+        let mut chat = Shown::start(
+            &sandbox,
+            &path,
+            &begin,
+            &format!("resume {} --screen", sandbox.held()),
+        );
+        chat.until(&["2 replies"]);
+        check(chat);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reopened_screen_can_compare_an_old_full_reply_with_a_partial_one() {
+    use support::{Step, chunk, done, expect, opening_as, plant_agent};
+    let sandbox = Sandbox::new();
+    let named = |name| opening_as(name, serde_json::Value::Null);
+    let long = format!("{}\nEND OF ORIGINAL", "x".repeat(1001));
+    let mut steps = answering(
+        &sandbox.root.join("kept"),
+        named("Former"),
+        &[&long, "two", "three"],
+    );
+    steps.pop();
+    steps.extend([
+        expect("four"),
+        chunk("partial words"),
+        done(6, "cancelled"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let out = typed(&sandbox, &["chat"], &path, b"one\ntwo\nthree\nfour\n");
+    assert!(out.status.success(), "{out:?}");
+    let mut again = named("Renamed");
+    again.push(Step::UntilInputCloses);
+    plant_agent(&sandbox.root.join("bin/opencode"), &again);
+    let id = sandbox.held();
+    let mut chat = Shown::new(&sandbox, &path, &format!("resume {id} --screen"));
+    chat.until(&["Renamed", "last 6", "4 replies"]);
+    assert!(!chat.frame().contains("END OF ORIGINAL"));
+    chat.press("\x07 \x1b[D\x1b[D\x1b[D \x1b[6~", &["Compare A and B"]);
+    let both = chat.frame();
+    for part in ["#8 ", "Former", "partial words", "#2 ", "END OF ORIGINAL"] {
+        assert!(both.contains(part), "{both:?}");
+    }
+    assert_eq!(both.matches("Former").count(), 2);
+    assert!(!both.contains("its turn ended"));
+    chat.press("\x07", &["4 replies"]);
+    chat.quits();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_resumes_both_answers_and_the_scrolled_chat_after_a_queued_message() {
+    use support::{Step, chunk, done, expect, opening, opening_as, shell};
+    for handoff in [false, true] {
+        let sandbox = Sandbox::new();
+        std::fs::write(sandbox.work().join("notes.md"), "notes").unwrap();
+        let release = sandbox.root.join("continue");
+        let mut steps = answering(
+            &sandbox.root.join("first"),
+            opening(),
+            &["first answer", "second answer"],
+        );
+        steps.pop();
+        let body = (0..60).map(|n| format!("line {n}\n")).collect::<String>();
+        steps.extend([
+            expect("third"),
+            chunk(&body),
+            shell(&format!(
+                "until [ -e '{}' ]; do /bin/sleep 0.05; done",
+                release.display()
+            )),
+            done(5, "end_turn"),
+        ]);
+        if !handoff {
+            steps.extend([
+                expect("look at @notes.md"),
+                chunk("delivered"),
+                done(6, "end_turn"),
+            ]);
+        }
+        steps.push(Step::UntilInputCloses);
+        let path = added_agent(&sandbox, &steps);
+        let other = answering(
+            &sandbox.root.join("second"),
+            opening_as("Other", serde_json::Value::Null),
+            &["delivered"],
+        );
+        another_agent(&sandbox, &path, "other", &other);
+        let mut chat = Shown::start(
+            &sandbox,
+            &path,
+            "export TERM=xterm; /bin/stty rows 20 cols 120",
+            "chat --screen --agent opencode",
+        );
+        chat.until(&["› Fake"]);
+        chat.press("first\nsecond\nthird\n", &["line 59", "2 replies"]);
+        let queued = if handoff {
+            "@other review\n"
+        } else {
+            "look at @notes.md\n"
+        };
+        chat.press(queued, &[]);
+        chat.press("\x1b[5~", &["PgDn · newer"]);
+        let drawn = chat.frame();
+        let prefix = "\x1b[16;1H│ line ";
+        let (_, row) = drawn.split_once(prefix).unwrap();
+        let bottom = format!("{prefix}{}\x1b[K", row.split_once("\x1b[K").unwrap().0);
+        chat.press("\x07 \x1b[D \x1b[D", &["* A  #4", "B  #2"]);
+        std::fs::write(&release, "").unwrap();
+        if handoff {
+            chat.until(&["Send it to Other?", "Answer ›"]);
+            let preview = chat.frame();
+            assert!(
+                preview.contains("  | review") && preview.contains("line 59"),
+                "{preview:?}"
+            );
+            chat.types("yes\n", &[]);
+        } else {
+            chat.until(&["@notes.md is a file here"]);
+            assert!(!chat.drawn.contains("delivered") && !chat.drawn.contains("look at @notes.md"));
+        }
+        chat.until(&["delivered", "back to replies"]);
+        chat.press("\x07", &["* A  #4", "B  #2"]);
+        chat.press("\x07", &[&bottom]);
+        chat.quits();
     }
 }
 

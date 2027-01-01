@@ -18,6 +18,7 @@ pub enum Key {
     Home,
     End,
     Next,
+    Replies,
     /// Another mode of the agent that the next message goes to.
     Mode,
     /// The terminal draws signs twice as wide that most draw as wide as any.
@@ -97,6 +98,7 @@ impl Keys {
             2 => Some(Key::Left),
             5 => Some(Key::End),
             6 => Some(Key::Right),
+            7 => Some(Key::Replies),
             11 => Some(Key::Rest),
             21 => Some(Key::Clear),
             23 => Some(Key::Word),

@@ -103,6 +103,7 @@ The screen uses only your terminal's own text colours and leaves its background 
 
 | Key | What it does |
 | --- | --- |
+| Ctrl-G | Opens the reply reader, returns to chat or resumes a paused comparison |
 | Shift+Tab | Picks the next mode of the agent marked `›`. If you cancel a retry to another agent, its pending mode change is discarded. |
 | Page Up, Page Down | Scroll through the chat or a long question |
 | Up, Down | Scroll the chat by a row. In most terminals the mouse wheel does this too |
@@ -114,6 +115,12 @@ The screen uses only your terminal's own text colours and leaves its background 
 | Ctrl-\ | Ends the chat, also during a turn. Press it again if the chat doesn't end |
 
 While you read back, the chat stays where you are as agents go on, and `PgDn · newer` shows that there is more below. Sending a message takes you to the end.
+
+**Read and compare replies.** Press Ctrl-G to open the newest numbered reply. Tab cycles between All and the authors in order of their first reply. Left and Right jump between matching replies. You can read full answers even when reopening a chat shows only a short extract. A reply becomes available when it gets a `/thread` number. Words recorded after the turn get a separate number and the label `after turn`. An interrupted answer with text is marked `partial`.
+
+For example, find Ada's review and press Space to mark it as A. Tab to Ben, choose his review and press Space again to compare them. You can also compare two replies from the same agent. Left and Right move the `*` between A and B. Up, Down, Page Up and Page Down scroll just that answer. Space removes the focused answer and keeps the other marked. Press Space on a marked reply to clear the mark.
+
+Ctrl-G returns to your place in chat and clears the selection. Your draft, cursor and recipient stay as they were. Browsing sends nothing. If a question or file preview interrupts you, the chat stays open afterwards. Press Ctrl-G to resume the same comparison.
 
 `/quit` exits.
 

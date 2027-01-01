@@ -7,6 +7,7 @@ mod input;
 mod keys;
 mod look;
 mod question;
+mod replies;
 pub mod terminal;
 mod transcript;
 
@@ -14,6 +15,7 @@ pub(crate) use bars::{Agent, Who};
 pub use keys::Key;
 pub use look::Row;
 pub(crate) use look::Tone;
+pub(crate) use replies::Reply;
 
 use std::collections::HashMap;
 use std::io;
@@ -37,6 +39,12 @@ type Painter = Box<dyn FnMut(&[Row]) -> io::Result<()> + Send>;
 /// From how many rows on there is room for blank rows, and for the lines around
 /// the message box.
 const ROOMY: usize = 14;
+
+/// Leave room for the header, roster, input and footer, plus three separator
+/// rows on taller screens.
+fn body_height(height: usize) -> usize {
+    height - if height >= ROOMY { 7 } else { 4 }
+}
 
 /// How many rows of the chat are to be seen with a question about it: with less,
 /// scrolling back takes the room of the question for a while.
@@ -88,6 +96,9 @@ impl Drop for Held<'_> {
 #[derive(Default)]
 struct View {
     entries: Vec<Entry>,
+    replies: replies::Replies,
+    /// After leaving the reader, ignore keys read before chat was drawn.
+    chat_since: Option<Instant>,
     messages: HashMap<(Source, Option<String>), usize>,
     tools: HashMap<(Source, String), usize>,
     who: Who,
@@ -103,6 +114,8 @@ struct View {
     painted: Option<usize>,
     // The person may still be looking at a question that has just ended.
     displayed: Option<u64>,
+    /// The last question may still be visible until the next chat paint.
+    question_visible: bool,
     shown: Option<Instant>,
     /// Whether the last frame is the first to show the end of the question.
     fresh: bool,
@@ -172,6 +185,7 @@ impl Interactive {
             changed: Condvar::new(),
             view: Mutex::new(View {
                 dirty: true,
+                chat_since: Some(Instant::now()),
                 ..View::default()
             }),
         }
@@ -190,22 +204,33 @@ impl Interactive {
     pub fn paint(&self, columns: usize, rows: usize) -> io::Result<()> {
         if let Some(painter) = &self.painter {
             let mut draw = painter.lock().expect("terminal painter");
-            if let Some(frame) = self.frame(columns, rows) {
-                // ⚠ Keys are read meanwhile: nobody has seen the question before
-                // the terminal has it.
-                let mut view = self.view();
-                let fresh = std::mem::take(&mut view.fresh);
-                if fresh {
-                    view.shown = None;
-                }
-                drop(view);
-                draw(&frame)?;
-                let mut view = self.view();
-                let last = view.painted == Some(view.page) && view.page + 1 == view.pages;
-                if fresh && last {
-                    view.shown.get_or_insert_with(Instant::now);
-                }
+            let mut view = self.view();
+            if let Some(frame) = view.updated(columns, rows) {
+                self.draw(view, &mut draw, &frame)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Keys can arrive during I/O. Only a completed frame gives the chat
+    /// its keys back or starts the time to read a question.
+    fn draw(&self, mut view: Held<'_>, draw: &mut Painter, frame: &[Row]) -> io::Result<()> {
+        let returned = view.chat_since.is_none() && frame.iter().any(Row::is_typed);
+        let question = view.confirmation.is_some() || !view.questions.is_empty();
+        let fresh = std::mem::take(&mut view.fresh);
+        if fresh {
+            view.shown = None;
+        }
+        drop(view);
+        draw(frame)?;
+        let mut view = self.view();
+        view.question_visible = question;
+        if returned {
+            view.chat_since = Some(Instant::now());
+        }
+        let last = view.painted == Some(view.page) && view.page + 1 == view.pages;
+        if fresh && last {
+            view.shown.get_or_insert_with(Instant::now);
         }
         Ok(())
     }
@@ -226,19 +251,19 @@ impl Interactive {
     /// repaint can come after the agent has already replied. One too long for
     /// the screen shows its end, and scrolling back shows the rest.
     pub(crate) fn preview(&self, notice: &str) -> io::Result<()> {
-        let Some(painter) = &self.painter else {
-            self.note(&own(notice));
-            return Ok(());
-        };
-        let mut draw = painter.lock().expect("terminal painter");
+        let draw = self
+            .painter
+            .as_ref()
+            .map(|painter| painter.lock().expect("terminal painter"));
         let mut view = self.view();
-        let (width, height) = view.size;
+        view.pause_reader();
         view.follow();
         view.push(Entry::Own(own(notice)));
+        let Some(mut draw) = draw else { return Ok(()) };
+        let (width, height) = view.size;
         view.dirty = false;
         let frame = view.frame(width, height);
-        drop(view);
-        draw(&frame)
+        self.draw(view, &mut draw, &frame)
     }
 
     fn view(&self) -> Held<'_> {
@@ -334,6 +359,7 @@ impl Interactive {
     pub(crate) fn confirm(&self, question: Option<&str>) {
         let mut view = self.view();
         if question.is_some() {
+            view.pause_reader();
             if view.confirmation.is_none() {
                 view.kept = Some(std::mem::take(&mut view.draft));
             }
@@ -421,14 +447,12 @@ impl Interactive {
     /// only once its last page has been displayed and had time to be read.
     pub fn frame(&self, columns: usize, rows: usize) -> Option<Vec<Row>> {
         let mut view = self.view();
-        if view.size != (columns, rows) {
-            view.size = (columns, rows);
-            view.focus();
-        } else if !view.dirty {
-            return None;
+        let frame = view.updated(columns, rows)?;
+        if self.painter.is_none() && frame.iter().any(Row::is_typed) {
+            view.question_visible = view.confirmation.is_some() || !view.questions.is_empty();
+            view.chat_since.get_or_insert_with(Instant::now);
         }
-        view.dirty = false;
-        Some(view.frame(columns, rows))
+        Some(frame)
     }
 
     /// Submit a message or the response to the selected question.
@@ -440,6 +464,17 @@ impl Interactive {
 }
 
 impl View {
+    fn updated(&mut self, columns: usize, rows: usize) -> Option<Vec<Row>> {
+        if self.size != (columns, rows) {
+            self.size = (columns, rows);
+            self.focus();
+        } else if !self.dirty {
+            return None;
+        }
+        self.dirty = false;
+        Some(self.frame(columns, rows))
+    }
+
     fn push(&mut self, entry: Entry) -> usize {
         self.dirty = true;
         self.entries.push(entry);
@@ -468,8 +503,21 @@ impl View {
         if self.size.0 < 32 || self.size.1 < 8 {
             return None;
         }
+        if self.chat_since.is_none_or(|since| at < since) {
+            return None;
+        }
+        if self.replies.reading() {
+            self.read_key(&key);
+            return None;
+        }
         let open = !self.questions.is_empty();
         let answering = open || self.displayed.is_some() || self.answering.is_some();
+        if matches!(key, Key::Up | Key::Down | Key::PageUp | Key::PageDown)
+            && !answering
+            && self.confirmation.is_none()
+        {
+            self.replies.moved();
+        }
         let height = self.left.max(1);
         match key {
             Key::Next if self.questions.len() > 1 => {
@@ -479,8 +527,13 @@ impl View {
                 self.focus();
             }
             // ⚠ A question may be about what the mode of its agent lets it do.
-            Key::Mode if answering || self.confirmation.is_some() => {
+            Key::Mode | Key::Replies if answering || self.confirmation.is_some() => {
                 self.hint = "Answer the question first.".into();
+            }
+            Key::Replies => {
+                if !self.question_visible {
+                    self.read_key(&key);
+                }
             }
             // A line like any other, and taken in its turn: what is typed behind
             // it is meant for that mode. ⚠ It names what is shown as it is typed:
@@ -533,6 +586,9 @@ impl View {
                     self.hint = "Read the question and answer again.".into();
                     return None;
                 }
+                if self.confirmation.is_none() {
+                    self.replies.moved();
+                }
                 self.follow();
                 self.hint.clear();
                 return Some(Event::Typed(typed, at));
@@ -575,9 +631,13 @@ impl View {
         }
         let wide = width - 1;
         let roomy = height >= ROOMY;
-        // The header, the agents, the message box and the row below that; with
-        // more room a blank row, and a line above the box and below it.
-        let room = height - if roomy { 7 } else { 4 };
+        let room = body_height(height);
+        let line = roomy.then(|| {
+            Row::of(
+                Paint::DIM,
+                "─".repeat(wide / (1 + usize::from(is_drawn_wide()))),
+            )
+        });
         let mut body = Vec::new();
         let mut hint = self.hint.clone();
         let mut answers = false;
@@ -585,6 +645,12 @@ impl View {
             true => self.status,
             false => Status::Asks,
         };
+        let mut rows = vec![self.who.header(status.row(), wide), self.who.list(wide)];
+        rows.extend(roomy.then(Row::default));
+        if self.replies.reading() {
+            self.read_rows(&mut rows, room, wide, line);
+            return rows;
+        }
         let question = self.questions.get(self.selected);
         self.displayed = question.map(|q| q.request.revision);
         let prompt = question.map(|q| &q.body).or(self.confirmation.as_ref());
@@ -594,6 +660,7 @@ impl View {
             None => Row::of(Paint::BOLD, NEXT),
         };
         if let Some(prompt) = prompt {
+            self.question_visible = true;
             let lines = asked(prompt, width);
             let per_page = room - 1 - usize::from(roomy);
             self.pages = lines.len().div_ceil(per_page).max(1);
@@ -654,18 +721,10 @@ impl View {
         let left = room - body.len();
         self.left = left;
         let transcript = self.transcript(width, left, roomy);
-        let mut rows = vec![self.who.header(status.row(), wide), self.who.list(wide)];
-        rows.extend(roomy.then(Row::default));
         let end = rows.len() + left;
         rows.extend(transcript);
         rows.resize(end, Row::default());
         rows.extend(body);
-        let line = roomy.then(|| {
-            Row::of(
-                Paint::DIM,
-                "─".repeat(wide / (1 + usize::from(is_drawn_wide()))),
-            )
-        });
         rows.extend(line.clone());
         // What was typed last is what is seen of a long line.
         let input = if answers { &self.response } else { &self.draft };
@@ -678,10 +737,20 @@ impl View {
         rows.push(typed.with(Paint::PLAIN, after));
         rows.extend(line);
         // The last are left out first.
+        let replies = self.replies.shortcut();
+        if !answers && self.confirmation.is_none() && hint.is_empty() && self.replies.paused() {
+            hint.clone_from(&replies);
+        }
         let keys = match self.place {
-            Some(_) => ["PgDn · newer", "Enter · send", "Ctrl-C · stop or exit"],
+            Some(_) => [
+                "PgDn · newer",
+                &replies,
+                "Enter · send",
+                "Ctrl-C · stop or exit",
+            ],
             None => [
                 "Enter · send",
+                &replies,
                 "PgUp/PgDn · scroll",
                 "Ctrl-C · stop or exit",
             ],
@@ -918,6 +987,283 @@ mod tests {
             next: 1,
             begun,
         }
+    }
+
+    fn press(display: &Interactive, keys: impl IntoIterator<Item = Key>) {
+        let at = Instant::now();
+        for key in keys {
+            assert!(display.key(key, at).is_none());
+        }
+    }
+
+    fn publish(display: &Interactive, count: usize) {
+        display.replies(count, |i| {
+            let id = if i % 2 == 0 { "agent" } else { "other" };
+            let words = (0..30)
+                .map(|n| format!("answer {i} row {n}\n"))
+                .collect::<String>();
+            Reply::new(2 * i + 2, id, "Ada", &words, "")
+        });
+    }
+
+    #[test]
+    fn replies_follow_authors_and_only_the_marked_passage_travels() {
+        use Key::{Down, Left, Next, Replies, Right, Up};
+        let d = Interactive::new(Duration::ZERO);
+        let mut who = two(true);
+        for agent in &mut who.agents {
+            agent.twin = true;
+            agent.name = format!("Ada ({})", agent.id);
+        }
+        d.stands(who);
+        let frame = || plain(&d.frame(90, 20).unwrap());
+        frame();
+        let space = || Key::Text(' ');
+        press(&d, [Replies]);
+        assert!(frame().contains("No replies ready yet"));
+        publish(&d, 1);
+        assert!(frame().contains("1 reply"));
+        press(&d, [Replies, Left, Right, space(), space()]);
+        let only = frame();
+        assert!(only.contains("All 1/1") && only.contains("Space mark A"));
+        publish(&d, 4);
+        assert!(frame().contains("All 1/4"));
+        press(&d, [Next, Left, Up, Down, space(), Next]);
+        assert!(frame().contains("Ada (other) 1/2   A #2"));
+        press(&d, [Right, Right, Down, Down, space(), Next, Left]);
+        let both = d.frame(32, 8).unwrap();
+        assert!(both[2].to_string().starts_with("* A  #2 Ada (agent)"));
+        assert!(both[4].to_string().contains("B  #8 Ada (other)"));
+        assert_eq!(both[3].to_string(), "│ answer 0 row 1");
+        assert_eq!(both[5].to_string(), "│ answer 3 row 2");
+        assert!(both.iter().all(|row| row.width() < 32 && !row.is_typed()));
+        press(&d, [space()]);
+        assert!(frame().contains("All 1/4   A #8"));
+        press(&d, [Right, space(), space()]);
+        assert!(frame().contains("All 2/4   A #8"));
+        press(&d, [Next, Right, space()]);
+        let same = frame();
+        assert!(same.contains("A  #8 Ada (other)") && same.contains("B  #6 Ada (agent)"));
+        press(&d, [space(), Next, Right]);
+        assert!(frame().contains("Ada (other) 2/2   A marked"));
+        press(&d, [Left, space()]);
+        let same = frame();
+        assert!(same.contains("A  #8 Ada (other)") && same.contains("B  #4 Ada (other)"));
+    }
+
+    #[test]
+    fn a_small_pane_keeps_the_original_author_and_passage_when_it_grows() {
+        let d = Interactive::new(Duration::ZERO);
+        d.stands(two(true));
+        let long = "before\n".repeat(8) + "last";
+        d.replies(2, |i| {
+            Reply::new(
+                i + 1,
+                "agent",
+                "Former · a much longer model label",
+                &long,
+                "",
+            )
+        });
+        d.frame(32, 8);
+        press(
+            &d,
+            [Key::Replies, Key::Text(' '), Key::Left, Key::Text(' ')],
+        );
+        press(&d, (0..10).map(|_| Key::Down));
+        let pair = d.frame(32, 8).unwrap();
+        assert!(pair[4].to_string().contains("Former"));
+        assert_eq!(pair[5].to_string(), "│ last");
+        press(&d, [Key::Text(' '), Key::Down]);
+        assert_eq!(d.frame(90, 20).unwrap()[4].to_string(), "│ last");
+    }
+
+    #[test]
+    fn comparing_keeps_three_passages_through_growth_and_resize() {
+        use Key::{Down, Left, PageDown, PageUp, Replies};
+        for (paint, wrap, columns) in [(false, false, 60), (true, false, 40), (true, true, 40)] {
+            let d = Interactive::new(Duration::ZERO);
+            publish(&d, 2);
+            let say = |text: &str| d.say(&source(), Some("growing"), "Ada", text, false);
+            let lines = |n| (0..n).map(|i| format!("line {i}\n")).collect::<String>();
+            say(&lines(60));
+            let bottom = |columns| d.frame(columns, 20).unwrap()[15].to_string();
+            assert_eq!(bottom(60), "│ line 59");
+            press(&d, [PageUp]);
+            if paint {
+                assert_eq!(bottom(60), "│ line 46");
+            }
+            press(
+                &d,
+                [
+                    Replies,
+                    Down,
+                    Key::Text(' '),
+                    Left,
+                    Key::Text(' '),
+                    PageDown,
+                    Left,
+                    Down,
+                ],
+            );
+            d.frame(60, 20);
+            say(
+                &format!("{}\n", "a".repeat(if wrap { 48 } else { 4 })).repeat(if paint {
+                    60
+                } else {
+                    30
+                }),
+            );
+            assert!(plain(&d.frame(31, 7).unwrap()).contains("Resize"));
+            let pair = d.frame(columns, 20).unwrap();
+            assert_eq!(pair[4].to_string(), "│ answer 1 row 2");
+            assert_eq!(pair[10].to_string(), "│ answer 0 row 6");
+            press(&d, [Replies]);
+            assert_eq!(bottom(columns), "│ line 46");
+            press(&d, (0..12).map(|_| PageDown));
+            bottom(columns);
+            press(&d, [Replies]);
+            say("latest");
+            press(&d, [Replies]);
+            assert_eq!(bottom(columns), "│ latest");
+        }
+        let d = Interactive::new(Duration::ZERO);
+        let long = format!(
+            "{}passage{}\n{}",
+            "x".repeat(55),
+            "y".repeat(20),
+            "tail\n".repeat(13)
+        );
+        d.replies(1, |_| Reply::new(2, "a", "Ada", &long, ""));
+        d.note(&own(&"before\n".repeat(15)));
+        d.say(&source(), None, "Ada", &long, false);
+        d.frame(60, 20);
+        press(&d, [PageUp, Replies, Down]);
+        assert!(d.frame(40, 20).unwrap()[4].to_string().contains("passage"));
+        press(&d, [Replies]);
+        assert!(d.frame(40, 20).unwrap()[15].to_string().contains("passage"));
+    }
+
+    #[test]
+    fn scrolling_or_sending_while_paused_changes_where_chat_returns() {
+        use Key::{PageUp, Replies};
+        let d = Interactive::new(Duration::ZERO);
+        publish(&d, 2);
+        d.note(&own(&(0..60)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>()));
+        let bottom = || d.frame(60, 20).unwrap()[15].to_string();
+        bottom();
+        press(&d, [PageUp, PageUp, Replies]);
+        d.preview("new notice").unwrap();
+        assert_eq!(bottom(), "new notice");
+        press(&d, [PageUp, Replies, Replies]);
+        assert_eq!(bottom(), "line 47");
+        press(&d, [Replies]);
+        d.preview("next notice").unwrap();
+        bottom();
+        assert!(matches!(enter(&d, "go"), Some(Event::Typed(_, _))));
+        d.note(&own("latest"));
+        press(&d, [Replies, Replies]);
+        assert_eq!(bottom(), "latest");
+    }
+
+    #[test]
+    fn reader_keys_never_reach_a_question_or_draft_even_during_a_draw() {
+        use Key::{Enter, Left, Mode, PageDown, Replies, Text};
+        let (send, frames) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let d = Interactive::new(Duration::ZERO).with_painter(move |rows| {
+            send.send(plain(rows)).unwrap();
+            let _ = wait.recv();
+            Ok(())
+        });
+        d.stands(two(true));
+        publish(&d, 2);
+        d.frame(90, 16);
+        press(
+            &d,
+            [
+                Text('a'),
+                Text('b'),
+                Left,
+                Replies,
+                Text(' '),
+                Left,
+                Text(' '),
+                Left,
+                Mode,
+                Enter,
+            ],
+        );
+        assert!(plain(&d.frame(90, 16).unwrap()).contains("* A  #4"));
+        ask(&d, 1, "first");
+        let paint = || d.paint(90, 16).unwrap();
+        let stale = std::thread::scope(|scope| {
+            let drawing = scope.spawn(paint);
+            assert!(
+                frames
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .contains("first")
+            );
+            let stale = Instant::now();
+            assert!(enter(&d, "/stop").is_none());
+            ask(&d, 2, "revised");
+            d.hear(
+                &source(),
+                &AgentEvent::PermissionEnded(PermissionEnded {
+                    id: json!(101),
+                    how: Ending::Withdrawn,
+                }),
+                Path::new("/"),
+            );
+            press(&d, [Text(' '), Mode, Enter]);
+            drop(release);
+            drawing.join().unwrap();
+            stale
+        });
+        ask(&d, 3, &"read this\n".repeat(18));
+        let draw = || {
+            paint();
+            frames.recv_timeout(Duration::from_secs(5)).unwrap()
+        };
+        assert!(draw().contains("Page 1/"));
+        press(&d, [Replies]);
+        assert!(draw().contains("Approval"));
+        for _ in 0..20 {
+            press(&d, [PageDown]);
+            if draw().contains("only this once") {
+                break;
+            }
+        }
+        assert!(d.key(Enter, stale).is_none());
+        assert!(matches!(enter(&d, "yes"), Some(Event::Answer(_))));
+        d.hear(
+            &source(),
+            &AgentEvent::PermissionEnded(PermissionEnded {
+                id: json!(101),
+                how: Ending::Withdrawn,
+            }),
+            Path::new("/"),
+        );
+        draw();
+        press(&d, "more words".chars().map(Text));
+        assert!(draw().contains("› amore wordsb"));
+        press(&d, [Replies]);
+        assert!(draw().contains("* A  #4"));
+        press(&d, [Replies, Text(' '), Mode, Enter]);
+        assert!(draw().contains("› amore wordsb"));
+        assert!(matches!(enter(&d,"!"),Some(Event::Typed(text,_)) if text=="amore words!b"));
+        press(&d, [Replies]);
+        draw();
+        d.confirm(Some("Send it?"));
+        assert!(draw().contains("Send it?"));
+        d.confirm(None);
+        press(&d, [Replies]);
+        assert!(draw().contains("back to replies"));
+        press(&d, [Replies]);
+        assert!(draw().contains("Ctrl-G back"));
     }
 
     /// Each agent's words and work stand behind a bar in its colour, under its

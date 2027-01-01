@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use super::View;
 use super::look::{Paint, Row, Tone};
-use crate::text::{folded, printable, untabbed, width};
+use crate::text::{folded_at, untabbed, width};
 
 /// What stands beside each row of an agent's words and work, in its colour. ⚠
 /// Nothing of this program's own has it: that is how the two are told apart.
@@ -21,10 +21,25 @@ const NAMED: &str = "● ";
 #[derive(Clone, Copy)]
 pub(super) struct Place {
     block: usize,
-    /// How many rows of that are seen or above, of how many it had.
-    rows: usize,
-    of: usize,
-    width: usize,
+    row: Passage,
+}
+
+/// The first byte of the row in its logical line, before margins or fold marks.
+/// A growing block can gain a different number of rows on either side of it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Passage {
+    Gap,
+    Heading,
+    Text(usize, usize),
+}
+
+pub(super) type Block = Vec<(Passage, Row)>;
+
+impl Passage {
+    pub(super) fn at(self, rows: &[(Self, Row)]) -> usize {
+        rows.partition_point(|(start, _)| *start <= self)
+            .saturating_sub(1)
+    }
 }
 
 /// One thing the transcript shows.
@@ -81,20 +96,15 @@ impl View {
     pub(super) fn transcript(&mut self, width: usize, room: usize, roomy: bool) -> Vec<Row> {
         let end = self.entries.len();
         let mut drawn = HashMap::new();
-        let mut block = |at: usize| -> Rc<[Row]> {
+        let mut block = |at: usize| -> Rc<[(Passage, Row)]> {
             let rows = drawn.entry(at);
             Rc::clone(rows.or_insert_with(|| self.block(at, width, roomy).into()))
         };
         let (mut at, mut rows) = match self.place {
             None => (end, block(end).len()),
             Some(place) => {
-                let of = block(place.block).len();
-                // About where it was, in what now has more rows or fewer.
-                let rows = match place.width == width {
-                    true => place.rows,
-                    false => (place.rows * of).div_ceil(place.of.max(1)),
-                };
-                (place.block, rows.min(of))
+                let block = block(place.block);
+                (place.block, (place.row.at(&block) + 1).min(block.len()))
             }
         };
         let mut back = self.moved.max(0).unsigned_abs();
@@ -108,20 +118,29 @@ impl View {
         let mut shown = Vec::with_capacity(room);
         let (mut above, mut left) = (at, rows);
         loop {
-            shown.extend(block(above)[..left].iter().rev().cloned());
+            shown.extend(
+                block(above)[..left]
+                    .iter()
+                    .rev()
+                    .take(room - shown.len())
+                    .map(|(_, row)| row.clone()),
+            );
             if shown.len() >= room || above == 0 {
                 break;
             }
             above -= 1;
             left = block(above).len();
         }
-        shown.truncate(room);
         shown.reverse();
         // Further on: what was asked for, and what fills the screen.
         let mut on = self.moved.min(0).unsigned_abs() + room - shown.len();
         loop {
             let more = on.min(block(at).len() - rows);
-            shown.extend_from_slice(&block(at)[rows..rows + more]);
+            shown.extend(
+                block(at)[rows..rows + more]
+                    .iter()
+                    .map(|(_, row)| row.clone()),
+            );
             (rows, on) = (rows + more, on - more);
             if on == 0 || at == end {
                 break;
@@ -129,22 +148,26 @@ impl View {
             (at, rows) = (at + 1, 0);
         }
         shown.drain(..shown.len().saturating_sub(room));
-        let of = block(at).len();
-        let newer = rows < of || self.entries[at..].iter().any(Entry::is_shown);
-        self.moved = 0;
-        self.place = newer.then_some(Place {
-            block: at,
-            rows,
-            of,
-            width,
+        let last = block(at);
+        let newer = rows < last.len() || self.entries[at..].iter().any(Entry::is_shown);
+        let row = rows.checked_sub(1).filter(|_| newer).map(|i| last[i].0);
+        // Keep the original offset through successive resizes.
+        self.place = row.map(|row| match self.place {
+            Some(place)
+                if self.moved == 0 && at == place.block && place.row.at(&last) == rows - 1 =>
+            {
+                place
+            }
+            _ => Place { block: at, row },
         });
+        self.moved = 0;
         shown
     }
 
     /// The rows of one thing in the transcript, a blank one above it where it
     /// stands apart. The first is what to begin with, until something is said;
     /// each entry is one behind that.
-    fn block(&self, at: usize, width: usize, roomy: bool) -> Vec<Row> {
+    fn block(&self, at: usize, width: usize, roomy: bool) -> Block {
         let Some(at) = at.checked_sub(1) else {
             let said = |entry: &Entry| !matches!(entry, Entry::Own(_) | Entry::Here { .. });
             let begun = self.who.begun || self.entries.iter().any(said);
@@ -155,7 +178,11 @@ impl View {
             let starters = starters.map(|(line, tone)| Row::of(tone.paint(&line), line));
             let apart = roomy && self.entries.iter().any(Entry::is_shown);
             let starters = starters.map(|row| row.cut(width - 1));
-            return starters.chain(apart.then(Row::default)).collect();
+            return starters
+                .chain(apart.then(Row::default))
+                .enumerate()
+                .map(|(i, row)| (Passage::Text(i, 0), row))
+                .collect();
         };
         let entry = &self.entries[at];
         if !entry.is_shown() {
@@ -165,65 +192,46 @@ impl View {
         let whose = entry.whose();
         let goes_on = before.is_some_and(|before| before.whose() == whose);
         let apart = !goes_on || whose == Whose::Person;
-        let blank = (roomy && apart && before.is_some()).then(Row::default);
-        let rows = self.drawn(entry, apart, width);
-        blank.into_iter().chain(rows).collect()
-    }
-
-    /// The rows of `entry`, under whose it is where it stands `apart`.
-    fn drawn(&self, entry: &Entry, apart: bool, width: usize) -> Vec<Row> {
-        let mut rows = Vec::new();
+        let mut rows = Block::new();
+        if roomy && apart && before.is_some() {
+            rows.push((Passage::Gap, Row::default()));
+        }
+        let mut heading = |row: Row| rows.push((Passage::Heading, row.cut(width - 1)));
         match entry {
             Entry::Asked { to, text } => {
-                let mut heading = Row::of(Paint::BOLD, "You");
+                let mut who = Row::of(Paint::BOLD, "You");
                 if !to.is_empty() {
-                    heading = heading
+                    who = who
                         .with(Paint::PLAIN, " → ")
                         .with(self.who.paint(to).bold(), self.heading(to, "", width - 7));
                 }
-                rows.push(heading.cut(width - 1));
-                let text = text.split('\n');
-                let text = text.flat_map(|line| folded(&untabbed(line, None), width - 3));
-                rows.extend(text.map(|row| Row::of(Paint::PLAIN, format!("  {row}"))));
+                heading(who);
+                rows.extend(words(text, width, None));
             }
             Entry::Said { by, name, text } => {
                 let paint = self.who.paint(by);
                 if apart {
-                    let heading = format!("{NAMED}{}", self.heading(by, name, width - 4));
-                    rows.push(Row::of(paint.bold(), heading).cut(width - 1));
+                    let name = format!("{NAMED}{}", self.heading(by, name, width - 4));
+                    heading(Row::of(paint.bold(), name));
                 }
-                let text = text.trim_matches('\n').split('\n');
-                let text = text.flat_map(|line| folded(&untabbed(line, None), width - 3));
-                rows.extend(text.map(|row| Row::of(paint, BAR).with(Paint::PLAIN, row)));
+                rows.extend(words(text.trim_matches('\n'), width, Some(paint)));
             }
             Entry::Called { by, rows: called } => {
                 let paint = self.who.paint(by);
                 if apart {
-                    let heading = format!("{NAMED}{}", self.heading(by, "", width - 4));
-                    rows.push(Row::of(paint.bold(), heading).cut(width - 1));
+                    let name = format!("{NAMED}{}", self.heading(by, "", width - 4));
+                    heading(Row::of(paint.bold(), name));
                 }
-                for line in called {
-                    // ⚠ A warning is none of its words, and has to look so.
-                    if line.1 == Tone::Warns {
-                        let own = (line.0.trim_start().to_owned(), line.1);
-                        rows.extend(wrap(&[own], width));
-                    } else {
-                        let line = wrap(std::slice::from_ref(line), width - 3).into_iter();
-                        rows.extend(line.map(|row| Row::of(paint, BAR).and(row)));
-                    }
-                }
+                wrap(&mut rows, called, width, Some(paint));
             }
             Entry::Here { by, name } => {
-                let heading = format!("{NAMED}{name}");
-                rows.push(Row::of(self.who.paint(by).bold(), heading).cut(width - 1));
+                heading(Row::of(self.who.paint(by).bold(), format!("{NAMED}{name}")));
             }
-            Entry::Own(told) => rows = wrap(told, width),
+            Entry::Own(told) => wrap(&mut rows, told, width, None),
         }
         rows
     }
 
-    /// The agent `id` as it is called above what it said, in `room` columns: as it
-    /// `signed` that, where nobody else could be meant.
     fn heading(&self, id: &str, signed: &str, room: usize) -> String {
         let Some(agent) = self.who.agent(id) else {
             return if signed.is_empty() {
@@ -232,28 +240,47 @@ impl View {
                 signed.to_owned()
             };
         };
-        let whole = match signed {
-            "" => agent.name.clone(),
-            signed if agent.twin => format!("{signed} ({})", printable(&agent.id)),
-            signed => signed.to_owned(),
-        };
-        match width(&whole) <= room {
-            true => whole,
-            false => self.who.called(agent, room),
+        let whole = agent.signed(signed);
+        if width(&whole) <= room {
+            whole
+        } else {
+            self.who.called(agent, room)
         }
     }
 }
 
-/// `text` in rows that a terminal `width` wide breaks nowhere.
-fn wrap(text: &[(String, Tone)], width: usize) -> Vec<Row> {
-    let rows = text.iter().flat_map(|(line, tone)| {
+/// A message, with the bar beside it only where an agent wrote it.
+pub(super) fn words(text: &str, width: usize, agent: Option<Paint>) -> Block {
+    let mut rows = Block::new();
+    for (i, line) in text.split('\n').enumerate() {
+        for (at, body) in folded_at(&untabbed(line, None), width - 3) {
+            let row = match agent {
+                Some(paint) => Row::of(paint, BAR).with(Paint::PLAIN, body),
+                None => Row::of(Paint::PLAIN, format!("  {body}")),
+            };
+            rows.push((Passage::Text(i, at), row));
+        }
+    }
+    rows
+}
+
+/// Tool calls and notices. A warning inside a call is Telmoni's own.
+fn wrap(rows: &mut Block, text: &[(String, Tone)], width: usize, agent: Option<Paint>) {
+    let mut i = 0;
+    for (line, tone) in text {
+        let (line, bar) = match (agent, tone) {
+            (Some(_), Tone::Warns) => (line.trim_start(), None),
+            _ => (line.as_str(), agent),
+        };
         let paint = tone.paint(line);
-        let rows = line.split('\n');
-        // As in the question about it.
         let mark = (*tone == Tone::Change).then_some('→');
-        let rows = rows.flat_map(|line| folded(&untabbed(line, mark), width));
-        let rows: Vec<Row> = rows.map(|row| Row::of(paint, row)).collect();
-        rows
-    });
-    rows.collect()
+        let room = if bar.is_some() { width - 3 } else { width };
+        for line in line.split('\n') {
+            for (at, body) in folded_at(&untabbed(line, mark), room) {
+                let prefix = bar.map_or_else(Row::default, |paint| Row::of(paint, BAR));
+                rows.push((Passage::Text(i, at), prefix.with(paint, body)));
+            }
+            i += 1;
+        }
+    }
 }
