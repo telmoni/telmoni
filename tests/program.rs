@@ -222,14 +222,34 @@ fn a_killed_chat_leaves_no_agent_running() {
 fn drawn_until(screen: &impl std::os::fd::AsFd, parts: &[&str]) -> String {
     let mut drawn = String::new();
     while !parts.iter().all(|part| drawn.contains(part)) {
-        drawn.push_str(&read_until(screen, "\x1b[?2026l"));
+        drawn.push_str(&next_frame(screen, &drawn));
     }
     drawn
+}
+
+/// The frame behind what was `drawn`, each folded line in it in one piece. ⚠ Where
+/// a line folds depends on how long the folder's name is, and the number of the
+/// process in that is shorter on a machine that has just started, as in CI.
+#[cfg(target_os = "linux")]
+fn next_frame(screen: &impl std::os::fd::AsFd, drawn: &str) -> String {
+    let frame = read_after(drawn, screen, "\x1b[?2026l").replace("\\\x1b[0m\x1b[K", "\\\x1b[K");
+    let mut rows = frame.split("\\\x1b[K");
+    let first = rows.next().unwrap().to_owned();
+    rows.fold(first, |whole, row| match row.split_once("    ") {
+        // Its place and its colour stand before the margin.
+        Some((place, rest)) if !place.contains(' ') => whole + rest,
+        _ => whole + row,
+    })
 }
 
 /// Reads `from` until what has been read ends with `text`, and fails where
 /// that has not come in `PATIENCE`.
 fn read_until(from: &impl std::os::fd::AsFd, text: &str) -> String {
+    read_after("", from, text)
+}
+
+/// [`read_until`], which tells of what came `before` too where it fails.
+fn read_after(before: &str, from: &impl std::os::fd::AsFd, text: &str) -> String {
     use std::io::Read;
     let same = from.as_fd().try_clone_to_owned().unwrap();
     let wanted = text.to_owned();
@@ -254,7 +274,7 @@ fn read_until(from: &impl std::os::fd::AsFd, text: &str) -> String {
             Ok(byte) => read.extend(byte),
             Err(why) => panic!(
                 "no {text:?} ({why}) after {:?}",
-                String::from_utf8_lossy(&read)
+                before.to_owned() + &String::from_utf8_lossy(&read)
             ),
         }
     }
@@ -1581,7 +1601,7 @@ impl Shown {
         let until = std::time::Instant::now() + PATIENCE;
         while !ready(&self.drawn) {
             assert!(std::time::Instant::now() < until, "{:?}", self.drawn);
-            self.drawn += &read_until(&self.screen, "\x1b[?2026l");
+            self.drawn += &next_frame(&self.screen, &self.drawn);
         }
     }
 
@@ -1905,20 +1925,8 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
         "{first}"
     );
     keys.write_all(b"\t").unwrap();
-    read_until(screen, "? $ rm -rf out");
-    // The row breaks where the folder's name, which differs by run, puts it.
-    let warned = read_until(screen, "once)");
-    let rows = warned.split("\\\x1b[K");
-    let unbroken: String = rows
-        .map(|row| match row.split_once("H    ") {
-            Some((place, rest)) if place.starts_with("\x1b[") => rest,
-            _ => row,
-        })
-        .collect();
-    assert!(
-        unbroken.contains("only yes, in full, allows it"),
-        "{warned}"
-    );
+    let warned = ["? $ rm -rf out", "only yes, in full, allows it", "once)"];
+    drawn_until(screen, &warned);
     std::thread::sleep(Duration::from_millis(600));
     keys.write_all(b"1\n").unwrap();
     read_until(screen, "Type yes in full");
