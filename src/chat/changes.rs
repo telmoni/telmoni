@@ -10,8 +10,8 @@ use serde_json::{Value, json};
 use super::Chat;
 use super::diff::diff;
 use super::files::{Begun, Last, Step, all_saved, inside, unseen};
+use super::output::Output;
 use super::record::{Entry, Told, asked, with};
-use super::screen::Screen;
 use crate::acp::event::FileChange;
 use crate::snapshots::{Change, Held, How, Notes, Store};
 use crate::text::{cut_to, on_one_line, printable};
@@ -28,7 +28,7 @@ const LISTED: usize = 200;
 impl Chat<'_> {
     /// A snapshot of the files as they are now: none where none can be
     /// taken, which `missed` says.
-    pub(super) fn snapshot(&mut self, screen: &mut Screen<'_, '_>) -> Result<Option<String>> {
+    pub(super) fn snapshot(&mut self, screen: &mut Output<'_, '_>) -> Result<Option<String>> {
         let files = &mut self.files;
         files.taken = None;
         files.open();
@@ -54,7 +54,7 @@ impl Chat<'_> {
     }
 
     /// Says why no snapshot was taken, once for each reason.
-    pub(super) fn missed(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn missed(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         if let Some((why, said)) = &mut self.files.missed
             && !*said
         {
@@ -69,7 +69,7 @@ impl Chat<'_> {
     /// Snapshots the files, nothing going, and tells what changed in them
     /// since they were last seen: outside a turn, or with nothing to say
     /// how. None where no snapshot can be taken.
-    pub(super) fn look(&mut self, screen: &mut Screen<'_, '_>) -> Result<Option<String>> {
+    pub(super) fn look(&mut self, screen: &mut Output<'_, '_>) -> Result<Option<String>> {
         let Some(now) = self.snapshot(screen)? else {
             return Ok(None);
         };
@@ -129,7 +129,7 @@ impl Chat<'_> {
     /// agent is told those too, whose findings may be of what they held before.
     pub(super) fn reviewed(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         title: &str,
         review: &Begun,
         after: Option<&str>,
@@ -187,7 +187,7 @@ impl Chat<'_> {
     /// record, where each agent is told it with what it missed.
     pub(super) fn tell(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         line: String,
         names: Names,
         row: Value,
@@ -324,14 +324,14 @@ impl Chat<'_> {
     }
 
     /// What `/changes`, `/undo` and `/redo` say where there is no snapshot.
-    pub(super) fn no_snapshot(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn no_snapshot(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         let why = self.files.why();
         screen.aside(&format!("(no snapshot of the files here: {why})"))
     }
 
     /// Shows what the last turn changed in the files, and what has changed
     /// since; or how, for the file `rest` names.
-    pub(super) fn changes(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+    pub(super) fn changes(&mut self, screen: &mut Output<'_, '_>, rest: &str) -> Result<()> {
         let Some(now) = self.look(screen)? else {
             return self.no_snapshot(screen);
         };
@@ -536,7 +536,7 @@ impl Names {
 }
 
 /// Says that the snapshots something is told from could not be read.
-pub(super) fn unread(screen: &mut Screen<'_, '_>, why: &anyhow::Error) -> Result<()> {
+pub(super) fn unread(screen: &mut Output<'_, '_>, why: &anyhow::Error) -> Result<()> {
     screen.aside(&format!(
         "(the snapshots for that could not be read: {})",
         printable(&format!("{why:#}"))

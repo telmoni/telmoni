@@ -10,9 +10,9 @@ use serde_json::{Value, json};
 use super::Chat;
 use super::folder::MESSAGE;
 use super::names::Target;
+use super::output::{Output, lines};
 use super::questions::{Asked, Line};
 use super::record::{Record, speaks};
-use super::screen::{Screen, lines};
 use super::seats::Seen;
 use super::turn::Turn;
 use crate::text::printable;
@@ -174,7 +174,7 @@ impl Change {
     }
 
     /// What `/handoff` shows: how it stands, and what was sent or was to be.
-    pub(super) fn show(&self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn show(&self, screen: &mut Output<'_, '_>) -> Result<()> {
         screen.listed(&[(self.summary(), false)])?;
         if let Some(model) = &self.model {
             screen.listed(&[(format!("Saved model: {}", printable(model)), false)])?;
@@ -247,7 +247,7 @@ impl Record {
 
 impl Chat<'_> {
     /// A repeated message is separate from its context, but follows the same exclusions.
-    fn withheld(&self, screen: &mut Screen<'_, '_>, id: &str, attempts: &[usize]) -> Result<bool> {
+    fn withheld(&self, screen: &mut Output<'_, '_>, id: &str, attempts: &[usize]) -> Result<bool> {
         let mut numbers = attempts.iter().map(|at| at + 1);
         let Some(number) = numbers.find(|number| self.record.hides(*number, id)) else {
             return Ok(false);
@@ -272,7 +272,7 @@ impl Chat<'_> {
     /// that.
     pub(super) fn send(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         message: &str,
         named: Option<&str>,
         moved: bool,
@@ -391,7 +391,7 @@ impl Chat<'_> {
     /// the agent in `slot`, a message being for it. False where the person
     /// would not wait, where that agent has stopped, or where its provider cannot
     /// confirm the required review mode.
-    fn may_work(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+    fn may_work(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<bool> {
         Ok(self.alone(screen, Some(slot), &MESSAGE)?
             && self.may_be_sent(screen, slot)?
             && self.holds(screen, Some(slot), &MESSAGE)?)
@@ -400,7 +400,7 @@ impl Chat<'_> {
     /// Mark only a hand-off that has already been prepared for this attempt.
     pub(super) fn declined(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         prepared: bool,
     ) -> Result<Option<Turn>> {
@@ -412,7 +412,7 @@ impl Chat<'_> {
 
     /// Leaves the chat with the agent that last had a turn, a message to the
     /// one in `slot` not having been sent as the person would not wait.
-    fn unsent(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<()> {
+    fn unsent(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<()> {
         // Of one that has stopped it is said already.
         let Ok(seat) = self.seat(slot) else {
             return Ok(());
@@ -438,7 +438,7 @@ impl Chat<'_> {
     /// and that message under `message`, and asks for a yes.
     fn put(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         heading: &str,
         message: &str,
         recipient: Recipient,
@@ -470,7 +470,7 @@ impl Chat<'_> {
 
     /// Gives the person what would go before their message as a file, to change
     /// it there: it is shown again before it goes. The question still stands.
-    pub(super) fn edit(&mut self, screen: &mut Screen<'_, '_>, asked: Asked) -> Result<()> {
+    pub(super) fn edit(&mut self, screen: &mut Output<'_, '_>, asked: Asked) -> Result<()> {
         let Asked::Send(recipient, mut delivery) = asked else {
             return Ok(());
         };
@@ -488,7 +488,7 @@ impl Chat<'_> {
             let written = match known {
                 // Asked for once more, it is as they left it.
                 true => Ok(()),
-                false => super::shared::write(&path, delivery.hand_over.as_deref().unwrap_or("")),
+                false => super::copies::write(&path, delivery.hand_over.as_deref().unwrap_or("")),
             };
             screen.settle()?;
             match written {
@@ -516,7 +516,7 @@ impl Chat<'_> {
     /// there, and asked about again: what was shown before never goes.
     pub(super) fn shown_anew(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         asked: Asked,
         line: Line,
     ) -> Result<Option<Turn>> {
@@ -552,7 +552,7 @@ impl Chat<'_> {
     /// none where that is what they were shown last.
     fn as_edited(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         recipient: Recipient,
         mut delivery: Delivery,
     ) -> Result<Option<(Recipient, Delivery)>> {
@@ -600,7 +600,7 @@ impl Chat<'_> {
     /// that last had a turn.
     fn stands(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         model: Option<&str>,
     ) -> Result<bool> {
@@ -621,7 +621,7 @@ impl Chat<'_> {
     /// or no.
     pub(super) fn deliver(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         recipient: Recipient,
         delivery: Delivery,
         yes: bool,
@@ -694,7 +694,7 @@ impl Chat<'_> {
     /// else nothing is sent, which is said.
     pub(super) fn journal_ready(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         recorded: Result<()>,
     ) -> Result<bool> {
@@ -744,7 +744,7 @@ impl Chat<'_> {
     /// nothing says its recipient has it, and asks whether to. ⚠ What goes
     /// before it is what the recipient's session now lacks: the one it was
     /// first written for may be gone. So is what the person was `changing`.
-    pub(super) fn retry(&mut self, screen: &mut Screen<'_, '_>, changing: bool) -> Result<()> {
+    pub(super) fn retry(&mut self, screen: &mut Output<'_, '_>, changing: bool) -> Result<()> {
         let last = self.record.change.clone().map(Change::standing);
         let Some(change) = last.filter(Change::cut_short) else {
             return screen.aside("(no interrupted handoff to retry)");

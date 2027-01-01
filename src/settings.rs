@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use telmoni::acp::{Offered, Protocol};
 use telmoni::agents::{ByHand, Roots};
 
-use crate::server::store;
+use crate::server::credentials;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Settings {
@@ -52,7 +52,7 @@ impl Settings {
 /// the working directory: the settings name programs to start, so a checkout
 /// this is run in could name its own.
 pub fn directory() -> Result<PathBuf> {
-    let directory = store::directory().map_err(|why| anyhow::anyhow!("{why}"))?;
+    let directory = credentials::directory().map_err(|why| anyhow::anyhow!("{why}"))?;
     if !directory.is_absolute() {
         bail!("agents and chats need an absolute path in TELMONI_CONFIG_DIR");
     }

@@ -14,7 +14,7 @@ use anyhow::Result;
 
 use super::folder::{MESSAGE, Wait};
 use super::names::{Command, command};
-use super::screen::Screen;
+use super::output::Output;
 use super::seats::Seat;
 use super::{Chat, Event};
 use crate::acp::Goes;
@@ -279,7 +279,7 @@ impl Chat<'_> {
     /// asked for the folder, which the chat is to have for it all the same.
     pub(super) fn comes_to_go_on(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         told: bool,
     ) -> Result<()> {
@@ -321,7 +321,7 @@ impl Chat<'_> {
     /// finds is of files that nothing should change meanwhile.
     pub(super) fn alone(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: Option<usize>,
         wait: &Wait,
     ) -> Result<bool> {
@@ -367,7 +367,7 @@ impl Chat<'_> {
     }
 
     /// A provider mode change cannot cover work started before the change.
-    pub(super) fn may_end_its(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+    pub(super) fn may_end_its(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<bool> {
         let wait = &MESSAGE;
         let mut said = Vec::new();
         loop {
@@ -439,7 +439,7 @@ impl Chat<'_> {
     /// `but`: each is ended with all it started, and started once more.
     pub(super) fn stop_beside(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         but: Option<usize>,
     ) -> Result<()> {
         let others = self.seats.iter().filter(|seat| Some(seat.slot) != but);
@@ -463,7 +463,7 @@ impl Chat<'_> {
     /// it: that is not waited for from here on.
     pub(super) fn keep_beside(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         but: Option<usize>,
         review: bool,
     ) -> Result<()> {

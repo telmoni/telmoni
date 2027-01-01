@@ -2,18 +2,18 @@
 //! together. Nothing here but `terminal` touches a terminal. Questions have their own area: text from an
 //! agent cannot move a question off the screen or supply one of its answers.
 
+mod bars;
 mod input;
 mod keys;
 mod look;
 mod question;
 pub mod terminal;
 mod transcript;
-mod who;
 
+pub(crate) use bars::{Agent, Who};
 pub use keys::Key;
 pub use look::Row;
 pub(crate) use look::Tone;
-pub(crate) use who::{Agent, Who};
 
 use std::collections::HashMap;
 use std::io;
@@ -22,11 +22,11 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use bars::NEXT;
 use input::Input;
 use look::Paint;
 use question::{Question, asked};
 use transcript::{Entry, Place};
-use who::NEXT;
 
 use crate::acp::event::{AgentEvent, Source, Stop};
 use crate::chat::{Event, command, lines, tool_row};

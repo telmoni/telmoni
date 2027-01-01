@@ -1,4 +1,4 @@
-//! Who is in the chat, as the screen shows it all the time: each agent and its
+//! The rows that are always on the screen, above the chat and below it: each agent and its
 //! model, whom the next message goes to, and who may change files now.
 
 use super::look::{Paint, Row, Tone};

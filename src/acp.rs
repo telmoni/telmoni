@@ -22,6 +22,6 @@ pub use shared::version::{Capabilities, NO_SESSIONS, Offered, Protocol};
 pub(crate) use shared::ask::GLANCE;
 pub(crate) use shared::message::{TO_SIGN_IN, refused, text, unanswered};
 pub(crate) use shared::session::{Goes, Left, Session};
-pub(crate) use shared::told::Happened;
+pub(crate) use shared::updates::Happened;
 pub(crate) use shared::version::{Initialized, Reopens, initialize};
 pub(crate) use v2::{Work, went_to_work};

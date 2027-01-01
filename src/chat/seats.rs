@@ -10,14 +10,14 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use serde_json::{Value, json};
 
-use super::beside::Beside;
+use super::background::Beside;
 use super::handoff::NOT_SENT;
-use super::message::Messages;
 use super::names::{Target, after_command, quits};
 use super::options::{Modes, Wanted};
+use super::output::Output;
 use super::permission::turn_down;
 use super::questions::{Astray, Leaving};
-use super::screen::Screen;
+use super::replies::Messages;
 use super::sessions::{Began, Filled};
 use super::turn::Turn;
 use super::usage::holding;
@@ -402,7 +402,7 @@ impl Chat<'_> {
     /// Asks the person's other agents what they can do, and keeps it. False
     /// where an interrupt, or a word to leave, came first, which is said:
     /// the chat never waits for one that does not answer longer than they do.
-    pub(super) fn ask_others(&mut self, screen: &mut Screen<'_, '_>) -> Result<bool> {
+    pub(super) fn ask_others(&mut self, screen: &mut Output<'_, '_>) -> Result<bool> {
         let mut known = self.place.agents.iter();
         if known.any(|(id, _)| id != self.place.first) {
             screen.hint(ASKING)?;
@@ -444,7 +444,7 @@ impl Chat<'_> {
 
     /// Waits a moment for the agent in `slot`, its session just open, to
     /// tell of its commands, where it has not: what a line names may be one.
-    pub(super) fn hear_commands(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<()> {
+    pub(super) fn hear_commands(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<()> {
         loop {
             self.hear_deferred(screen, false)?;
             let left = match self.seat(slot)?.commands_by {
@@ -469,7 +469,7 @@ impl Chat<'_> {
     /// and sends it `message`, if there is one.
     pub(super) fn go(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         target: &Target,
         message: &str,
         again: Option<usize>,
@@ -505,7 +505,7 @@ impl Chat<'_> {
     /// with `unsent`, and the chat stays.
     pub(super) fn reach(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         target: &Target,
         unsent: &str,
     ) -> Result<Option<usize>> {
@@ -557,7 +557,7 @@ impl Chat<'_> {
     /// was typed behind it was for `wanted`.
     pub(super) fn stays(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         why: &str,
         wanted: String,
     ) -> Result<()> {
@@ -577,7 +577,7 @@ impl Chat<'_> {
 
     /// Starts `target`'s agent and opens a session with it; none when it
     /// cannot be, which is said, the agent working now staying.
-    fn seat_up(&mut self, screen: &mut Screen<'_, '_>, target: &Target) -> Result<Option<usize>> {
+    fn seat_up(&mut self, screen: &mut Output<'_, '_>, target: &Target) -> Result<Option<usize>> {
         let signed_out = |looked: &Option<Vec<Other>>| {
             let mut all = looked.iter().flatten();
             let found = all.find(|other| {
@@ -623,7 +623,7 @@ impl Chat<'_> {
     /// its place, on the model it was on: in the session it had here, where it
     /// can open that again. Where it cannot be started it has left the chat, as
     /// one that stopped by itself has.
-    pub(super) fn restart(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<()> {
+    pub(super) fn restart(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<()> {
         let old = self.seat_mut(slot)?;
         old.agent.stop();
         let (id, title) = (old.id.clone(), old.title.clone());
@@ -770,7 +770,7 @@ impl Chat<'_> {
     /// each time it said so: no message gets through to it before. ⚠ As in a
     /// chat reopened, that one knows nothing, and starts on the agent's own
     /// model and mode: what was picked or allowed in the other was for that.
-    pub(super) fn renew(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn renew(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         // A question that stands is of the session it was asked for; and none
         // is opened that nothing is left to send to.
         if self.pending.is_some() || self.input_closed && self.held.is_empty() {
@@ -891,7 +891,7 @@ impl Chat<'_> {
     /// anything else is done: what comes next rests on it.
     pub(super) fn change(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         method: &str,
         params: Value,

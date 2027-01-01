@@ -4,7 +4,7 @@
 use anyhow::Result;
 
 use super::Chat;
-use super::screen::Screen;
+use super::output::Output;
 use crate::acp::Choice;
 use crate::text::{cut_to, printable};
 
@@ -221,7 +221,7 @@ impl Chat<'_> {
     /// names none, or several, is said, and nothing is sent.
     pub(super) fn resolve(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         name: &str,
     ) -> Result<Option<Target>> {
         // Written as in a message, it is the same name.
@@ -236,7 +236,7 @@ impl Chat<'_> {
     /// chat knows of nothing: none where that was stopped.
     pub(super) fn find(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         name: &str,
     ) -> Result<Option<Vec<Target>>> {
         let mut found = self.matching(name);
@@ -257,7 +257,7 @@ impl Chat<'_> {
     /// each by the name that a line reaches it by behind the `sign`.
     pub(super) fn one_of(
         &self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         name: &str,
         found: &[Target],
         sign: char,

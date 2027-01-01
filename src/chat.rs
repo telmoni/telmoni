@@ -3,45 +3,45 @@
 //! A line can name another agent or model, and the chat moves to it,
 //! sending it what it missed.
 
-mod beside;
+mod background;
 mod brief;
 mod call;
 mod changes;
+mod copies;
 mod diff;
 mod files;
 mod folder;
 mod handoff;
 mod limit;
 mod mentions;
-mod message;
 mod names;
 mod notes;
 mod options;
+mod output;
 mod permission;
 mod questions;
 mod record;
+mod replies;
 mod review;
-mod screen;
+mod roster;
 mod seats;
 mod sessions;
-mod shared;
 mod shorten;
 mod thread;
 mod turn;
 mod undo;
 mod usage;
-mod who;
 
+pub use copies::{blank, erase, unshare};
 pub use handoff::EDITED;
 pub use names::Name;
 pub use permission::Answer;
 pub use record::{Rows, Said, WRITTEN_AS, from_person, now, record_rows, said};
 pub use seats::Other;
-pub use shared::{blank, erase, unshare};
 pub use undo::finish;
 // For the screen.
 pub(crate) use names::{command, stops};
-pub(crate) use screen::{lines, question, tool_row};
+pub(crate) use output::{lines, question, tool_row};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -58,10 +58,10 @@ use handoff::{NOT_SENT, Recipient};
 use mentions::Led;
 use names::{Command, HELP, addressed, quits};
 use options::Wanted;
+use output::{Output, plain};
 use permission::Ask;
 use questions::{Asked, Astray, Leaving, Line, Pending};
 use record::Record;
-use screen::{Screen, plain};
 use seats::Seat;
 use serde_json::Value;
 use turn::Turn;
@@ -207,7 +207,7 @@ pub fn run_with_events(
     place: Place<'_>,
     report: &mut dyn FnMut(&Source, &AgentEvent),
 ) -> Result<()> {
-    let screen = Screen::new(out, beside, place.cwd, terminal);
+    let screen = Output::new(out, beside, place.cwd, terminal);
     run_chat(first, events, screen, place, report)
 }
 
@@ -228,7 +228,7 @@ pub fn run_interactive(
         whole: true,
     };
     let (mut out, mut beside) = (std::io::sink(), std::io::sink());
-    let mut screen = Screen::new(&mut out, &mut beside, place.cwd, Some(terminal));
+    let mut screen = Output::new(&mut out, &mut beside, place.cwd, Some(terminal));
     screen.live = Some(display);
     let cwd = place.cwd;
     run_chat(first, events, screen, place, &mut |source, event| {
@@ -240,7 +240,7 @@ pub fn run_interactive(
 fn run_chat(
     first: Process,
     events: &Receiver<Event>,
-    mut screen: Screen<'_, '_>,
+    mut screen: Output<'_, '_>,
     place: Place<'_>,
     report: &mut dyn FnMut(&Source, &AgentEvent),
 ) -> Result<()> {
@@ -342,7 +342,7 @@ fn run_chat(
 
 /// Takes what comes, in order, until the chat ends: `turn` is then the one
 /// it ended in, if any.
-fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn>) -> Result<()> {
+fn hold(chat: &mut Chat<'_>, screen: &mut Output<'_, '_>, turn: &mut Option<Turn>) -> Result<()> {
     // The prompt is shown once for each line it asks for.
     let mut prompted = false;
     // What is only drawn leaves the names a line can start with as told.
@@ -513,7 +513,7 @@ impl Chat<'_> {
     /// Takes what the agent in `slot` sent. Whether it was only drawn.
     fn sent(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Option<Turn>,
         slot: usize,
         sent: Incoming,
@@ -551,7 +551,7 @@ impl Chat<'_> {
     /// that is its own. Whether it was only drawn.
     fn update(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: Option<&mut Turn>,
         slot: usize,
         params: &Value,
@@ -628,7 +628,7 @@ impl Chat<'_> {
     /// person is to see is drawn.
     fn happened(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: Option<&mut Turn>,
         slot: usize,
         happened: Happened,
@@ -771,7 +771,7 @@ impl Chat<'_> {
     /// working ends the chat, once nobody is asked for to go on in its place.
     fn closed(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Option<Turn>,
         slot: usize,
     ) -> Result<()> {
@@ -810,7 +810,7 @@ impl Chat<'_> {
 
     /// Drops the agent in `slot`, which has stopped, and what waited on it:
     /// whether a message did, about to go to it or shown for a yes.
-    fn lost(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+    fn lost(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<bool> {
         let Some(at) = self.seats.iter().position(|seat| seat.slot == slot) else {
             return Ok(false);
         };
@@ -839,7 +839,7 @@ impl Chat<'_> {
     /// What to take next, waited for where nothing has come. ⚠ In a turn an
     /// interrupt is taken before all that came ahead of it: an agent can send
     /// more than is drawn in any time a person waits.
-    fn next_event(&mut self, screen: &Screen<'_, '_>, in_turn: bool) -> Result<Event> {
+    fn next_event(&mut self, screen: &Output<'_, '_>, in_turn: bool) -> Result<Event> {
         self.shows(screen);
         while in_turn && let Ok(event) = self.events.try_recv() {
             if matches!(event, Event::Interrupt) {
@@ -876,7 +876,7 @@ impl Chat<'_> {
     /// one in `slot`: that rests on it, and it is no part of the answer.
     /// What the person typed keeps its turn. Whether that agent is still
     /// there: if not, that nothing was sent has been said.
-    fn hear_out(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+    fn hear_out(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<bool> {
         while let Ok(event) = self.events.try_recv() {
             self.deferred.push_back(event);
         }
@@ -894,7 +894,7 @@ impl Chat<'_> {
     /// they said of their sessions, the rest left in its turn too: a line can
     /// name what they told of, and may move the chat away from one that has
     /// stopped since.
-    fn hear_deferred(&mut self, screen: &mut Screen<'_, '_>, all: bool) -> Result<()> {
+    fn hear_deferred(&mut self, screen: &mut Output<'_, '_>, all: bool) -> Result<()> {
         for event in std::mem::take(&mut self.deferred) {
             match event {
                 Event::Agent(slot, sent)
@@ -910,7 +910,7 @@ impl Chat<'_> {
 
     /// Does what a line asks between turns: an answer, a command, a move to
     /// what it names, or a message for the agent working now.
-    fn take(&mut self, screen: &mut Screen<'_, '_>, line: Line) -> Result<Option<Turn>> {
+    fn take(&mut self, screen: &mut Output<'_, '_>, line: Line) -> Result<Option<Turn>> {
         if quits(&line.text) {
             self.quit(screen, false)?;
             return Ok(None);
@@ -1017,7 +1017,7 @@ impl Chat<'_> {
     }
 
     /// Sends `text`, as it is, to the agent working now.
-    fn says(&mut self, screen: &mut Screen<'_, '_>, text: &str) -> Result<Option<Turn>> {
+    fn says(&mut self, screen: &mut Output<'_, '_>, text: &str) -> Result<Option<Turn>> {
         self.tell_mentions(screen, text, None)?;
         // The first message since the chat moved hands work over too.
         let hands_over = self.before.is_some();

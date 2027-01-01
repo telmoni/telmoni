@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::Chat;
 use super::names::{Target, in_a_line, is_called, named};
-use super::screen::Screen;
+use super::output::Output;
 use super::turn::Turn;
 use crate::acp::{CheckError, Offer, Protocol, RpcError, SignIn, TO_SIGN_IN};
 use crate::text::printable;
@@ -70,7 +70,7 @@ impl Chat<'_> {
     /// sent to it.
     pub(super) fn on_model(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         model: &str,
     ) -> Result<bool> {
@@ -110,7 +110,7 @@ impl Chat<'_> {
     /// what it was asked for.
     pub(super) fn answered(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         wanted: &Wanted,
         result: &Result<Value, RpcError>,
@@ -137,7 +137,7 @@ impl Chat<'_> {
 
     /// The working agent's models, numbered to pick from, then each other
     /// agent's, dimmed when it is not ready, since picking one moves there.
-    pub(super) fn list_models(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn list_models(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         let seat = self.seat(self.current)?;
         let mut lines = Vec::new();
         match &seat.models {
@@ -203,7 +203,7 @@ impl Chat<'_> {
     /// id or name. ⚠ A pick that names no model changes nothing.
     pub(super) fn pick_model(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         pick: &str,
     ) -> Result<Option<Turn>> {
         let seat = self.seat(self.current)?;
@@ -252,7 +252,7 @@ impl Chat<'_> {
     /// and says so in the chat when the working agent's model has changed.
     fn models_said(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         options: Option<&Value>,
     ) -> Result<()> {
@@ -277,7 +277,7 @@ impl Chat<'_> {
     /// `was`.
     fn model_answered(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         (picked, was): (&str, &str),
         result: &Result<Value, RpcError>,
@@ -310,7 +310,7 @@ impl Chat<'_> {
     /// its models and, where it offers them as an option, its modes.
     pub(super) fn options_said(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         options: Option<&Value>,
     ) -> Result<()> {
@@ -347,7 +347,7 @@ impl Chat<'_> {
 
     /// The working agent's modes, numbered to pick from, each with what the
     /// agent says of it.
-    pub(super) fn list_modes(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn list_modes(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         let seat = self.seat(self.current)?;
         let Some(Modes { offer, .. }) = &seat.modes else {
             return screen.listed(&[(format!("{} offers no choice of mode.", seat.title), false)]);
@@ -374,7 +374,7 @@ impl Chat<'_> {
     /// one it is in, its number in the list, its id, or its id or name as a line
     /// gives one. ⚠ A pick that names
     /// no one mode changes nothing.
-    pub(super) fn pick_mode(&mut self, screen: &mut Screen<'_, '_>, pick: &str) -> Result<()> {
+    pub(super) fn pick_mode(&mut self, screen: &mut Output<'_, '_>, pick: &str) -> Result<()> {
         let seat = self.seat(self.current)?;
         let (slot, title) = (seat.slot, seat.title.clone());
         if self.reviews(&seat.id) {
@@ -456,7 +456,7 @@ impl Chat<'_> {
     /// Selects an exact ACP mode id. Only an offered id can be selected.
     pub(super) fn set_mode(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         mode: &str,
         review: bool,
@@ -489,7 +489,7 @@ impl Chat<'_> {
     /// by itself, as much as one it was asked for.
     pub(super) fn mode_said(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         mode: Option<&str>,
     ) -> Result<()> {
@@ -511,7 +511,7 @@ impl Chat<'_> {
     }
 
     /// Says the mode of the agent in `slot`, when it is the one working now.
-    fn mode_noted(&self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<()> {
+    fn mode_noted(&self, screen: &mut Output<'_, '_>, slot: usize) -> Result<()> {
         if slot == self.current
             && let Some(Modes { offer, .. }) = &self.seat(slot)?.modes
         {
@@ -527,7 +527,7 @@ impl Chat<'_> {
     /// `was`.
     fn mode_answered(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         (picked, was): (&str, &str),
         review: bool,

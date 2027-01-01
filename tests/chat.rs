@@ -9,8 +9,8 @@
 mod support;
 
 // What each looks at of a chat is a file of its own, with what is here.
-#[path = "chat/beside.rs"]
-mod beside;
+#[path = "chat/background.rs"]
+mod background;
 #[path = "chat/choices.rs"]
 mod choices;
 #[path = "chat/danger.rs"]

@@ -12,9 +12,9 @@ use super::Chat;
 use super::changes::{ANYONE, Names, OUTSIDE, most, named, shown, some, unread};
 use super::files::{Files, Renamed, Step, inside, places, read_paths, saved};
 use super::folder::{BACK, hold};
+use super::output::Output;
 use super::questions::Asked;
 use super::record::{before_deletion, millis, with};
-use super::screen::Screen;
 use crate::acp::text;
 use crate::snapshots::restore::{Back, Way, goes_with, nowhere, part, stands, tidy};
 use crate::snapshots::{Change, Held, Store};
@@ -523,13 +523,13 @@ impl Chat<'_> {
     /// Shows the files that would be put back as they were before the last
     /// turn some can be put back of, and asks whether to: those its agent
     /// reported it changed, and with `all` the others that changed in it.
-    pub(super) fn undo(&mut self, screen: &mut Screen<'_, '_>, all: bool) -> Result<()> {
+    pub(super) fn undo(&mut self, screen: &mut Output<'_, '_>, all: bool) -> Result<()> {
         self.put_back_offered(screen, false, all)
     }
 
     /// Shows the files the last putting back would be taken back in, and
     /// asks whether to.
-    pub(super) fn redo(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn redo(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         self.put_back_offered(screen, true, false)
     }
 
@@ -537,7 +537,7 @@ impl Chat<'_> {
     /// left to do of would do, with what it leaves alone and why, and asks.
     fn put_back_offered(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         redo: bool,
         all: bool,
     ) -> Result<()> {
@@ -619,7 +619,7 @@ impl Chat<'_> {
     /// yes to it.
     fn offer(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         lines: &[(String, bool)],
         plan: Plan,
     ) -> Result<()> {
@@ -641,7 +641,7 @@ impl Chat<'_> {
     /// are still as they were shown. ⚠ What is about to be done is on the
     /// disk before any file changes, so that a chat cut short in the middle
     /// says so when it is reopened.
-    pub(super) fn put_back(&mut self, screen: &mut Screen<'_, '_>, plan: Plan) -> Result<()> {
+    pub(super) fn put_back(&mut self, screen: &mut Output<'_, '_>, plan: Plan) -> Result<()> {
         if !self.alone(screen, None, &BACK)? || !self.holds(screen, None, &BACK)? {
             return Ok(());
         }
@@ -714,7 +714,7 @@ impl Chat<'_> {
     /// `left`, each with why, the files now as the snapshot `now` has them.
     fn restored(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         cut: &Cut,
         left: &[(PathBuf, String)],
         now: Option<&str>,
@@ -811,7 +811,7 @@ impl Chat<'_> {
     /// Finishes with a putting back that the chat was cut short in the
     /// middle of: tidies up what that left, and tells and records what it
     /// had done, or that nothing says so.
-    pub(super) fn recover(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn recover(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         let Some(tidied) = self.files.tidied() else {
             return Ok(());
         };

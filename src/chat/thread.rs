@@ -13,8 +13,8 @@ use super::notes::{
     About, Asks, Deed, Found, Kept, Note, Said, Standing, both_ends, explained, marked, message,
     sourced,
 };
+use super::output::{Output, lines, plain};
 use super::record::{Entry, Record, Told};
-use super::screen::{Screen, lines, plain};
 use crate::text::{cut_to, printable};
 
 /// The most messages listed at once, and how much of each.
@@ -218,7 +218,7 @@ fn listing<T: std::fmt::Display>(all: &[T]) -> String {
 impl Chat<'_> {
     /// Shows the chat's last messages by their numbers, all of them, or the
     /// one that `rest` gives the number of.
-    pub(super) fn thread(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+    pub(super) fn thread(&mut self, screen: &mut Output<'_, '_>, rest: &str) -> Result<()> {
         self.keeps_all_late(screen)?;
         let all = &self.record.entries;
         if let Some(number) = message(rest) {
@@ -285,7 +285,7 @@ impl Chat<'_> {
         screen.listed(&rows)
     }
 
-    fn no_message(&self, screen: &mut Screen<'_, '_>, number: usize) -> Result<()> {
+    fn no_message(&self, screen: &mut Output<'_, '_>, number: usize) -> Result<()> {
         screen.aside(&format!(
             "(no message #{number} here: /thread lists them; nothing was changed)"
         ))
@@ -332,7 +332,7 @@ impl Chat<'_> {
     }
 
     /// Does what `/note` with `rest` asks for.
-    pub(super) fn note(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+    pub(super) fn note(&mut self, screen: &mut Output<'_, '_>, rest: &str) -> Result<()> {
         self.keeps_all_late(screen)?;
         match Asks::read(rest) {
             Asks::List => self.list_notes(screen, false),
@@ -363,7 +363,7 @@ impl Chat<'_> {
     /// The note `id`, where it still stands: else why nothing is done is said.
     /// ⚠ With what stands there now, where what took its place was corrected in
     /// turn: named alone, that one would read as the note to correct.
-    fn standing_note(&self, screen: &mut Screen<'_, '_>, id: usize) -> Result<Option<&Note>> {
+    fn standing_note(&self, screen: &mut Output<'_, '_>, id: usize) -> Result<Option<&Note>> {
         let notes = &self.record.notes;
         let why = match notes.get(id) {
             Some(note) if note.stands() => return Ok(Some(note)),
@@ -389,7 +389,7 @@ impl Chat<'_> {
     /// that may have come from a message kept from one of them.
     fn keep(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         about: About,
         text: &str,
         from: Option<usize>,
@@ -504,7 +504,7 @@ impl Chat<'_> {
     /// or by the one in which an agent said it was.
     fn mark(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         id: usize,
         deed: Deed,
         by: Option<usize>,
@@ -569,7 +569,7 @@ impl Chat<'_> {
     /// what it changes in the notes under `key`.
     pub(super) fn tell_all(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         line: String,
         key: &str,
         change: Value,
@@ -621,7 +621,7 @@ impl Chat<'_> {
     }
 
     /// [`Self::keeps_late`] for every agent, before anything is sent to one.
-    pub(super) fn keeps_all_late(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn keeps_all_late(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         let slots: Vec<usize> = self.seats.iter().map(|seat| seat.slot).collect();
         let mut any = false;
         for slot in slots {
@@ -632,7 +632,7 @@ impl Chat<'_> {
 
     /// Has what the person was just told is kept outlast the computer: said
     /// where it cannot.
-    fn lasts(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    fn lasts(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         match self.record.synced() {
             Ok(()) => Ok(()),
             Err(why) => screen.aside(&format!(
@@ -654,7 +654,7 @@ impl Chat<'_> {
 
     /// Says what the chat keeps of the message that was just recorded, and
     /// what it does not, though that says so.
-    pub(super) fn tell_kept(&self, screen: &mut Screen<'_, '_>, found: &Found) -> Result<()> {
+    pub(super) fn tell_kept(&self, screen: &mut Output<'_, '_>, found: &Found) -> Result<()> {
         let mut said = Vec::new();
         if !found.kept.is_empty() {
             let kept = found.kept.iter();
@@ -705,7 +705,7 @@ impl Chat<'_> {
     }
 
     /// Lists what the chat keeps: what stands, then what no longer does.
-    fn list_notes(&self, screen: &mut Screen<'_, '_>, all: bool) -> Result<()> {
+    fn list_notes(&self, screen: &mut Output<'_, '_>, all: bool) -> Result<()> {
         let notes = &self.record.notes;
         if notes.all().is_empty() {
             return screen.aside(
@@ -785,7 +785,7 @@ impl Chat<'_> {
     }
 
     /// Pins what `rest` says: a message by its number, else that itself.
-    pub(super) fn pin(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+    pub(super) fn pin(&mut self, screen: &mut Output<'_, '_>, rest: &str) -> Result<()> {
         if rest.is_empty() {
             return screen.aside(
                 "(/pin <number> has every agent told that message whole, and /pin TEXT an \
@@ -819,7 +819,7 @@ impl Chat<'_> {
 
     /// Takes off the pin that `rest` names: by its message's number, or by its
     /// own among the notes.
-    pub(super) fn unpin(&mut self, screen: &mut Screen<'_, '_>, rest: &str) -> Result<()> {
+    pub(super) fn unpin(&mut self, screen: &mut Output<'_, '_>, rest: &str) -> Result<()> {
         let Some(number) = message(rest) else {
             return screen.aside(
                 "(/unpin <number> takes off the pin of that message, or the pinned instruction \
@@ -869,7 +869,7 @@ impl Chat<'_> {
     /// have them again.
     pub(super) fn exclude(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         rest: &str,
         out: bool,
     ) -> Result<()> {

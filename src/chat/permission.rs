@@ -8,8 +8,8 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::changes::quoted;
+use super::output::Output;
 use super::questions::{Line, permits};
-use super::screen::Screen;
 use super::turn::Turn;
 use super::{Chat, Event};
 use crate::acp::event::{
@@ -230,7 +230,7 @@ impl Chat<'_> {
     /// for in its own turn is put to the person.
     pub(super) fn asks(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: Option<&mut Turn>,
         slot: usize,
         id: Value,
@@ -296,7 +296,7 @@ impl Chat<'_> {
 
     pub(super) fn answer_by_id(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Turn,
         answer: Answer,
     ) -> Result<()> {
@@ -316,7 +316,7 @@ impl Chat<'_> {
     /// shows the first, and then the next that waits.
     pub(super) fn choose(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Turn,
         at: usize,
         line: &str,
@@ -351,7 +351,7 @@ impl Chat<'_> {
     /// ended, or the input has.
     pub(super) fn refuse_all(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Turn,
     ) -> Result<()> {
         for ask in std::mem::take(&mut turn.asks) {
@@ -409,7 +409,7 @@ impl Chat<'_> {
     /// had been asked.
     pub(super) fn taken_back(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: Option<&mut Turn>,
         slot: usize,
         id: &Value,
@@ -437,7 +437,7 @@ impl Chat<'_> {
     /// shown. ⚠ One at a time, so a line answers the request it was typed under.
     pub(super) fn show_ask(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: Option<&mut Turn>,
     ) -> Result<()> {
         let Some(turn) = turn else {
@@ -469,7 +469,7 @@ impl Chat<'_> {
     /// written by nobody who had seen what is asked: it is no answer, and no
     /// message either, since the agent could take it for a yes to something
     /// else.
-    fn ahead(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    fn ahead(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         self.gather();
         let ahead = |line: &mut Line| line.at.is_none() && permits(&line.text);
         let Some(line) = self.held.pop_front_if(ahead) else {

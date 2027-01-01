@@ -37,7 +37,7 @@ The CLI also manages sign-in, workspaces and API keys through the separate `telm
 - Every agent, including one backed by an API key, joins through ACP. Keep provider names, discovery, installation and billing out of `src/chat`.
 - ACP v1 is the default. In auto mode, set `TELMONI_ACP_V2=1` to offer preview v2. Any nonempty value except `0` works. `telmoni agent protocol <id> v1` or `v2` pins that agent regardless of the environment. Use `auto` to remove the pin.
 - Keep version-specific behavior in `src/acp/v1` and `src/acp/v2`. Both listing and chat negotiate each connection in `src/acp/shared/version.rs`. Chat uses shared events, `Session` and `Protocol` without comparing versions.
-- Support only these optional extensions. Under `src/acp/shared`, `event.rs` reads `_claude/rateLimit`, `told.rs` reads `token_usage`, and `call.rs` reads `terminal_output_delta` and `terminal_output` under `_meta`. Legacy v1 final `usage` is read in `src/chat/turn.rs`.
+- Support only these optional extensions. Under `src/acp/shared`, `event.rs` reads `_claude/rateLimit`, `updates.rs` reads `token_usage`, and `call.rs` reads `terminal_output_delta` and `terminal_output` under `_meta`. Legacy v1 final `usage` is read in `src/chat/turn.rs`.
 
 ## Chat and hand-offs
 

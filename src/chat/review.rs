@@ -9,8 +9,8 @@ use super::folder::MESSAGE;
 use super::handoff::NOT_SENT;
 use super::mentions::led;
 use super::names::{Target, as_name};
+use super::output::Output;
 use super::questions::Asked;
-use super::screen::Screen;
 use super::seats::Seat;
 use super::turn::Turn;
 use crate::acp::text;
@@ -60,7 +60,7 @@ impl Chat<'_> {
 
     pub(super) fn unavailable(
         &self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         id: &str,
         title: &str,
     ) -> Result<()> {
@@ -70,7 +70,7 @@ impl Chat<'_> {
 
     /// Ask only for the exact id. A display name or a number from /mode could
     /// refer to another mode in this session.
-    fn require_mode(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+    fn require_mode(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<bool> {
         let seat = self.seat(slot)?;
         let Some(mode) = self.review_mode(&seat.id).map(str::to_owned) else {
             self.unavailable(screen, &seat.id, &seat.title)?;
@@ -99,7 +99,7 @@ impl Chat<'_> {
         Ok(false)
     }
 
-    pub(super) fn may_be_sent(&mut self, screen: &mut Screen<'_, '_>, slot: usize) -> Result<bool> {
+    pub(super) fn may_be_sent(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<bool> {
         if self.review_ready(self.seat(slot)?) {
             return Ok(true);
         }
@@ -130,7 +130,7 @@ impl Chat<'_> {
     /// A session can report a different mode in an update or a late reply.
     pub(super) fn check_review(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: Option<&mut Turn>,
     ) -> Result<()> {
         if let Some(turn) = turn
@@ -146,7 +146,7 @@ impl Chat<'_> {
     /// Does what `/reviewer` with `rest` asks.
     pub(super) fn review(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         rest: &str,
     ) -> Result<Option<Turn>> {
         let (word, behind) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -191,7 +191,7 @@ impl Chat<'_> {
     /// Offer the provider's mode on an ordinary interactive review request.
     pub(super) fn go_to(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         target: Target,
         message: &str,
         typed: bool,
@@ -225,7 +225,7 @@ impl Chat<'_> {
     /// Send the ordinary message or require review mode, as the person chose.
     pub(super) fn go_review(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         target: &Target,
         (message, again): (&str, Option<usize>),
         review: bool,
@@ -237,7 +237,7 @@ impl Chat<'_> {
     }
 
     /// Record the requirement only after the provider confirms the mode.
-    fn begins_review(&mut self, screen: &mut Screen<'_, '_>, target: &Target) -> Result<bool> {
+    fn begins_review(&mut self, screen: &mut Output<'_, '_>, target: &Target) -> Result<bool> {
         let (id, name) = (&target.id, &target.name);
         if self.reviews(id) {
             return Ok(true);
@@ -289,7 +289,7 @@ impl Chat<'_> {
     /// was not so before.
     pub(super) fn tells_unwatched(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         id: &str,
         anew: bool,
     ) -> Result<()> {
@@ -308,7 +308,7 @@ impl Chat<'_> {
     }
 
     /// Never raise permissions as a side effect of ending a review.
-    fn review_off(&mut self, screen: &mut Screen<'_, '_>, name: &str) -> Result<()> {
+    fn review_off(&mut self, screen: &mut Output<'_, '_>, name: &str) -> Result<()> {
         let id = if name.is_empty() {
             let here = self.seat(self.current)?.id.clone();
             let mut all = self.record.reviewers.iter();
@@ -346,7 +346,7 @@ impl Chat<'_> {
         screen.aside(&format!("({name} no longer needs review mode. Its provider mode stays unchanged. Use /mode to choose another.)"))
     }
 
-    fn tell_reviewers(&self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    fn tell_reviewers(&self, screen: &mut Output<'_, '_>) -> Result<()> {
         let all: Vec<_> = self
             .record
             .reviewers

@@ -7,7 +7,7 @@ use anyhow::Result;
 
 use super::handoff::{Delivery, Recipient};
 use super::names::{Command, Target, addressed, command, quits, stops};
-use super::screen::Screen;
+use super::output::Output;
 use super::turn::Turn;
 use super::undo::Plan;
 use super::{Chat, Event, changes};
@@ -150,7 +150,7 @@ impl Chat<'_> {
     /// is one, or a word to leave; else it waits until nothing is going.
     pub(super) fn typed(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Option<Turn>,
         line: Line,
     ) -> Result<()> {
@@ -240,7 +240,7 @@ impl Chat<'_> {
     /// Whether `line` was typed for where the chat then did not move. ⚠ It
     /// never goes to the agent that stayed unless the person says so: at a
     /// terminal they are asked, and what a pipe sends is dropped.
-    pub(super) fn strayed(&mut self, screen: &mut Screen<'_, '_>, line: &Line) -> Result<bool> {
+    pub(super) fn strayed(&mut self, screen: &mut Output<'_, '_>, line: &Line) -> Result<bool> {
         let Some(astray) = self.astray.take() else {
             return Ok(false);
         };
@@ -284,7 +284,7 @@ impl Chat<'_> {
     }
 
     /// Asks whether the agent working now is to have `lines`, in the mode it is in.
-    fn ask_here(&mut self, screen: &mut Screen<'_, '_>, lines: Vec<String>) -> Result<()> {
+    fn ask_here(&mut self, screen: &mut Output<'_, '_>, lines: Vec<String>) -> Result<()> {
         let here = self.here();
         let question = format!("? Send it to {here}? yes sends it; no drops it");
         let here = (here, self.mode_here());
@@ -294,7 +294,7 @@ impl Chat<'_> {
     /// Shows `question`, a yes or no to `asked`, and waits for the answer.
     pub(super) fn ask(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         question: &str,
         asked: Asked,
     ) -> Result<()> {
@@ -315,7 +315,7 @@ impl Chat<'_> {
     /// said, however long ago that was, and goes to no agent.
     pub(super) fn answers_gone(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         line: &Line,
     ) -> Result<bool> {
         let since = |shown: &mut Instant| line.at.is_none_or(|at| at >= *shown);
@@ -340,7 +340,7 @@ impl Chat<'_> {
     /// to no agent, which could take it for a yes to something of its own.
     pub(super) fn answers_nothing(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         line: &Line,
     ) -> Result<bool> {
         let Some(since) = self.unasked.take() else {
@@ -360,7 +360,7 @@ impl Chat<'_> {
     /// The person's answer to what was shown for a yes.
     pub(super) fn decide(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         pending: Pending,
         line: Line,
     ) -> Result<Option<Turn>> {
@@ -422,7 +422,7 @@ impl Chat<'_> {
     /// Ends the chat as `/quit` asks: once nothing is going, which a person
     /// at a terminal is asked whether to wait for or to stop. What was typed
     /// and not yet sent, or shown for a yes, is dropped, and said.
-    pub(super) fn quit(&mut self, screen: &mut Screen<'_, '_>, in_turn: bool) -> Result<()> {
+    pub(super) fn quit(&mut self, screen: &mut Output<'_, '_>, in_turn: bool) -> Result<()> {
         self.unsend(screen)?;
         // Nobody is left to answer once the input has closed.
         if !in_turn || self.input_closed {
@@ -439,7 +439,7 @@ impl Chat<'_> {
 
     /// Drops what was shown for a yes, and what was typed and not yet sent,
     /// and says so.
-    pub(super) fn unsend(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn unsend(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         self.gather();
         let mut unsent = self.held.len() + usize::from(self.bound.take().is_some());
         self.held.clear();
@@ -472,7 +472,7 @@ impl Chat<'_> {
     /// The chat ends after either.
     fn leave(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: Option<&mut Turn>,
         line: &Line,
         shown: Instant,

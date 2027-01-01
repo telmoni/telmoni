@@ -15,7 +15,7 @@ cargo xtask check                         # everything, before you send a change
 | The interactive screen | `src/tui.rs` and `src/tui/` |
 | Which commands count as destructive | `src/danger.rs`, and `src/danger/shell.rs` for how a command line is read |
 | What happens in a chat: turns, hand-offs, reviews, undo | `src/chat.rs` and `src/chat/` |
-| The line-by-line chat | `src/chat/screen.rs` |
+| The line-by-line chat | `src/chat/output.rs` |
 | How Telmoni talks to agents (ACP) | `src/acp/`, with each protocol version in `v1` and `v2` |
 | Finding and installing agents | `src/agents.rs` and `src/agents/` |
 | Snapshots of files | `src/snapshots.rs` and `src/snapshots/` |
@@ -34,7 +34,7 @@ On the screen:
 | Messages, tool calls and scrolling | `transcript.rs` |
 | The message box | `input.rs` |
 | Approvals and other questions | `question.rs` |
-| The header, the agents and the bottom row | `who.rs` |
+| The header, the agents and the bottom row | `bars.rs` |
 | Colours and rows | `look.rs` |
 | Which keys a terminal sends | `keys.rs` |
 | Drawing, resizing and restoring the terminal | `terminal.rs` |

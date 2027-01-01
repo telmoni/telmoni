@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use super::files::{Files, read_path, read_paths};
 use super::handoff::Change;
 use super::notes::{Found, Note, Notes};
+use super::output::Output;
 use super::review::heeds;
-use super::screen::Screen;
 use super::seats::how_begun;
 use super::sessions::{Began, Sessions};
 use super::thread::Hidden;
@@ -540,7 +540,7 @@ impl Chat<'_> {
 
     /// Draws the end of a reopened chat, from its record, and whether its agent,
     /// whose session `began` so, has seen that.
-    pub(super) fn redraw(&self, screen: &mut Screen<'_, '_>, began: &Began) -> Result<()> {
+    pub(super) fn redraw(&self, screen: &mut Output<'_, '_>, began: &Began) -> Result<()> {
         let all = &self.record.entries;
         if all.is_empty() {
             return Ok(());

@@ -8,8 +8,8 @@ use anyhow::Result;
 use super::Chat;
 use super::files::inside;
 use super::names::{Target, addressed};
+use super::output::Output;
 use super::questions::{Asked, Line};
-use super::screen::Screen;
 use crate::text::printable;
 
 /// What may stand right before an `@` that names something. ⚠ Behind anything
@@ -81,7 +81,7 @@ impl Chat<'_> {
     /// it was for.
     pub(super) fn led<'l>(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         line: &'l Line,
     ) -> Result<Led<'l>> {
         let Some((name, message)) = led(&line.text) else {
@@ -119,7 +119,7 @@ impl Chat<'_> {
     /// which is said: a message goes to one at a time.
     pub(super) fn one_alone<'l>(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         mut target: Target,
         said: &str,
         mut message: &'l str,
@@ -181,7 +181,7 @@ impl Chat<'_> {
     /// Asks whether `line`, which begins with a `name` that is nobody's here,
     /// is a message for the agent working now all the same. ⚠ What a pipe
     /// sends goes nowhere, as where it names an agent there is none of.
-    fn ask_as_it_is(&mut self, screen: &mut Screen<'_, '_>, name: &str, line: &Line) -> Result<()> {
+    fn ask_as_it_is(&mut self, screen: &mut Output<'_, '_>, name: &str, line: &Line) -> Result<()> {
         let name = printable(name);
         if line.at.is_none() {
             screen.aside(&format!(
@@ -205,7 +205,7 @@ impl Chat<'_> {
     /// looks like a file is only text.
     pub(super) fn tell_mentions(
         &self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         message: &str,
         to: Option<(&Target, &[&str])>,
     ) -> Result<()> {

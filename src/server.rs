@@ -3,5 +3,5 @@
 
 pub mod api;
 pub mod browser;
+pub mod credentials;
 pub mod origin;
-pub mod store;

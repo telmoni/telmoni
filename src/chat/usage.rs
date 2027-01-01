@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use super::Chat;
 use super::changes::some;
-use super::screen::Screen;
+use super::output::Output;
 use super::sessions::Filled;
 use crate::acp::event::{Context, Limit, Tokens};
 use crate::text::printable;
@@ -259,7 +259,7 @@ impl Chat<'_> {
     /// seconds since 1970. ⚠ Only what an agent said is counted: a turn
     /// that said nothing is named as not counted, never guessed at, and a
     /// chat reopened says its count begins there.
-    pub(super) fn usage(&self, screen: &mut Screen<'_, '_>, now: u64) -> Result<()> {
+    pub(super) fn usage(&self, screen: &mut Output<'_, '_>, now: u64) -> Result<()> {
         // One number of its context says nothing by itself.
         let tells = |used: &&Use| !used.is_bare() || used.left().is_some();
         let told: Vec<&Use> = self.used.iter().filter(tells).collect();

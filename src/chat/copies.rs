@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 
 use super::Chat;
-use super::screen::Screen;
+use super::output::Output;
 use crate::text::printable;
 
 /// What ends the name of a copy.
@@ -152,7 +152,7 @@ impl Chat<'_> {
 
     /// [`Self::share`] before anything is sent to the agent `id`. Whether that can
     /// go; it is said where not.
-    pub(super) fn may_read(&mut self, screen: &mut Screen<'_, '_>, id: &str) -> Result<bool> {
+    pub(super) fn may_read(&mut self, screen: &mut Output<'_, '_>, id: &str) -> Result<bool> {
         let Err(why) = self.share(id) else {
             return Ok(true);
         };
@@ -167,7 +167,7 @@ impl Chat<'_> {
     /// Writes anew each copy there is, as what they may hold has changed. ⚠ One
     /// that can be neither written nor deleted still holds what is now kept
     /// from its agent, which the person has to know.
-    pub(super) fn shared_again(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn shared_again(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         let seated = self.seats.iter().map(|seat| seat.id.clone());
         let added = self.place.agents.iter().map(|(id, _)| id.clone());
         let first = [self.place.first.to_owned()];
@@ -194,7 +194,7 @@ impl Chat<'_> {
     /// Brings every copy there is in line with what its agent may read. Agents
     /// that cannot be started here get no new text: the copy of one that has
     /// what is kept from it, or is yet to be told something, is deleted.
-    pub(super) fn copies_anew(&mut self, screen: &mut Screen<'_, '_>) -> Result<()> {
+    pub(super) fn copies_anew(&mut self, screen: &mut Output<'_, '_>) -> Result<()> {
         let Some(dir) = self.place.shared.clone() else {
             return Ok(());
         };

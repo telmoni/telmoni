@@ -17,11 +17,11 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use super::copies::{plain, write};
+use super::output::Output;
 use super::questions::Leaving;
 use super::record::now;
-use super::screen::Screen;
 use super::seats::Seat;
-use super::shared::{plain, write};
 use super::usage::ago;
 use super::{Chat, Event, INPUT_LOST};
 use crate::keeper::runs;
@@ -415,7 +415,7 @@ impl Chat<'_> {
     /// not wait, which is said as `wait` has it.
     pub(super) fn holds(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: Option<usize>,
         wait: &Wait,
     ) -> Result<bool> {
@@ -479,7 +479,7 @@ impl Chat<'_> {
     /// wait on, which is said as `wait` has it.
     pub(super) fn waits(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         long: Duration,
         Wait(_, not): &Wait,
     ) -> Result<bool> {
@@ -511,7 +511,7 @@ impl Chat<'_> {
     /// runs can still write, so nobody works here before it has ended.
     fn outlives(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         left: Vec<Word>,
         wait: &Wait,
     ) -> Result<bool> {

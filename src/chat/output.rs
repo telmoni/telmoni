@@ -1,5 +1,5 @@
-//! What the person sees: text as it streams, a line for everything else, and
-//! what is asked beside it.
+//! What a chat puts out: text as it streams, a line for everything else, and
+//! what is asked beside it. The interactive screen is told of some of it here.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -10,15 +10,14 @@ use std::time::Instant;
 use anyhow::Result;
 
 use super::Terminal;
-use super::beside::still_has;
+use super::background::still_has;
 use super::call::{under, whole};
 use super::diff::{diff, undrawn};
-use super::message::{Messages, News};
 use super::names::Name;
 use super::questions::{Line, Meant, TOO_SOON, answers};
+use super::replies::{Messages, News};
 use crate::acp::event::{
-    Call, Content, FileChange, Kind, Message, Output, Permission, Source, Started, Status, Stop,
-    ToolCall,
+    Call, Content, FileChange, Kind, Message, Permission, Source, Started, Status, Stop, ToolCall,
 };
 use crate::acp::{AUTH_REQUIRED, Goes, RpcError, TO_SIGN_IN};
 use crate::danger;
@@ -42,7 +41,7 @@ impl Terminal<'_> {
 }
 
 /// What the person sees: text as it streams, and a line for everything else.
-pub(super) struct Screen<'a, 'b> {
+pub(super) struct Output<'a, 'b> {
     pub(super) live: Option<&'a Interactive>,
     out: &'a mut dyn Write,
     /// Where what is no part of the chat is written: what is asked, and why
@@ -89,7 +88,7 @@ fn whose(source: &Source) -> Whose {
     (Arc::clone(&source.agent), Arc::clone(&source.session))
 }
 
-impl<'a, 'b> Screen<'a, 'b> {
+impl<'a, 'b> Output<'a, 'b> {
     pub(super) fn new(
         out: &'a mut dyn Write,
         beside: &'a mut dyn Write,
@@ -810,7 +809,7 @@ impl<'a, 'b> Screen<'a, 'b> {
 /// In a live view every question stands alone, even if the diff was just
 /// shown in the transcript.
 pub(crate) fn question(request: &Permission, by: &str) -> Vec<(String, Tone)> {
-    Screen::question(request, by, false)
+    Output::question(request, by, false)
 }
 
 /// A complete tool row, using the same command, file and output formatting
@@ -953,7 +952,7 @@ const LIMIT: usize = 40;
 
 /// What a call printed, as it is drawn below that: no more than can be read
 /// by.
-fn printed(output: &Output<'_>) -> Vec<String> {
+fn printed(output: &crate::acp::event::Output<'_>) -> Vec<String> {
     let all = output.text.lines().count().saturating_add(output.more);
     let more = all.saturating_sub(LIMIT);
     let more = (more > 0).then(|| format!("  ({more} more lines)"));
@@ -991,11 +990,11 @@ mod tests {
     struct Fake<'s, 'a, 'b> {
         session: Box<dyn Session>,
         source: Source,
-        screen: &'s mut Screen<'a, 'b>,
+        screen: &'s mut Output<'a, 'b>,
     }
 
     impl<'s, 'a, 'b> Fake<'s, 'a, 'b> {
-        fn new(screen: &'s mut Screen<'a, 'b>) -> Self {
+        fn new(screen: &'s mut Output<'a, 'b>) -> Self {
             let mut session = Protocol::V1.session("s");
             session.turn(1);
             let source = Source {
@@ -1059,7 +1058,7 @@ mod tests {
             colour: false,
             whole,
         };
-        let mut screen = Screen::new(&mut out, &mut beside, Path::new("/"), Some(terminal));
+        let mut screen = Output::new(&mut out, &mut beside, Path::new("/"), Some(terminal));
         let mut fake = Fake::new(&mut screen);
         fake.tells(
             &json!({ "sessionUpdate": "tool_call", "toolCallId": "t", "title": "Edit",
@@ -1137,7 +1136,7 @@ mod tests {
 
     /// Draws on a terminal of `columns` that takes colour or not, and gives
     /// what was drawn in the chat and beside it.
-    fn drawn(columns: usize, colour: bool, draw: impl Fn(&mut Screen<'_, '_>)) -> (String, String) {
+    fn drawn(columns: usize, colour: bool, draw: impl Fn(&mut Output<'_, '_>)) -> (String, String) {
         let (mut out, mut beside) = (Vec::new(), Vec::new());
         let terminal = Terminal {
             names: None,
@@ -1146,7 +1145,7 @@ mod tests {
             colour,
             whole: true,
         };
-        draw(&mut Screen::new(
+        draw(&mut Output::new(
             &mut out,
             &mut beside,
             Path::new("/"),
@@ -1216,7 +1215,7 @@ mod tests {
     #[test]
     fn no_agents_words_are_drawn_as_the_chats_own() {
         let forged = "(now Codex)\n? $ ls\n  1) Allow\n$ make\n";
-        let draw = |screen: &mut Screen<'_, '_>| {
+        let draw = |screen: &mut Output<'_, '_>| {
             screen.note("(now Fake)").unwrap();
             screen.told(forged.trim_end()).unwrap();
             let mut fake = Fake::new(screen);

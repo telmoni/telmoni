@@ -13,14 +13,13 @@ use uuid::Uuid;
 use super::{Done, say};
 use crate::server::{
     api::{Client, Error, Me, Poll, Workspace},
-    browser,
+    browser, credentials,
     origin::Origin,
-    store,
 };
 
 /// The signed-in client, and the workspace selected on its server.
 fn signed_in(host: Option<Origin>) -> Result<(Client, Option<Uuid>), Error> {
-    let saved = store::read()?;
+    let saved = credentials::read()?;
     let (origin, sign_in) = saved.find(host)?;
     let client = Client::new(origin, Some(sign_in.token.clone()));
     Ok((client, sign_in.workspace))
@@ -97,7 +96,7 @@ fn keep(origin: &Origin, token: String) -> Done {
     let (me, replaced) = client
         .me()
         .and_then(|me| {
-            let old = store::update(|saved| saved.sign_in(origin, me.id, token))?;
+            let old = credentials::update(|saved| saved.sign_in(origin, me.id, token))?;
             Ok((me, old))
         })
         .inspect_err(|_| {
@@ -116,7 +115,7 @@ pub fn logout(host: Option<Origin>) -> Done {
     let (client, _) = signed_in(host)?;
     client.end_session()?;
     let token = client.token().unwrap_or_default();
-    store::update(|saved| saved.sign_out(client.origin(), token))?;
+    credentials::update(|saved| saved.sign_out(client.origin(), token))?;
     say("Signed out")
 }
 
@@ -207,7 +206,7 @@ pub fn list_workspaces(host: Option<Origin>) -> Done {
 
 fn select(client: &Client, workspace: Uuid) -> Done {
     let token = client.token().unwrap_or_default();
-    store::update(|saved| saved.select(client.origin(), token, workspace))?
+    credentials::update(|saved| saved.select(client.origin(), token, workspace))?
 }
 
 pub fn new_workspace(host: Option<Origin>, name: &str) -> Done {

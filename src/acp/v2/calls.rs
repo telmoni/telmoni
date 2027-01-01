@@ -12,7 +12,7 @@ use crate::acp::shared::call::{How, Part, Printed, Said, names_a_kind};
 use crate::acp::shared::event::{AgentEvent, Call, Kind, Ongoing, Permission, Status};
 use crate::acp::shared::message::each;
 use crate::acp::shared::session::{Asked, Goes};
-use crate::acp::shared::told::{Happened, Told};
+use crate::acp::shared::updates::{Happened, Told};
 use crate::acp::text;
 
 /// What one session has told of.

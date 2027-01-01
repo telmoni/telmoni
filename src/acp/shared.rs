@@ -9,5 +9,5 @@ pub(super) mod message;
 pub(super) mod offer;
 pub(super) mod process;
 pub(super) mod session;
-pub(super) mod told;
+pub(super) mod updates;
 pub(super) mod version;

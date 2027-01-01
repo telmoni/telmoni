@@ -8,7 +8,7 @@ mod calls;
 mod initialize;
 mod patch;
 mod session;
-mod started;
+mod subagent;
 mod turn;
 
 pub(crate) use initialize::{method_id, only_repeats, params, read};

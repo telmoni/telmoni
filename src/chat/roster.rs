@@ -4,13 +4,13 @@
 use std::collections::HashMap;
 
 use super::Chat;
-use super::screen::Screen;
+use super::output::Output;
 use crate::text::printable;
 use crate::tui::{Agent, Who};
 
 impl Chat<'_> {
     /// Has the screen show who is here, as it stands now.
-    pub(super) fn shows(&self, screen: &Screen<'_, '_>) {
+    pub(super) fn shows(&self, screen: &Output<'_, '_>) {
         if let Some(live) = screen.live {
             live.stands(self.who());
         }

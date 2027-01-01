@@ -6,9 +6,9 @@ use anyhow::Result;
 use super::Chat;
 use super::handoff::NOT_SENT;
 use super::names::Target;
+use super::output::Output;
 use super::questions::{Asked, Line, Pending, yes_or_no};
 use super::record::{Entry, now};
-use super::screen::Screen;
 use super::turn::Turn;
 use crate::acp::RpcError;
 use crate::acp::event::Stop;
@@ -89,7 +89,7 @@ impl Chat<'_> {
     /// that reviews is for a review, whoever goes on with it.
     pub(super) fn at_limit(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         result: &Result<Stop, RpcError>,
         entry: usize,
@@ -183,7 +183,7 @@ impl Chat<'_> {
     /// Takes `line` as the answer to which agent goes on with a message.
     pub(super) fn goes_on_with(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         pending: Pending,
         line: &Line,
     ) -> Result<Option<Turn>> {

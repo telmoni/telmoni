@@ -3,7 +3,7 @@
 //! its agent answers then is drawn, kept and told to the next agent, whatever
 //! else the agent has going, and in whatever order it says so.
 
-use super::beside::told_by_now;
+use super::background::told_by_now;
 use super::notes::ends;
 use super::*;
 

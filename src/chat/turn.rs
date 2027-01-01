@@ -11,12 +11,12 @@ use serde_json::{Value, json};
 
 use super::files::{Account, Edit, all_saved, saved};
 use super::handoff::{Delivery, Stage};
-use super::message::Messages;
 use super::names::stops;
 use super::notes::Found;
+use super::output::Output;
 use super::permission::Ask;
 use super::record::{Entry, millis, now, told, with, with_through};
-use super::screen::Screen;
+use super::replies::Messages;
 use super::seats::{Seat, Standing};
 use super::usage::count;
 use super::{Chat, ENDED, Event, UPDATE};
@@ -290,7 +290,7 @@ impl Chat<'_> {
     /// now.
     pub(super) fn prompt(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         delivery: Delivery,
     ) -> Result<Option<Turn>> {
@@ -423,7 +423,7 @@ impl Chat<'_> {
     }
 
     /// Has `turn` stopped as the person asks for that, which is said.
-    pub(super) fn stops(&mut self, screen: &mut Screen<'_, '_>, turn: &mut Turn) -> Result<()> {
+    pub(super) fn stops(&mut self, screen: &mut Output<'_, '_>, turn: &mut Turn) -> Result<()> {
         self.cancel(screen, turn)?;
         screen.note("(stopping this turn; interrupt again to end the chat)")
     }
@@ -431,7 +431,7 @@ impl Chat<'_> {
     /// Tells its agent to stop `turn`, refusing what it has asked: the turn
     /// ends when the agent says it has. By the protocol its calls that are not
     /// over are given up at once.
-    pub(super) fn cancel(&mut self, screen: &mut Screen<'_, '_>, turn: &mut Turn) -> Result<()> {
+    pub(super) fn cancel(&mut self, screen: &mut Output<'_, '_>, turn: &mut Turn) -> Result<()> {
         turn.cancelling = true;
         self.gone = turn.first_asked().or(self.gone);
         let seat = self.seat_mut(turn.slot)?;
@@ -447,7 +447,7 @@ impl Chat<'_> {
     /// is still to be drawn is not waited for: there can be much of it.
     pub(super) fn cut(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         mut turn: Turn,
         why: &str,
     ) -> Result<()> {
@@ -462,7 +462,7 @@ impl Chat<'_> {
     /// the message is kept at once: it may stop before it says any more.
     pub(super) fn prompt_answer(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         mut turn: Turn,
         result: Result<Value, RpcError>,
     ) -> Result<Option<Turn>> {
@@ -497,7 +497,7 @@ impl Chat<'_> {
     /// begins on nothing more.
     pub(super) fn may_end(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Option<Turn>,
     ) -> Result<()> {
         loop {
@@ -536,7 +536,7 @@ impl Chat<'_> {
     /// word for that, the person stops this turn like any other: its agent
     /// may be about to begin, and is told. Kept for after, the word would
     /// find the turn over, and be about something else.
-    fn begins(&mut self, screen: &mut Screen<'_, '_>, turn: &mut Turn) -> Result<Waited> {
+    fn begins(&mut self, screen: &mut Output<'_, '_>, turn: &mut Turn) -> Result<Waited> {
         let silent = turn.work.as_ref().is_some_and(Work::silent) && !turn.cancelling;
         let until = Instant::now() + if silent { SILENT } else { BEGINS };
         let stops_it = |event: &Event| match event {
@@ -584,7 +584,7 @@ impl Chat<'_> {
         self.seat(turn.slot).is_ok_and(own) && (went_to_work(update) || places())
     }
 
-    fn mark_delivery(&mut self, screen: &mut Screen<'_, '_>, stage: Stage) -> Result<()> {
+    fn mark_delivery(&mut self, screen: &mut Output<'_, '_>, stage: Stage) -> Result<()> {
         if self.record.mark(stage).is_err() {
             screen
                 .aside("(the agent answered, but its response could not be saved for recovery)")?;
@@ -596,7 +596,7 @@ impl Chat<'_> {
     /// no such word.
     pub(super) fn over(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         mut turn: Turn,
         mut result: Result<Stop, RpcError>,
     ) -> Result<()> {
@@ -657,7 +657,7 @@ impl Chat<'_> {
     /// longer be drawn.
     fn close(
         &mut self,
-        screen: &mut Screen<'_, '_>,
+        screen: &mut Output<'_, '_>,
         turn: &mut Turn,
         result: &Result<Stop, RpcError>,
     ) -> Result<()> {
@@ -710,7 +710,7 @@ impl Chat<'_> {
 
     /// Hears what the agent of `turn` says just behind the answer that ended
     /// it, until it is quiet: what others say keeps its turn.
-    fn last_words(&mut self, screen: &mut Screen<'_, '_>, turn: &mut Turn) -> Result<()> {
+    fn last_words(&mut self, screen: &mut Output<'_, '_>, turn: &mut Turn) -> Result<()> {
         let until = Instant::now() + LINGER;
         let mut drawn = Ok(());
         let mut later = VecDeque::new();

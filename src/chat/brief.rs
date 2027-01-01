@@ -11,8 +11,8 @@ use super::changes;
 use super::files::within;
 use super::names::as_name;
 use super::notes::{About, Note, Standing};
+use super::output::{Output, lines};
 use super::record::Entry;
-use super::screen::{Screen, lines};
 use super::seats::{Seat, Seen};
 use super::shorten::{PASSAGES, excerpt, loses_words, shortened, strongest};
 use crate::snapshots::How;
@@ -953,7 +953,7 @@ impl Chat<'_> {
 
     /// Shows what the agent called `name` would be sent if the chat moved to
     /// it now.
-    pub(super) fn brief(&mut self, screen: &mut Screen<'_, '_>, name: &str) -> Result<()> {
+    pub(super) fn brief(&mut self, screen: &mut Output<'_, '_>, name: &str) -> Result<()> {
         // What changed in the files outside a turn is part of what is sent.
         self.look(screen)?;
         let (slot, id, called) = if name.is_empty() {
