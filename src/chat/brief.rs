@@ -7,7 +7,6 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 
 use super::Chat;
-use super::call::on_one_line;
 use super::changes;
 use super::files::within;
 use super::names::as_name;
@@ -18,6 +17,7 @@ use super::seats::{Seat, Seen};
 use super::shorten::{PASSAGES, excerpt, loses_words, shortened, strongest};
 use crate::snapshots::How;
 use crate::snapshots::git::uncommitted;
+use crate::text::on_one_line;
 use crate::text::{cut_to, printable};
 
 /// The most lines of one list a hand-over holds.

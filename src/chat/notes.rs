@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::call::on_one_line;
 use super::names::as_name;
+use crate::text::on_one_line;
 
 /// The most a message can add at once.
 const ADDED: usize = 12;

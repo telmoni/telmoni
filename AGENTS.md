@@ -26,6 +26,7 @@ The CLI also manages sign-in, workspaces and API keys through the separate `telm
 
 - `src/lib.rs` exposes the chat library. Keep CLI parsing in `src/main.rs`, command handlers in `src/commands`, configuration in `src/settings.rs` and server access in `src/server`.
 - Keep discovery and installation under `telmoni agent`. `src/agents.rs` and `src/agents/` use the ACP Registry as the only catalog for installs.
+- Keep the interactive screen in `src/tui`, with its terminal access in `terminal.rs` and `keys.rs`. Keep permission logic in `src/chat`.
 - `resources/acp-path.json` supplies aliases for discovery and chat even after a registry refresh. Its bundled commands are the fallback when the cache is unavailable.
 - `src/keeper.rs` handles agent process cleanup. Linux can also track descendants that leave the process group. Keep platform-specific behavior explicit.
 - Reuse `private_dir` for settings, credentials, chats and snapshots. Keep snapshot exclusions in `PASSED_OVER` in `src/snapshots/git.rs` so Git and path checks agree.

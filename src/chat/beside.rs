@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use super::call::on_one_line;
 use super::folder::{MESSAGE, Wait};
 use super::names::{Command, command};
 use super::screen::Screen;
@@ -21,6 +20,7 @@ use super::shell::started;
 use super::{Chat, Event};
 use crate::acp::Goes;
 use crate::keeper::Below;
+use crate::text::on_one_line;
 
 /// How often what goes on is looked at again.
 const LOOK: Duration = Duration::from_millis(250);

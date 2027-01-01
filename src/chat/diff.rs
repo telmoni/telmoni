@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use super::call::on_one_line;
 use crate::acp::event::{FileChange, Operation};
 use crate::text::exact;
+use crate::text::on_one_line;
 
 /// The most lines that may differ on a side of a change and still be
 /// compared line by line: the comparison's table is the two counts multiplied.

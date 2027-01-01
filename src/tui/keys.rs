@@ -1,7 +1,34 @@
 //! Reads the keys out of what a terminal sends. Which bytes stand for which key
 //! was learnt from Crossterm's parser (MIT, Copyright (c) 2019 Timon).
 
-use telmoni::chat::Key;
+/// Keys the interactive screen uses. The terminal owns Ctrl-C and EOF.
+pub enum Key {
+    Text(char),
+    Backspace,
+    Delete,
+    /// Deletes the word before the cursor.
+    Word,
+    /// Deletes what is behind the cursor.
+    Rest,
+    Clear,
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Home,
+    End,
+    Next,
+    /// Another mode of the agent that the next message goes to.
+    Mode,
+    /// The terminal draws signs twice as wide that most draw as wide as any.
+    Wide,
+    /// One row of the chat. Most terminals send these for the mouse wheel too.
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Enter,
+}
 
 /// The longest sequence that is looked at. None of a key is near that.
 const LONGEST: usize = 32;

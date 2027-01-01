@@ -20,7 +20,7 @@ pub struct Name {
 
 /// The chat owns these commands even when an agent advertises the same name.
 #[derive(Clone, Copy)]
-pub(super) enum Command {
+pub(crate) enum Command {
     Model,
     Mode,
     Brief,
@@ -555,7 +555,7 @@ pub(super) fn named(choice: &crate::acp::Choice) -> String {
 
 /// A local command and its argument, including an argument it cannot take.
 /// A line addressed to an agent still belongs to that agent.
-pub(super) fn command(line: &str) -> Option<(Command, &str)> {
+pub(crate) fn command(line: &str) -> Option<(Command, &str)> {
     COMMANDS
         .iter()
         .find_map(|&(name, command, _)| after_command(line, name).map(|rest| (command, rest)))
@@ -568,7 +568,7 @@ pub(super) fn quits(line: &str) -> bool {
 
 /// Whether `line` is the bare word to stop: typed in a turn it is what Ctrl-C
 /// is, and only between turns about anything else.
-pub(super) fn stops(line: &str) -> bool {
+pub(crate) fn stops(line: &str) -> bool {
     matches!(command(line), Some((Command::Stop, "")))
 }
 

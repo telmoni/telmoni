@@ -9,7 +9,7 @@ use crate::text::{shortened, width};
 
 /// What a line is, which says how it is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Tone {
+pub(crate) enum Tone {
     /// This program's own word. ⚠ What an agent says is never drawn so,
     /// whatever it looks like.
     Own,
@@ -24,7 +24,7 @@ pub(super) enum Tone {
 
 impl Tone {
     /// How `line`, which is this, is drawn on the screen.
-    pub(super) fn paint(self, line: &str) -> Paint {
+    pub(crate) fn paint(self, line: &str) -> Paint {
         match self {
             Self::Own => Paint::BOLD,
             Self::Warns => Paint::WARNS,
@@ -42,7 +42,7 @@ impl Tone {
 
 /// How a piece of a row is drawn where the terminal takes colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Paint {
+pub(crate) struct Paint {
     /// One of the terminal's own colours, by the number that picks it.
     colour: Option<u8>,
     bold: bool,
@@ -57,15 +57,15 @@ const AGENTS: [u8; 6] = [36, 35, 94, 96, 95, 34];
 const MODES: [u8; 6] = [32, 33, 35, 36, 94, 95];
 
 impl Paint {
-    pub(super) const PLAIN: Self = Self::of(None);
-    pub(super) const BOLD: Self = Self::PLAIN.bold();
-    pub(super) const DIM: Self = Self {
+    pub(crate) const PLAIN: Self = Self::of(None);
+    pub(crate) const BOLD: Self = Self::PLAIN.bold();
+    pub(crate) const DIM: Self = Self {
         dim: true,
         ..Self::PLAIN
     };
-    pub(super) const WARNS: Self = Self::of(Some(33)).bold();
-    pub(super) const ADDED: Self = Self::of(Some(32));
-    pub(super) const REMOVED: Self = Self::of(Some(31));
+    pub(crate) const WARNS: Self = Self::of(Some(33)).bold();
+    pub(crate) const ADDED: Self = Self::of(Some(32));
+    pub(crate) const REMOVED: Self = Self::of(Some(31));
 
     const fn of(colour: Option<u8>) -> Self {
         Self {
@@ -75,18 +75,18 @@ impl Paint {
         }
     }
 
-    pub(super) const fn bold(self) -> Self {
+    pub(crate) const fn bold(self) -> Self {
         Self { bold: true, ..self }
     }
 
     /// The colour of the agent in `place` among those of the chat.
-    pub(super) fn agent(place: usize) -> Self {
+    pub(crate) fn agent(place: usize) -> Self {
         Self::of(Some(AGENTS[place % AGENTS.len()]))
     }
 
     /// The colour of the mode in `place` among those its agent offers; of one that
     /// it does not, none.
-    pub(super) fn mode(place: Option<usize>) -> Self {
+    pub(crate) fn mode(place: Option<usize>) -> Self {
         Self::of(place.map(|place| MODES[place % MODES.len()]))
     }
 
@@ -108,11 +108,11 @@ pub struct Row {
 }
 
 impl Row {
-    pub(super) fn of(paint: Paint, text: impl Into<String>) -> Self {
+    pub(crate) fn of(paint: Paint, text: impl Into<String>) -> Self {
         Self::default().with(paint, text)
     }
 
-    pub(super) fn with(mut self, paint: Paint, text: impl Into<String>) -> Self {
+    pub(crate) fn with(mut self, paint: Paint, text: impl Into<String>) -> Self {
         let text = text.into();
         if !text.is_empty() {
             self.pieces.push((paint, text));
@@ -121,25 +121,25 @@ impl Row {
     }
 
     /// This row, `other` behind it.
-    pub(super) fn and(mut self, other: Self) -> Self {
+    pub(crate) fn and(mut self, other: Self) -> Self {
         self.pieces.extend(other.pieces);
         self
     }
 
     /// The row that is typed in, the cursor behind what it has.
-    pub(super) fn typed(mut self) -> Self {
+    pub(crate) fn typed(mut self) -> Self {
         self.typed = Some(self.pieces.len());
         self
     }
 
     /// How many columns it takes at most.
-    pub(super) fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         width(&self.to_string())
     }
 
     /// As much of it as `room` columns have, its end marked where that is not
     /// all.
-    pub(super) fn cut(self, room: usize) -> Self {
+    pub(crate) fn cut(self, room: usize) -> Self {
         if self.width() <= room {
             return self;
         }

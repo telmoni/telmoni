@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::diff::{diff, repeats};
 use crate::acp::event::{Block, Call, FileChange, Kind, Part};
-use crate::text::{exact, quoted};
+use crate::text::{exact, on_one_line, quoted};
 
 impl Call {
     /// Whether it is said to run a command: by its kind or, where that says
@@ -216,12 +216,6 @@ pub(super) fn whole(change: &FileChange) -> Vec<String> {
         lines.push("  (empty)".to_owned());
     }
     lines
-}
-
-/// `text` whole, on one line: a name with a line of its own would read as
-/// one of the chat's.
-pub(super) fn on_one_line(text: &str) -> String {
-    exact(text).replace('\n', "\\n")
 }
 
 /// `command` as it would be typed: a line as it is, words as a shell would

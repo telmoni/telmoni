@@ -1,9 +1,6 @@
 //! `telmoni chat`: a chat with the agents the person added, starting with
 //! one of them; and `resume` and `forget`, for the chats already held.
 
-mod interactive;
-mod keys;
-
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io::{BufRead as _, IsTerminal as _};
@@ -21,6 +18,7 @@ use telmoni::chat::{
     now, record_rows, run, unshare,
 };
 use telmoni::text::{cut_to, printable};
+use telmoni::tui::terminal;
 
 use super::agent::{asked, command_line};
 use super::tell;
@@ -440,7 +438,7 @@ fn hold(
     // Before any other thread starts, so that each holds the signal back, and
     // a key pressed during the first turn never ends the program.
     interrupts(&edge.sender)?;
-    let interactive = screen && interactive::supported();
+    let interactive = screen && terminal::supported();
     if !interactive {
         typed_lines(edge.sender.clone(), edge.at_terminal);
     }
@@ -482,7 +480,14 @@ fn hold(
     };
     let wide = Cell::new(None);
     let held = if interactive {
-        interactive::hold(first, &edge.events, &edge.sender, place, edge.colour)
+        terminal::hold(
+            first,
+            &edge.events,
+            &edge.sender,
+            place,
+            edge.colour,
+            SETTLE,
+        )
     } else {
         run(
             first,
@@ -562,7 +567,7 @@ fn columns(last: &Cell<Option<(Instant, usize)>>) -> usize {
     {
         return columns;
     }
-    let columns = interactive::size().map(|(columns, _)| columns);
+    let columns = terminal::size().map(|(columns, _)| columns);
     let columns = columns.filter(|&columns| columns > 0).unwrap_or(COLUMNS);
     last.set(Some((Instant::now(), columns)));
     columns
@@ -660,8 +665,8 @@ fn interrupts(chat: &Sender<Event>) -> Result<()> {
             match heard.wait() {
                 Ok(Signal::SIGINT) if chat.send(Event::Interrupt).is_ok() => {}
                 Ok(Signal::SIGINT) | Err(_) => return,
-                Ok(Signal::SIGWINCH) => interactive::resized(),
-                Ok(Signal::SIGCONT) => interactive::continued(),
+                Ok(Signal::SIGWINCH) => terminal::resized(),
+                Ok(Signal::SIGCONT) => terminal::continued(),
                 Ok(_) => break,
             }
         }
@@ -687,7 +692,7 @@ fn interrupts(chat: &Sender<Event>) -> Result<()> {
 /// Ends the program where it stands, its terminal given back.
 #[cfg(unix)]
 fn end_now() -> ! {
-    interactive::give_back();
+    terminal::give_back();
     std::process::exit(1)
 }
 

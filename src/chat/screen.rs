@@ -9,21 +9,22 @@ use std::time::Instant;
 
 use anyhow::Result;
 
+use super::Terminal;
 use super::beside::still_has;
-use super::call::{on_one_line, under, whole};
+use super::call::{under, whole};
 use super::danger;
 use super::diff::{diff, undrawn};
-use super::look::Tone;
 use super::message::{Messages, News};
 use super::names::Name;
 use super::questions::{Line, Meant, TOO_SOON, answers};
-use super::{Interactive, Terminal};
 use crate::acp::event::{
     Call, Content, FileChange, Kind, Message, Output, Permission, Source, Started, Status, Stop,
     ToolCall,
 };
 use crate::acp::{AUTH_REQUIRED, Goes, RpcError, TO_SIGN_IN};
+use crate::text::on_one_line;
 use crate::text::{QUOTED, exact, folded, printable, unseen};
+use crate::tui::{Interactive, Tone};
 
 impl Terminal<'_> {
     /// `text`, a line or several, in rows that this terminal breaks nowhere.
@@ -809,13 +810,13 @@ impl<'a, 'b> Screen<'a, 'b> {
 
 /// In a live view every question stands alone, even if the diff was just
 /// shown in the transcript.
-pub(super) fn question(request: &Permission, by: &str) -> Vec<(String, Tone)> {
+pub(crate) fn question(request: &Permission, by: &str) -> Vec<(String, Tone)> {
     Screen::question(request, by, false)
 }
 
 /// A complete tool row, using the same command, file and output formatting
 /// as the incremental line renderer. A read tool's result stays private.
-pub(super) fn tool_row(call: &Call, by: &str, cwd: &Path) -> Vec<(String, Tone)> {
+pub(crate) fn tool_row(call: &Call, by: &str, cwd: &Path) -> Vec<(String, Tone)> {
     let mut tool = Tool::default();
     let done = call.is_done();
     let heading = tool.heading(call, done, true);

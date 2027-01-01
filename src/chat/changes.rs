@@ -8,13 +8,13 @@ use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 
 use super::Chat;
-use super::call::on_one_line;
 use super::diff::diff;
 use super::files::{Begun, Last, Step, all_saved, inside, unseen};
 use super::record::{Entry, Told, asked, with};
 use super::screen::Screen;
 use crate::acp::event::FileChange;
 use crate::snapshots::{Change, Held, How, Notes, Store};
+use crate::text::on_one_line;
 use crate::text::{cut_to, printable};
 
 /// The most of a file that is read to show how it changed, in bytes.

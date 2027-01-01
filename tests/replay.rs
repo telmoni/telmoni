@@ -23,7 +23,8 @@ use serde_json::{Value, json};
 use support::{Shared, Step, kept, plant_agent, quoted, watched};
 use telmoni::acp::event::{AgentEvent, Permission, Source, Usage};
 use telmoni::acp::{Incoming, Offered, Process, Protocol};
-use telmoni::chat::{Event, Interactive, Key, Place, Row, run_interactive, run_with_events};
+use telmoni::chat::{Event, Place, run_interactive, run_with_events};
+use telmoni::tui::{Interactive, Key, Row};
 
 const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recordings");
 

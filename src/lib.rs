@@ -1,5 +1,5 @@
-//! One conversation shared by the coding agents on this computer, with no
-//! screen. A front end sends [`chat::Event`]s and can receive [`acp::AgentEvent`]s
+//! One conversation shared by the coding agents on this computer, and the
+//! screen that can show it. A front end sends [`chat::Event`]s and can receive [`acp::AgentEvent`]s
 //! as the chat runs with [`chat::run_with_events`].
 
 use std::path::Path;
@@ -10,6 +10,7 @@ pub mod chat;
 pub mod keeper;
 mod snapshots;
 pub mod text;
+pub mod tui;
 
 /// Makes `dir`, with what is missing above it, a folder that only its owner
 /// can open. ⚠ Chats, their files, the settings and the sign-ins are each

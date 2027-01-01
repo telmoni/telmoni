@@ -1,54 +1,36 @@
-//! A terminal view of the chat. Questions have their own area: text from an
+//! The interactive screen: what it knows of the chat, and how a frame is put
+//! together. Nothing here but `terminal` touches a terminal. Questions have their own area: text from an
 //! agent cannot move a question off the screen or supply one of its answers.
+
+mod input;
+mod keys;
+mod look;
+mod question;
+pub mod terminal;
+mod transcript;
+mod who;
+
+pub use keys::Key;
+pub use look::Row;
+pub(crate) use look::Tone;
+pub(crate) use who::{Agent, Who};
 
 use std::collections::HashMap;
 use std::io;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use super::Event;
-use super::call::on_one_line;
-use super::look::{Paint, Row, Tone};
-use super::names::{command, stops};
-use super::screen::{lines, question, tool_row};
-use super::who::{NEXT, Who};
-use crate::acp::event::{AgentEvent, Ending, Permission, Source, Stop};
-use crate::text::{
-    drawn_wide, end_of, folded, folded_safely, is_drawn_wide, printable, start_of, untabbed,
-    widest, width,
-};
+use input::Input;
+use look::Paint;
+use question::{Question, asked};
+use transcript::{Entry, Place};
+use who::NEXT;
 
-/// Keys the interactive screen uses. The terminal owns Ctrl-C and EOF.
-pub enum Key {
-    Text(char),
-    Backspace,
-    Delete,
-    /// Deletes the word before the cursor.
-    Word,
-    /// Deletes what is behind the cursor.
-    Rest,
-    Clear,
-    Left,
-    Right,
-    WordLeft,
-    WordRight,
-    Home,
-    End,
-    Next,
-    /// Another mode of the agent that the next message goes to.
-    Mode,
-    /// The terminal draws signs twice as wide that most draw as wide as any.
-    Wide,
-    /// One row of the chat. Most terminals send these for the mouse wheel too.
-    Up,
-    Down,
-    PageUp,
-    PageDown,
-    Enter,
-}
+use crate::acp::event::{AgentEvent, Source, Stop};
+use crate::chat::{Event, command, lines, tool_row};
+use crate::text::{drawn_wide, end_of, is_drawn_wide, on_one_line, printable, start_of, widest};
 
 type Painter = Box<dyn FnMut(&[Row]) -> io::Result<()> + Send>;
 
@@ -60,14 +42,6 @@ const ROOMY: usize = 14;
 /// scrolling back takes the room of the question for a while.
 const SEEN: usize = 3;
 
-/// What stands beside each row of an agent's words and work, in its colour. ⚠
-/// Nothing of this program's own has it: that is how the two are told apart.
-const BAR: &str = "│ ";
-
-/// What stands before an agent's name above its words. ⚠ Nothing of this
-/// program's own begins so, whatever an agent calls itself.
-const NAMED: &str = "● ";
-
 /// What stands before an answer to a question, in place of [`NEXT`].
 const ANSWER: &str = "Answer › ";
 
@@ -76,7 +50,7 @@ const ANSWER: &str = "Answer › ";
 /// screen. ⚠ The chat itself draws only what has to be seen before a message
 /// goes, and waits for the terminal to take that.
 pub struct Interactive {
-    pub(super) settle: Duration,
+    pub(crate) settle: Duration,
     view: Mutex<View>,
     /// Told each time there is something else to draw.
     changed: Condvar,
@@ -107,129 +81,6 @@ impl Drop for Held<'_> {
     fn drop(&mut self) {
         if self.view.dirty {
             self.changed.notify_all();
-        }
-    }
-}
-
-/// What is being typed, on either side of the cursor.
-#[derive(Default)]
-struct Input {
-    before: String,
-    after: String,
-}
-
-impl Input {
-    fn is_empty(&self) -> bool {
-        self.before.is_empty() && self.after.is_empty()
-    }
-
-    /// All of it, which leaves nothing.
-    fn take(&mut self) -> String {
-        let after = std::mem::take(&mut self.after);
-        std::mem::take(&mut self.before) + &after
-    }
-
-    /// Where the word before the cursor begins.
-    fn word(&self) -> usize {
-        let word = self.before.trim_end();
-        let blank = word.char_indices().rfind(|(_, c)| c.is_whitespace());
-        blank.map_or(0, |(at, c)| at + c.len_utf8())
-    }
-
-    fn back_to(&mut self, at: usize) {
-        self.after.insert_str(0, &self.before[at..]);
-        self.before.truncate(at);
-    }
-
-    fn on_to(&mut self, at: usize) {
-        self.before.extend(self.after.drain(..at));
-    }
-
-    /// Moves the cursor, or deletes, as `key` has it.
-    fn edit(&mut self, key: &Key) {
-        match key {
-            Key::Backspace => {
-                self.before.pop();
-            }
-            Key::Delete if !self.after.is_empty() => {
-                self.after.remove(0);
-            }
-            Key::Word => self.before.truncate(self.word()),
-            Key::Rest => self.after.clear(),
-            Key::Clear => *self = Self::default(),
-            Key::Left => {
-                let last = self.before.char_indices().next_back();
-                self.back_to(last.map_or(0, |(at, _)| at));
-            }
-            Key::Right => self.on_to(self.after.chars().next().map_or(0, char::len_utf8)),
-            Key::WordLeft => self.back_to(self.word()),
-            Key::WordRight => {
-                let word = self.after.trim_start();
-                let blanks = self.after.len() - word.len();
-                self.on_to(blanks + word.find(char::is_whitespace).unwrap_or(word.len()));
-            }
-            Key::Home => self.back_to(0),
-            Key::End => self.on_to(self.after.len()),
-            _ => {}
-        }
-    }
-}
-
-/// Where the person reads, scrolled back: the last row on the screen. ⚠ Held by
-/// what it is in, not by how far the end is, which moves as an agent goes on.
-#[derive(Clone, Copy)]
-struct Place {
-    block: usize,
-    /// How many rows of that are seen or above, of how many it had.
-    rows: usize,
-    of: usize,
-    width: usize,
-}
-
-/// One thing the transcript shows.
-enum Entry {
-    /// A message of the person's, and the id of the agent it went to.
-    Asked { to: String, text: String },
-    /// What an agent said: its id, where that is known, and its name.
-    Said {
-        by: String,
-        name: String,
-        text: String,
-    },
-    /// A tool call of the agent with that id.
-    Called {
-        by: String,
-        rows: Vec<(String, Tone)>,
-    },
-    /// An agent that is here: its id, and what it is called.
-    Here { by: String, name: String },
-    /// Lines of this program's own.
-    Own(Vec<(String, Tone)>),
-}
-
-/// Whose an entry is: each stands apart from what another's is.
-#[derive(PartialEq, Eq)]
-enum Whose<'a> {
-    Person,
-    Agent(&'a str),
-    Own,
-}
-
-impl Entry {
-    fn whose(&self) -> Whose<'_> {
-        match self {
-            Self::Asked { .. } => Whose::Person,
-            Self::Said { by, name, .. } if by.is_empty() => Whose::Agent(name),
-            Self::Said { by, .. } | Self::Called { by, .. } => Whose::Agent(by),
-            Self::Here { .. } | Self::Own(_) => Whose::Own,
-        }
-    }
-
-    /// Whether there is anything of it to show: a message can be taken back.
-    fn is_shown(&self) -> bool {
-        match self {
-            Self::Said { text, .. } => !text.is_empty(),
-            _ => true,
         }
     }
 }
@@ -278,12 +129,6 @@ struct View {
     /// How many rows the transcript had last.
     left: usize,
     dirty: bool,
-}
-
-struct Question {
-    source: Source,
-    request: Permission,
-    body: Vec<(String, Tone)>,
 }
 
 /// What the chat is at: a sign, and the word for it.
@@ -380,7 +225,7 @@ impl Interactive {
     /// Draws `notice` now, as part of the usual frame: the next scheduled
     /// repaint can come after the agent has already replied. One too long for
     /// the screen shows its end, and scrolling back shows the rest.
-    pub(super) fn preview(&self, notice: &str) -> io::Result<()> {
+    pub(crate) fn preview(&self, notice: &str) -> io::Result<()> {
         let Some(painter) = &self.painter else {
             self.note(&own(notice));
             return Ok(());
@@ -404,7 +249,7 @@ impl Interactive {
     }
 
     /// Shows who is in the chat now.
-    pub(super) fn stands(&self, who: Who) {
+    pub(crate) fn stands(&self, who: Who) {
         let mut view = self.view();
         if matches!(view.status, Status::Starting) && who.next().is_some_and(|next| next.joined) {
             view.status = Status::Ready;
@@ -417,7 +262,7 @@ impl Interactive {
     }
 
     /// The turn of the agent `id`, called `by`, on `message` begins.
-    pub(super) fn begin(&self, id: &str, by: &str, message: &str) {
+    pub(crate) fn begin(&self, id: &str, by: &str, message: &str) {
         let mut view = self.view();
         view.agent = (id.to_owned(), printable(by));
         view.status = Status::Working;
@@ -428,7 +273,7 @@ impl Interactive {
     }
 
     /// The agent `id` is here, `called` so.
-    pub(super) fn joins(&self, id: &str, called: &str) {
+    pub(crate) fn joins(&self, id: &str, called: &str) {
         self.view().push(Entry::Here {
             by: id.to_owned(),
             name: printable(called),
@@ -436,7 +281,7 @@ impl Interactive {
     }
 
     /// A message of before the chat was reopened, to the agent `id`.
-    pub(super) fn asked_before(&self, id: &str, text: &str) {
+    pub(crate) fn asked_before(&self, id: &str, text: &str) {
         self.view().push(Entry::Asked {
             to: id.to_owned(),
             text: lines(text),
@@ -444,7 +289,7 @@ impl Interactive {
     }
 
     /// What the agent `id`, which signed as `signed`, said before that.
-    pub(super) fn said_before(&self, id: &str, signed: &str, text: &str) {
+    pub(crate) fn said_before(&self, id: &str, signed: &str, text: &str) {
         self.view().push(Entry::Said {
             by: id.to_owned(),
             name: printable(signed),
@@ -453,7 +298,7 @@ impl Interactive {
     }
 
     /// What the question that stands takes as an answer.
-    pub(super) fn takes(&self, answers: &'static str) {
+    pub(crate) fn takes(&self, answers: &'static str) {
         let mut view = self.view();
         view.takes = answers;
         // All that was typed is done.
@@ -462,7 +307,7 @@ impl Interactive {
     }
 
     /// The chat is done with a line that picks a mode.
-    pub(super) fn took_mode(&self) {
+    pub(crate) fn took_mode(&self) {
         let mut view = self.view();
         view.picks = view.picks.saturating_sub(1);
         if view.picks == 0 && view.picked.take().is_some() {
@@ -471,7 +316,7 @@ impl Interactive {
     }
 
     /// Shows `told`, lines of this program's own.
-    pub(super) fn note(&self, told: &[(String, Tone)]) {
+    pub(crate) fn note(&self, told: &[(String, Tone)]) {
         let all = told.iter().flat_map(|(text, tone)| {
             let text = lines(text.trim_end_matches('\n'));
             let rows: Vec<_> = text
@@ -486,7 +331,7 @@ impl Interactive {
         }
     }
 
-    pub(super) fn confirm(&self, question: Option<&str>) {
+    pub(crate) fn confirm(&self, question: Option<&str>) {
         let mut view = self.view();
         if question.is_some() {
             if view.confirmation.is_none() {
@@ -506,7 +351,7 @@ impl Interactive {
         view.follow();
     }
 
-    pub(super) fn say(&self, source: &Source, id: Option<&str>, by: &str, text: &str, whole: bool) {
+    pub(crate) fn say(&self, source: &Source, id: Option<&str>, by: &str, text: &str, whole: bool) {
         let mut view = self.view();
         let key = (source.clone(), id.map(str::to_owned));
         let more = lines(text);
@@ -534,7 +379,7 @@ impl Interactive {
         view.dirty = true;
     }
 
-    pub(super) fn hear(&self, source: &Source, event: &AgentEvent, cwd: &Path) {
+    pub(crate) fn hear(&self, source: &Source, event: &AgentEvent, cwd: &Path) {
         let mut view = self.view();
         let by = view.name(&source.agent);
         match event {
@@ -553,50 +398,8 @@ impl Interactive {
                     view.tools.insert(key, i);
                 }
             }
-            AgentEvent::PermissionRequest(request) => {
-                let item = Question {
-                    source: source.clone(),
-                    request: request.clone(),
-                    body: question(request, &by),
-                };
-                if let Some(i) = view.find(source, &request.id) {
-                    view.questions[i] = item;
-                    if i == view.selected {
-                        view.focus();
-                        view.hint = "Question changed. Read it again.".into();
-                    }
-                } else {
-                    view.questions.push(item);
-                    if view.questions.len() == 1 {
-                        view.focus();
-                    }
-                }
-            }
-            AgentEvent::PermissionEnded(end) => {
-                let Some(i) = view.find(source, &end.id) else {
-                    return;
-                };
-                view.questions.remove(i);
-                // ⚠ The answer begun to it is none to the question behind it, which
-                // has the keys again.
-                if view.questions.is_empty() && view.confirmation.is_some() {
-                    view.response = Input::default();
-                    view.answering = None;
-                }
-                if i == view.selected {
-                    view.selected = i.min(view.questions.len().saturating_sub(1));
-                    view.focus();
-                } else if i < view.selected {
-                    view.selected -= 1;
-                }
-                let how = match &end.how {
-                    Ending::Answered(option) => format!("answered · {}", on_one_line(&option.name)),
-                    Ending::Withdrawn => "withdrawn".to_owned(),
-                    Ending::Cancelled => "cancelled".to_owned(),
-                };
-                let id = on_one_line(&end.id.to_string());
-                view.push(Entry::Own(own(&format!("Permission {id} · {how}"))));
-            }
+            AgentEvent::PermissionRequest(request) => view.asks(source, request, &by),
+            AgentEvent::PermissionEnded(end) => view.ended(source, end),
             AgentEvent::TurnEnded(result) => {
                 view.status = match result {
                     Ok(Stop::EndTurn) => Status::Finished,
@@ -652,25 +455,9 @@ impl View {
         }
     }
 
-    fn find(&self, source: &Source, id: &serde_json::Value) -> Option<usize> {
-        self.questions
-            .iter()
-            .position(|q| q.source == *source && q.request.id == *id)
-    }
-
     /// Back to the end of the transcript.
     fn follow(&mut self) {
         (self.place, self.moved) = (None, 0);
-    }
-
-    fn focus(&mut self) {
-        self.page = 0;
-        self.pages = 1;
-        self.painted = None;
-        self.shown = None;
-        self.above = false;
-        self.hint.clear();
-        self.dirty = true;
     }
 
     fn key(&mut self, key: Key, at: Instant, settle: Duration) -> Option<Event> {
@@ -736,33 +523,7 @@ impl View {
             Key::PageDown => self.moved = self.moved.saturating_sub_unsigned(height),
             Key::Up => self.moved = self.moved.saturating_add(1),
             Key::Down => self.moved = self.moved.saturating_sub(1),
-            Key::Enter if answering => {
-                let text = self.response.take();
-                let revision = self.answering.take();
-                if stops(&text) {
-                    return Some(Event::Interrupt);
-                }
-                let Some(q) = self.questions.get(self.selected) else {
-                    self.hint = "Question ended. Answer discarded.".into();
-                    return None;
-                };
-                if Some(q.request.revision) != revision
-                    || self.shown.is_none_or(|since| at < since + settle)
-                {
-                    self.hint = "Read the current question and answer again.".into();
-                    return None;
-                }
-                if q.request.chosen(&text).is_none() {
-                    self.hint = if q.request.danger.is_some() {
-                        "Type yes in full to allow, or no to refuse."
-                    } else {
-                        "Pick one of the numbered choices."
-                    }
-                    .into();
-                    return None;
-                }
-                return Some(q.request.reply(&q.source, text));
-            }
+            Key::Enter if answering => return self.answer(at, settle),
             Key::Enter => {
                 let typed = self.draft.take();
                 // ⚠ A command answers nothing: none is dropped as an answer is that
@@ -928,173 +689,6 @@ impl View {
         rows.push(self.who.foot(&hint, self.picked.as_ref(), &keys, wide));
         rows
     }
-
-    /// The rows of the transcript that `room` rows show, from where the person
-    /// reads once that has moved as far as was asked for.
-    fn transcript(&mut self, width: usize, room: usize, roomy: bool) -> Vec<Row> {
-        let end = self.entries.len();
-        let mut drawn = HashMap::new();
-        let mut block = |at: usize| -> Rc<[Row]> {
-            let rows = drawn.entry(at);
-            Rc::clone(rows.or_insert_with(|| self.block(at, width, roomy).into()))
-        };
-        let (mut at, mut rows) = match self.place {
-            None => (end, block(end).len()),
-            Some(place) => {
-                let of = block(place.block).len();
-                // About where it was, in what now has more rows or fewer.
-                let rows = match place.width == width {
-                    true => place.rows,
-                    false => (place.rows * of).div_ceil(place.of.max(1)),
-                };
-                (place.block, rows.min(of))
-            }
-        };
-        let mut back = self.moved.max(0).unsigned_abs();
-        while back >= rows && at > 0 {
-            back -= rows;
-            at -= 1;
-            rows = block(at).len();
-        }
-        rows = rows.saturating_sub(back);
-        // The rows above there, the last one first.
-        let mut shown = Vec::with_capacity(room);
-        let (mut above, mut left) = (at, rows);
-        loop {
-            shown.extend(block(above)[..left].iter().rev().cloned());
-            if shown.len() >= room || above == 0 {
-                break;
-            }
-            above -= 1;
-            left = block(above).len();
-        }
-        shown.truncate(room);
-        shown.reverse();
-        // Further on: what was asked for, and what fills the screen.
-        let mut on = self.moved.min(0).unsigned_abs() + room - shown.len();
-        loop {
-            let more = on.min(block(at).len() - rows);
-            shown.extend_from_slice(&block(at)[rows..rows + more]);
-            (rows, on) = (rows + more, on - more);
-            if on == 0 || at == end {
-                break;
-            }
-            (at, rows) = (at + 1, 0);
-        }
-        shown.drain(..shown.len().saturating_sub(room));
-        let of = block(at).len();
-        let newer = rows < of || self.entries[at..].iter().any(Entry::is_shown);
-        self.moved = 0;
-        self.place = newer.then_some(Place {
-            block: at,
-            rows,
-            of,
-            width,
-        });
-        shown
-    }
-
-    /// The rows of one thing in the transcript, a blank one above it where it
-    /// stands apart. The first is what to begin with, until something is said;
-    /// each entry is one behind that.
-    fn block(&self, at: usize, width: usize, roomy: bool) -> Vec<Row> {
-        let Some(at) = at.checked_sub(1) else {
-            let said = |entry: &Entry| !matches!(entry, Entry::Own(_) | Entry::Here { .. });
-            let begun = self.who.begun || self.entries.iter().any(said);
-            if begun || self.who.next().is_none_or(|next| !next.joined) {
-                return Vec::new();
-            }
-            let starters = self.who.starters().into_iter();
-            let starters = starters.map(|(line, tone)| Row::of(tone.paint(&line), line));
-            let apart = roomy && self.entries.iter().any(Entry::is_shown);
-            let starters = starters.map(|row| row.cut(width - 1));
-            return starters.chain(apart.then(Row::default)).collect();
-        };
-        let entry = &self.entries[at];
-        if !entry.is_shown() {
-            return Vec::new();
-        }
-        let before = self.entries[..at].iter().rfind(|entry| entry.is_shown());
-        let whose = entry.whose();
-        let goes_on = before.is_some_and(|before| before.whose() == whose);
-        let apart = !goes_on || whose == Whose::Person;
-        let blank = (roomy && apart && before.is_some()).then(Row::default);
-        let rows = self.drawn(entry, apart, width);
-        blank.into_iter().chain(rows).collect()
-    }
-
-    /// The rows of `entry`, under whose it is where it stands `apart`.
-    fn drawn(&self, entry: &Entry, apart: bool, width: usize) -> Vec<Row> {
-        let mut rows = Vec::new();
-        match entry {
-            Entry::Asked { to, text } => {
-                let mut heading = Row::of(Paint::BOLD, "You");
-                if !to.is_empty() {
-                    heading = heading
-                        .with(Paint::PLAIN, " → ")
-                        .with(self.who.paint(to).bold(), self.heading(to, "", width - 7));
-                }
-                rows.push(heading.cut(width - 1));
-                let text = text.split('\n');
-                let text = text.flat_map(|line| folded(&untabbed(line, None), width - 3));
-                rows.extend(text.map(|row| Row::of(Paint::PLAIN, format!("  {row}"))));
-            }
-            Entry::Said { by, name, text } => {
-                let paint = self.who.paint(by);
-                if apart {
-                    let heading = format!("{NAMED}{}", self.heading(by, name, width - 4));
-                    rows.push(Row::of(paint.bold(), heading).cut(width - 1));
-                }
-                let text = text.trim_matches('\n').split('\n');
-                let text = text.flat_map(|line| folded(&untabbed(line, None), width - 3));
-                rows.extend(text.map(|row| Row::of(paint, BAR).with(Paint::PLAIN, row)));
-            }
-            Entry::Called { by, rows: called } => {
-                let paint = self.who.paint(by);
-                if apart {
-                    let heading = format!("{NAMED}{}", self.heading(by, "", width - 4));
-                    rows.push(Row::of(paint.bold(), heading).cut(width - 1));
-                }
-                for line in called {
-                    // ⚠ A warning is none of its words, and has to look so.
-                    if line.1 == Tone::Warns {
-                        let own = (line.0.trim_start().to_owned(), line.1);
-                        rows.extend(wrap(&[own], width));
-                    } else {
-                        let line = wrap(std::slice::from_ref(line), width - 3).into_iter();
-                        rows.extend(line.map(|row| Row::of(paint, BAR).and(row)));
-                    }
-                }
-            }
-            Entry::Here { by, name } => {
-                let heading = format!("{NAMED}{name}");
-                rows.push(Row::of(self.who.paint(by).bold(), heading).cut(width - 1));
-            }
-            Entry::Own(told) => rows = wrap(told, width),
-        }
-        rows
-    }
-
-    /// The agent `id` as it is called above what it said, in `room` columns: as it
-    /// `signed` that, where nobody else could be meant.
-    fn heading(&self, id: &str, signed: &str, room: usize) -> String {
-        let Some(agent) = self.who.agent(id) else {
-            return if signed.is_empty() {
-                self.name(id)
-            } else {
-                signed.to_owned()
-            };
-        };
-        let whole = match signed {
-            "" => agent.name.clone(),
-            signed if agent.twin => format!("{signed} ({})", printable(&agent.id)),
-            signed => signed.to_owned(),
-        };
-        match width(&whole) <= room {
-            true => whole,
-            false => self.who.called(agent, room),
-        }
-    }
 }
 
 /// `text`, this program's own word, a line each.
@@ -1105,37 +699,11 @@ fn own(text: &str) -> Vec<(String, Tone)> {
         .collect()
 }
 
-/// [`wrap`] for a question, each tab in it marked: that a blank is one can be all
-/// that a change changes.
-fn asked(text: &[(String, Tone)], width: usize) -> Vec<Row> {
-    let rows = text.iter().flat_map(|(line, tone)| {
-        let paint = tone.paint(line);
-        let rows = line.split('\n');
-        let rows = rows.flat_map(|line| folded_safely(&untabbed(line, Some('→')), width));
-        rows.map(|row| Row::of(paint, row)).collect::<Vec<_>>()
-    });
-    rows.collect()
-}
-
-/// `text` in rows that a terminal `width` wide breaks nowhere.
-fn wrap(text: &[(String, Tone)], width: usize) -> Vec<Row> {
-    let rows = text.iter().flat_map(|(line, tone)| {
-        let paint = tone.paint(line);
-        let rows = line.split('\n');
-        // As in the question about it.
-        let mark = (*tone == Tone::Change).then_some('→');
-        let rows = rows.flat_map(|line| folded(&untabbed(line, mark), width));
-        let rows: Vec<Row> = rows.map(|row| Row::of(paint, row)).collect();
-        rows
-    });
-    rows.collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::who::Agent;
+    use super::transcript::BAR;
     use super::*;
-    use crate::acp::event::{Danger, PermissionEnded};
+    use crate::acp::event::{Danger, Ending, Permission, PermissionEnded};
     use serde_json::json;
 
     fn plain(rows: &[Row]) -> String {

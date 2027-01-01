@@ -9,9 +9,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::call::{is_one_of, on_one_line};
+use super::call::is_one_of;
 use super::shell::{DEEPEST, WORDS, begins, led, name, read};
 use crate::acp::event::{Call, Danger, Kind};
+use crate::text::on_one_line;
 
 const FILES: &str = "delete files";
 const WORK: &str = "throw away changes or commits";

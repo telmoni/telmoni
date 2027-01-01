@@ -235,6 +235,12 @@ pub(crate) fn shortened(text: &str, room: usize) -> String {
     kept
 }
 
+/// `text` whole, on one line: a name with a line of its own would read as
+/// one of the chat's.
+pub(crate) fn on_one_line(text: &str) -> String {
+    exact(text).replace('\n', "\\n")
+}
+
 /// At most `limit` characters of `text`, and then `more`, where that is not all
 /// of it.
 #[must_use]

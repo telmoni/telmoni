@@ -1,5 +1,6 @@
-//! The terminal end of the interactive chat. Keep signal handling and
-//! process cleanup with the line chat. Only a real terminal changes mode.
+//! The terminal under the screen: its mode, its size, the keys read from it and
+//! the rows drawn on it. Signals are heard where the program starts a chat, which
+//! tells of them here.
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
@@ -9,10 +10,11 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use telmoni::acp::Process;
-use telmoni::chat::{Event, Interactive, Place, Row, run_interactive};
 
 use super::keys::Keys;
+use super::{Interactive, Row};
+use crate::acp::Process;
+use crate::chat::{Event, Place, run_interactive};
 
 /// How long a frame stands before the next: what comes meanwhile is in that.
 const FRAME: Duration = Duration::from_millis(16);
@@ -24,7 +26,7 @@ const ASKED: Duration = Duration::from_secs(2);
 /// How soon a read returns that finds nothing typed, in tenths of a second.
 const TYPED: &str = "1";
 
-pub(super) fn supported() -> bool {
+pub fn supported() -> bool {
     cfg!(unix)
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -47,7 +49,7 @@ fn stty(args: &[&str]) -> Result<String> {
 }
 
 /// How many columns and rows the terminal typed at has, where it says.
-pub(super) fn size() -> Option<(usize, usize)> {
+pub fn size() -> Option<(usize, usize)> {
     let size = stty(&["size"]).ok()?;
     let mut fields = size.split_whitespace();
     let rows = fields.next()?.parse().ok()?;
@@ -88,7 +90,7 @@ fn take() -> Result<()> {
 /// Gives the terminal back where the program ends without leaving [`hold`].
 /// ⚠ One that takes nothing more is not waited for.
 #[cfg(unix)]
-pub(super) fn give_back() {
+pub fn give_back() {
     let (given, back) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         restore();
@@ -105,12 +107,13 @@ impl Drop for Restore {
     }
 }
 
-pub(super) fn hold(
+pub fn hold(
     first: Process,
     events: &Receiver<Event>,
     sender: &Sender<Event>,
     place: Place<'_>,
     colour: bool,
+    settle: Duration,
 ) -> Result<()> {
     *before() = Some(stty(&["-g"])?);
     let _restore = Restore;
@@ -120,7 +123,7 @@ pub(super) fn hold(
     // answers of the first is what some keys send.
     io::stderr().write_all("\x1b[?1049h\x1b[2;1H·\x1b[6n".as_bytes())?;
     let mut drawn = Vec::new();
-    let display = Interactive::new(super::SETTLE);
+    let display = Interactive::new(settle);
     let display = display.with_painter(move |rows| draw(&mut drawn, rows, colour));
     WHOLE.store(true, Ordering::Relaxed);
     let (width, height) = size().context("terminal disconnected")?;
@@ -174,13 +177,13 @@ static WHOLE: AtomicBool = AtomicBool::new(false);
 
 /// The program goes on after it was stopped.
 #[cfg(unix)]
-pub(super) fn continued() {
+pub fn continued() {
     CONTINUED.store(true, Ordering::Release);
     resized();
 }
 
 /// The terminal has another size.
-pub(super) fn resized() {
+pub fn resized() {
     *RESIZED.0.lock().unwrap_or_else(PoisonError::into_inner) = true;
     RESIZED.1.notify_all();
 }

@@ -12,9 +12,7 @@ mod diff;
 mod files;
 mod folder;
 mod handoff;
-mod interactive;
 mod limit;
-mod look;
 mod mentions;
 mod message;
 mod names;
@@ -37,14 +35,15 @@ mod usage;
 mod who;
 
 pub use handoff::EDITED;
-pub use interactive::{Interactive, Key};
-pub use look::Row;
 pub use names::Name;
 pub use permission::Answer;
 pub use record::{Rows, Said, WRITTEN_AS, from_person, now, record_rows, said};
 pub use seats::Other;
 pub use shared::{blank, erase, unshare};
 pub use undo::finish;
+// For the screen.
+pub(crate) use names::{command, stops};
+pub(crate) use screen::{lines, question, tool_row};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -59,7 +58,7 @@ use files::Files;
 use folder::Folder;
 use handoff::{NOT_SENT, Recipient};
 use mentions::Led;
-use names::{Command, HELP, addressed, command, quits};
+use names::{Command, HELP, addressed, quits};
 use options::Wanted;
 use permission::Ask;
 use questions::{Asked, Astray, Leaving, Line, Pending};
@@ -73,6 +72,7 @@ use usage::Use;
 use crate::acp::event::{Content, Source, Usage};
 use crate::acp::{AgentEvent, Happened, Incoming, Left, Offered, Process, RpcError, text};
 use crate::text::printable;
+use crate::tui::Interactive;
 
 /// What a chat waits on: its agents, each by the slot it was started in,
 /// and the person.
