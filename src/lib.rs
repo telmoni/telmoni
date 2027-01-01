@@ -7,6 +7,7 @@ use std::path::Path;
 pub mod acp;
 pub mod agents;
 pub mod chat;
+mod danger;
 pub mod keeper;
 mod snapshots;
 pub mod text;

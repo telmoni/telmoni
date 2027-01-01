@@ -3,16 +3,17 @@
 //! shell would come to them. ⚠ That is no list of all: a script, or a program
 //! that is not here, can do as much, and is asked about as any command is.
 
+pub(crate) mod shell;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use super::call::is_one_of;
-use super::shell::{DEEPEST, WORDS, begins, led, name, read};
 use crate::acp::event::{Call, Danger, Kind};
-use crate::text::on_one_line;
+use crate::text::{is_one_of, on_one_line};
+use shell::{DEEPEST, WORDS, begins, led, name, read};
 
 const FILES: &str = "delete files";
 const WORK: &str = "throw away changes or commits";
@@ -202,7 +203,7 @@ const QUERIES: &[&str] = &[
 
 /// What `call` can destroy, seen from `cwd`, where it is known to: by the
 /// command it runs, or as its agent says that it deletes something.
-pub(super) fn of(call: &Call, cwd: &Path) -> Option<Danger> {
+pub(crate) fn of(call: &Call, cwd: &Path) -> Option<Danger> {
     let deletes = || (call.kind == Kind::Delete).then_some(FILES);
     let folder = runs_in(call, cwd);
     Some(Danger {
@@ -213,7 +214,7 @@ pub(super) fn of(call: &Call, cwd: &Path) -> Option<Danger> {
 
 /// A wrapper can change, but each destructive command must still run in
 /// the folder it was approved for. An omitted folder inherits the request's.
-pub(super) fn beyond(call: &Call, allowed: &Call, cwd: &Path) -> Option<&'static str> {
+pub(crate) fn beyond(call: &Call, allowed: &Call, cwd: &Path) -> Option<&'static str> {
     let approved = runs_in(allowed, cwd);
     let folder = directory(call).map_or_else(|| approved.clone(), |path| cwd.join(path));
     if call.kind == Kind::Delete && allowed.kind == Kind::Delete {

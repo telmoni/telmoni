@@ -14,8 +14,7 @@ use super::record::{Entry, Told, asked, with};
 use super::screen::Screen;
 use crate::acp::event::FileChange;
 use crate::snapshots::{Change, Held, How, Notes, Store};
-use crate::text::on_one_line;
-use crate::text::{cut_to, printable};
+use crate::text::{cut_to, on_one_line, printable};
 
 /// The most of a file that is read to show how it changed, in bytes.
 const SHOWN: u64 = 1 << 20;

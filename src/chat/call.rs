@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::diff::{diff, repeats};
 use crate::acp::event::{Block, Call, FileChange, Kind, Part};
-use crate::text::{exact, on_one_line, quoted};
+use crate::text::{exact, is_one_of, on_one_line, quoted};
 
 impl Call {
     /// Whether it is said to run a command: by its kind or, where that says
@@ -52,13 +52,13 @@ impl Call {
     }
 
     /// The command it runs, as it would be typed, when it says one.
-    pub(super) fn command(&self) -> Option<String> {
+    pub(crate) fn command(&self) -> Option<String> {
         self.commanded().map(|(_, command)| command)
     }
 
     /// [`Self::command`], or its title where it is to run one and says none: an
     /// agent may name it there alone.
-    pub(super) fn line(&self) -> Option<String> {
+    pub(crate) fn line(&self) -> Option<String> {
         let title = self.title.trim().trim_matches('`');
         let named = self.kind == Kind::Execute && !title.is_empty();
         self.command().or_else(|| named.then(|| title.to_owned()))
@@ -199,12 +199,6 @@ fn names_a_command(name: &str) -> bool {
 /// Whether `name` is one that agents have for the id of the call itself.
 fn names_the_call(name: &str) -> bool {
     is_one_of(name, &["callid", "toolcallid", "tooluseid"])
-}
-
-/// Whether `name` is one of `known`, however its words are parted.
-pub(super) fn is_one_of(name: &str, known: &[&str]) -> bool {
-    let name: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
-    known.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// `change`, to a file, as one who is asked to allow it is shown it.

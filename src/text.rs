@@ -241,6 +241,12 @@ pub(crate) fn on_one_line(text: &str) -> String {
     exact(text).replace('\n', "\\n")
 }
 
+/// Whether `name` is one of `known`, however its words are parted.
+pub(crate) fn is_one_of(name: &str, known: &[&str]) -> bool {
+    let name: String = name.chars().filter(|c| c.is_alphanumeric()).collect();
+    known.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
 /// At most `limit` characters of `text`, and then `more`, where that is not all
 /// of it.
 #[must_use]

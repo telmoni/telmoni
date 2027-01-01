@@ -8,7 +8,6 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use super::changes::quoted;
-use super::danger;
 use super::questions::{Line, permits};
 use super::screen::Screen;
 use super::turn::Turn;
@@ -17,6 +16,7 @@ use crate::acp::event::{
     Call, Danger, Ending, OptionKind, Permission, PermissionEnded, PermissionOption, Source,
 };
 use crate::acp::{AgentEvent, Process, text};
+use crate::danger;
 
 const PERMISSION: &str = "session/request_permission";
 

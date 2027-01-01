@@ -17,8 +17,7 @@ use super::seats::{Seat, Seen};
 use super::shorten::{PASSAGES, excerpt, loses_words, shortened, strongest};
 use crate::snapshots::How;
 use crate::snapshots::git::uncommitted;
-use crate::text::on_one_line;
-use crate::text::{cut_to, printable};
+use crate::text::{cut_to, on_one_line, printable};
 
 /// The most lines of one list a hand-over holds.
 const BRIEFED: usize = 50;

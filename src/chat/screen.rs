@@ -12,7 +12,6 @@ use anyhow::Result;
 use super::Terminal;
 use super::beside::still_has;
 use super::call::{under, whole};
-use super::danger;
 use super::diff::{diff, undrawn};
 use super::message::{Messages, News};
 use super::names::Name;
@@ -22,8 +21,8 @@ use crate::acp::event::{
     ToolCall,
 };
 use crate::acp::{AUTH_REQUIRED, Goes, RpcError, TO_SIGN_IN};
-use crate::text::on_one_line;
-use crate::text::{QUOTED, exact, folded, printable, unseen};
+use crate::danger;
+use crate::text::{QUOTED, exact, folded, on_one_line, printable, unseen};
 use crate::tui::{Interactive, Tone};
 
 impl Terminal<'_> {

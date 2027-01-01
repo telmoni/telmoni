@@ -85,7 +85,7 @@ pub(super) fn begins<'w>(program: &str, rest: &'w [String]) -> Vec<&'w [String]>
 
 /// The commands that `line` starts, those that others among them are given to
 /// start too: each as its words.
-pub(super) fn started(line: &str) -> Vec<Vec<String>> {
+pub(crate) fn started(line: &str) -> Vec<Vec<String>> {
     let mut all = Vec::new();
     let mut left: Vec<(usize, Vec<String>)> =
         read(line, 0).into_iter().map(|one| (0, one)).collect();

@@ -16,9 +16,9 @@ use super::folder::{MESSAGE, Wait};
 use super::names::{Command, command};
 use super::screen::Screen;
 use super::seats::Seat;
-use super::shell::started;
 use super::{Chat, Event};
 use crate::acp::Goes;
+use crate::danger::shell::started;
 use crate::keeper::Below;
 use crate::text::on_one_line;
 
