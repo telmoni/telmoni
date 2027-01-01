@@ -193,6 +193,343 @@ fn an_agent_goes_on_in_the_session_it_had() {
     }
 }
 
+// How much context an agent has left is known as soon as its chat is reopened,
+// where it goes on in the session it said that of: before it says so again.
+// Of a session that is new nothing is told.
+#[test]
+fn the_context_an_agent_has_left_is_known_in_a_chat_reopened() {
+    for can in [Can::Resume, Can::V2, Can::No] {
+        let checkout = Checkout::new();
+        let fills = |used: u64| update("usage_update", json!({ "used": used, "size": 1000 }));
+        let first = vec![
+            can.starts("Fake").into(),
+            opens(2).into(),
+            can.turn(3, vec![fills(300), says_so(can, "FIRST")]),
+        ];
+        let first = all(checkout.0.join("first"), first);
+        chat_in(&checkout, first, in_turn(&["one"])).0.unwrap();
+
+        let opened = match can {
+            Can::No => opens(2).into(),
+            _ => can.asked_again(json!({})),
+        };
+        let again = vec![
+            can.starts("Fake").into(),
+            opened,
+            can.turn(3, vec![fills(450), says_so(can, "SECOND")]),
+        ];
+        let again = all(checkout.0.join("again"), again);
+        let mut lines = vec!["/usage", "two"];
+        if can == Can::No {
+            lines.push("yes");
+        }
+        lines.push("/usage");
+        let (held, _, hints, _) = chat_in(&checkout, again, in_turn(&lines));
+        held.unwrap();
+        let before = "Fake: no turn has ended yet\n    context: 300 of 1.0k tokens, 700 left, said \
+                      before this chat was reopened\n";
+        assert_eq!(hints.contains(before), can != Can::No, "{can:?}: {hints}");
+        let none = "(no agent has said anything of its use since this chat was reopened)";
+        assert_eq!(hints.contains(none), can == Can::No, "{can:?}: {hints}");
+        let now = "    context: 450 of 1.0k tokens, 550 left\n";
+        assert!(hints.contains(now), "{can:?}: {hints}");
+    }
+}
+
+// An agent can say how full its context is once its turn is over: a chat
+// reopened knows that too, and not what it said before.
+#[test]
+fn what_an_agent_says_last_of_its_context_is_what_is_kept() {
+    let checkout = Checkout::new();
+    let can = Can::Resume;
+    let fills = |used: u64| update("usage_update", json!({ "used": used, "size": 1000 }));
+    let first = all(
+        checkout.0.join("first"),
+        vec![
+            can.starts("Fake").into(),
+            opens(2).into(),
+            can.turn(3, vec![fills(250), chunk("FIRST")]),
+        ],
+    );
+    let lines = vec![
+        typing("> ", "one"),
+        then("> ", || vec![said(0, fills(850)), line("/usage")]),
+        ends(),
+    ];
+    let (held, _, hints, _) = chat_in(&checkout, first, lines);
+    held.unwrap();
+    assert!(hints.contains("150 left"), "{hints}");
+    let again = all(
+        checkout.0.join("again"),
+        vec![can.starts("Fake").into(), can.asked_again(json!({}))],
+    );
+    let (held, _, hints, _) = chat_in(&checkout, again, in_turn(&["/usage"]));
+    held.unwrap();
+    assert!(
+        hints.contains("context: 850 of 1.0k tokens, 150 left, said before"),
+        "{hints}"
+    );
+}
+
+// What an agent told of its context goes with the session it loses, also where
+// it can open no other; the tokens it used since stay counted. The next chat
+// does not take that session for one it can open.
+#[test]
+fn a_lost_session_takes_its_context_along_and_no_tokens() {
+    for opens_another in [true, false] {
+        let checkout = Checkout::new();
+        let can = Can::Resume;
+        let fills = update("usage_update", json!({ "used": 250, "size": 1000 }));
+        let first = all(
+            checkout.0.join("first"),
+            vec![
+                can.starts("Fake").into(),
+                opens(2).into(),
+                can.turn(3, vec![fills, chunk("FIRST")]),
+            ],
+        );
+        chat_in(&checkout, first, in_turn(&["one"])).0.unwrap();
+        let fails = |id: u64, code: i64| {
+            Step::Send(json!({ "jsonrpc": "2.0", "id": id,
+                "error": { "code": code, "message": "no" } }))
+        };
+        let used = json!({ "totalTokens": 60, "inputTokens": 50, "outputTokens": 10 });
+        let prompted = || expect(r#""method":"session/prompt""#);
+        let another = match opens_another {
+            true => opens(5).into(),
+            false => vec![expect(r#""method":"session/new""#), fails(5, -32603)],
+        };
+        let again = all(
+            checkout.0.join("again"),
+            vec![
+                can.starts("Fake").into(),
+                can.asked_again(json!({})),
+                vec![
+                    prompted(),
+                    chunk("SECOND"),
+                    ended_using(3, "end_turn", used),
+                ],
+                vec![prompted(), fails(4, -32002)],
+                another,
+            ],
+        );
+        let lines = in_turn(&["two", "/usage", "three", "/usage"]);
+        let (held, drawn, hints, _) = chat_in(&checkout, again, lines);
+        held.unwrap();
+        assert!(drawn.contains("lost its session"), "{drawn}");
+        assert_eq!(hints.matches("    context: ").count(), 1, "{hints}");
+        assert_eq!(
+            hints.matches("Fake: 60 tokens in 1 turn").count(),
+            2,
+            "{hints}"
+        );
+
+        let to = checkout.0.join("last");
+        let last = all(to.clone(), vec![can.starts("Fake").into(), opens(2).into()]);
+        let (held, _, hints, _) = chat_in(&checkout, last, in_turn(&["/usage"]));
+        held.unwrap();
+        assert_eq!(methods(&to), ["session/new"]);
+        assert!(!hints.contains("context: "), "{hints}");
+    }
+}
+
+// An update can leave out what has not changed, or take back what was said: it
+// means in a session opened again what it means in one that was never closed.
+#[test]
+fn what_an_update_of_its_context_leaves_out_is_as_its_agent_last_said() {
+    for can in [Can::Resume, Can::V2] {
+        for (says, left) in [
+            (json!({ "used": 850 }), Some("150 left")),
+            (
+                json!({ "cost": { "amount": 1, "currency": "USD" } }),
+                Some("750 left"),
+            ),
+            (json!({ "used": null }), None),
+        ] {
+            let checkout = Checkout::new();
+            let fills = |said: &serde_json::Value| update("usage_update", said.clone());
+            let first = all(
+                checkout.0.join("first"),
+                vec![
+                    can.starts("Fake").into(),
+                    opens(2).into(),
+                    can.turn(3, vec![fills(&json!({ "used": 250, "size": 1000 }))]),
+                ],
+            );
+            chat_in(&checkout, first, in_turn(&["one"])).0.unwrap();
+            let again = |kept: &str, did: Vec<Step>, lines: &[&'static str]| {
+                let parts = vec![
+                    can.starts("Fake").into(),
+                    can.asked_again(json!({})),
+                    can.turn(3, did),
+                ];
+                let steps = all(checkout.0.join(kept), parts);
+                let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(lines));
+                held.unwrap();
+                hints
+            };
+            let hints = again("second", vec![fills(&says)], &["two", "/usage"]);
+            let told = |hints: &str| match left {
+                Some(left) => hints.contains(left),
+                None => !hints.contains("context: "),
+            };
+            assert!(told(&hints), "{can:?} {says}: {hints}");
+            // A turn that says nothing of it changes nothing.
+            let hints = again("third", Vec::new(), &["/usage", "quiet", "/usage"]);
+            assert!(told(&hints), "{can:?} {says}, reopened: {hints}");
+            // What it took back alone is gone: the size still stands.
+            let hints = again(
+                "last",
+                vec![fills(&json!({ "used": 600 }))],
+                &["three", "/usage"],
+            );
+            assert!(hints.contains("400 left"), "{can:?} {says}: {hints}");
+        }
+    }
+}
+
+// Nothing of the context of a session that is gone is told in the next chat:
+// one lost as the chat ends, one whose agent opens none again by now, and one
+// that it told of before it refused to open it. ⚠ The next has the same name.
+#[test]
+fn the_context_of_a_session_that_is_gone_is_told_in_no_later_chat() {
+    let can = Can::Resume;
+    let fills = |used: u64| update("usage_update", json!({ "used": used, "size": 1000 }));
+    let resumes = || expect(r#""method":"session/resume""#);
+    let prompted = || expect(r#""method":"session/prompt""#);
+    let typed = in_turn;
+    let leaves = || {
+        let two = then("> ", || vec![line("two"), Event::InputClosed]);
+        vec![two]
+    };
+    let lost = vec![
+        can.starts("Fake").into(),
+        can.asked_again(json!({})),
+        vec![prompted(), refused(3, -32002, "no such session")],
+    ];
+    let unable = vec![
+        Can::No.starts("Fake").into(),
+        opens(2).into(),
+        Can::No.turn(3, vec![chunk("SECOND")]),
+    ];
+    let told = vec![
+        can.starts("Fake").into(),
+        vec![resumes(), fills(800), refused(2, -32603, "no")],
+        opens(3).into(),
+        can.turn(4, vec![chunk("SECOND")]),
+    ];
+    for (case, second, thens) in [
+        ("lost", lost, leaves()),
+        ("unable", unable, typed(&["/usage", "two", "yes", "/usage"])),
+        ("refused", told, typed(&["/usage", "two", "yes", "/usage"])),
+    ] {
+        let checkout = Checkout::new();
+        let first = all(
+            checkout.0.join("first"),
+            vec![
+                can.starts("Fake").into(),
+                opens(2).into(),
+                can.turn(3, vec![fills(250), chunk("FIRST")]),
+            ],
+        );
+        chat_in(&checkout, first, in_turn(&["one"])).0.unwrap();
+        let second = all(checkout.0.join("second"), second);
+        let (held, drawn, hints, record) = chat_in(&checkout, second, thens);
+        held.unwrap();
+        assert!(!(drawn + &hints).contains("left"), "{case}: {hints}");
+        assert!(!record.contains(r#""used":800"#), "{case}: {record}");
+        // Whoever is in the next chat.
+        let quiet = vec![Can::No.starts("Third").into(), opens(2).into()];
+        let quiet = all(checkout.0.join("third"), quiet);
+        let (held, _, hints, _) = chat_in(&checkout, quiet, in_turn(&["/usage"]));
+        held.unwrap();
+        assert!(!hints.contains("context: "), "{case}: {hints}");
+    }
+}
+
+// A session kept closed for what was excluded is opened again once that is
+// included, and what its agent said of its context is known with it.
+#[test]
+fn what_is_included_again_brings_the_context_of_its_session_back() {
+    let checkout = Checkout::new();
+    let can = Can::Resume;
+    let fills = update("usage_update", json!({ "used": 250, "size": 1000 }));
+    let quiet = |kept: &str| {
+        all(
+            checkout.0.join(kept),
+            vec![Can::No.starts("Fake").into(), opens(2).into()],
+        )
+    };
+    let chat = |kept: &str, other: Vec<Vec<Step>>, lines: &[&'static str]| {
+        let other = all(checkout.0.join(format!("{kept}-other")), other);
+        let seconds = vec![("other-acp", "Other", other)];
+        let (held, _, hints, _) = chat_in_among(&checkout, quiet(kept), seconds, in_turn(lines));
+        held.unwrap();
+        hints
+    };
+    let first = vec![
+        can.starts("Other").into(),
+        opens(2).into(),
+        can.turn(3, vec![fills, chunk("SAID")]),
+    ];
+    chat("first", first, &["/other one"]);
+    let hints = chat("second", Vec::new(), &["/exclude 1 @other", "/usage"]);
+    assert!(!hints.contains("context: "), "{hints}");
+    let third = vec![
+        can.starts("Other").into(),
+        can.asked_again(json!({})),
+        can.turn(3, vec![chunk("MORE")]),
+    ];
+    let lines = ["/include 1 @other", "/other more", "/usage"];
+    let hints = chat("third", third, &lines);
+    assert!(hints.contains("750 left"), "{hints}");
+    let hints = chat("last", Vec::new(), &["/usage"]);
+    assert!(hints.contains("750 left"), "{hints}");
+}
+
+// Nothing is told of the context of an agent that gets its session back no more:
+// as it was refused, with no other one opened, or as it has what is excluded.
+#[test]
+fn the_context_of_a_session_that_cannot_be_opened_again_is_not_told() {
+    for refused_both in [true, false] {
+        let checkout = Checkout::new();
+        let can = Can::Resume;
+        let fills = update("usage_update", json!({ "used": 250, "size": 1000 }));
+        let quiet = |kept: &str| {
+            all(
+                checkout.0.join(kept),
+                vec![Can::No.starts("Fake").into(), opens(2).into()],
+            )
+        };
+        let other = all(
+            checkout.0.join("other"),
+            vec![
+                can.starts("Other").into(),
+                opens(2).into(),
+                can.turn(3, vec![fills, chunk("SAID")]),
+            ],
+        );
+        let seconds = vec![("other-acp", "Other", other)];
+        let lines = in_turn(&["/other one"]);
+        let (held, _, _, _) = chat_in_among(&checkout, quiet("first"), seconds, lines);
+        held.unwrap();
+        let fails = |id: u64| refused(id, -32603, "no");
+        let mut steps: Vec<Step> = can.starts("Other").into();
+        steps.extend([expect(r#""method":"session/resume""#), fails(2)]);
+        steps.extend([expect(r#""method":"session/new""#), fails(3)]);
+        let other = all(checkout.0.join("again"), vec![steps]);
+        let does = match refused_both {
+            true => "/other two",
+            false => "/exclude 1 @other",
+        };
+        let seconds = vec![("other-acp", "Other", other)];
+        let lines = in_turn(&["/usage", does, "/usage"]);
+        let (held, _, hints, _) = chat_in_among(&checkout, quiet("second"), seconds, lines);
+        held.unwrap();
+        assert_eq!(hints.matches("750 left").count(), 1, "{does}: {hints}");
+    }
+}
+
 #[test]
 fn a_session_knows_its_late_reply_even_after_reopening() {
     for exclude in [false, true] {

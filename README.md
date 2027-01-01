@@ -93,7 +93,29 @@ telmoni resume CHAT_ID --screen     # reopen a chat on that screen
 
 Type a message and press Enter. The agents work in the folder you started in. A line typed during a turn waits until the turn ends. In the line-by-line chat, a line longer than your terminal takes (4,095 bytes on Linux) isn't sent, because its end is lost. Put long text in a file and ask the agent to read it.
 
-On a Unix terminal, `--screen` shows streaming replies and updates messages and tool calls in place. Page Up and Page Down scroll through the chat. Backspace deletes a character and Ctrl-U clears the input. Ctrl-C stops a turn and `/quit` exits. The screen needs at least 32 columns and 8 rows. Pipes, redirected output and simple terminals keep the line-by-line chat.
+On a Unix terminal, `--screen` shows streaming replies and updates messages and tool calls in place. The screen needs at least 32 columns and 8 rows. Below 14 rows it leaves out its blank rows and lines. Pipes, redirected output and simple terminals keep the line-by-line chat.
+
+The top of the screen shows the version, the folder and what is happening. Below that is every agent in the chat with its model: `›` marks the one your next message goes to, `●` one that has joined, `○` one that hasn't started, and `✎ can edit` the one that may change files. While nobody works, that is the one your next message goes to. It's nobody while you wait for another chat to finish in the folder. A narrow window leaves out models and idle agents first. An empty chat lists commands to start with.
+
+Each agent has a colour for its name, the bar beside its words and the `›` in the message box. An agent's words and tool calls always have that bar, so they can't pass for yours or Telmoni's. Telmoni's own warnings don't. While a question is open, the box says `Answer ›` instead. Under the box are the mode on the left, and the agent, model and effort on the right. `Ask → Plan` means the agent still has to take the mode you picked, and `(not confirmed)` that it never said it did.
+
+The screen uses only your terminal's own text colours and leaves its background alone. Everything shown in colour is also told in words or signs. Set `NO_COLOR` to turn colour off.
+
+| Key | What it does |
+| --- | --- |
+| Shift+Tab | Picks the agent's next mode, as `/mode next` does |
+| Page Up, Page Down | Scroll through the chat or a long question |
+| Up, Down | Scroll the chat by a row. In most terminals the mouse wheel does this too |
+| Left, Right, Home, End | Move in what you're typing. Hold Ctrl or Alt with Left or Right to move by a word |
+| Backspace, Delete | Delete a character. Alt+Backspace or Ctrl-W deletes a word |
+| Ctrl-U, Ctrl-K | Delete the whole input, or what's behind the cursor |
+| Ctrl-L | Draws the screen again |
+| Ctrl-C | Stops a turn |
+| Ctrl-\ | Ends the chat, also during a turn. Press it again if the chat doesn't end |
+
+While you read back, the chat stays where you are as agents go on, and `PgDn · newer` shows that there is more below. Sending a message takes you to the end.
+
+`/quit` exits.
 
 When several approvals are waiting, Tab switches between them. Check the command or change and the agent asking for it. Use Page Down to read a long question through to the end. Type your choice and press Enter. Each answer goes only to the question you saw. When that question changes, you must read it and answer again. Your draft stays separate from the answer.
 
@@ -107,7 +129,7 @@ A permission request holds everything the question does: the call, the answers i
 
 Use `request.reply(&source, text)` to send a `chat::Event::Answer` for the request you displayed. It carries the source, request ID, revision and typed answer. The chat checks the choice again and discards stale replies. The interactive screen uses this path. A plain input line answers the oldest open request.
 
-When an agent asks for permission, you see everything it told Telmoni it would do, including the whole command or each file and the change to it, whether that replaces a file you have, and the tool it would use. Type the number of your answer, or `yes` or `no`. If the agent changes what it is asking for before you answer, you're asked again. If it stops waiting for an answer, yours isn't sent to anyone. The line-by-line chat holds other output until you answer. The interactive screen keeps the question above the input.
+When an agent asks for permission, you see everything it told Telmoni it would do, including the whole command or each file and the change to it, whether that replaces a file you have, and the tool it would use. Type the number of your answer, or `yes` or `no`. If the agent changes what it is asking for before you answer, you're asked again. If it stops waiting for an answer, yours isn't sent to anyone. The line-by-line chat holds other output until you answer. The interactive screen keeps the question above the input. It marks each tab in a question or a change with `→`, so you can tell it from spaces.
 
 Some commands can destroy work: `rm`, `git reset --hard`, a database's `DROP`, `terraform destroy` and others like them, also inside another command. The question for one of those says so, with the agent and the folder. Only `yes` in full allows it, and only this once where the agent offers that. Deleting a file with an agent's own tool counts too. An agent decides for itself what it asks about, so Telmoni marks one of these that ran without your `yes`: without a question, after a `no`, or under a `yes` to something else. The mark is below the command, or at the end of the turn if the agent never says that it ended. Telmoni knows the common ones, not all of them. A different working folder, a different deletion target or a second run needs its own approval. If an ACP v2 agent asks about a command without a call ID, Telmoni matches the approval once, to the same command in the same session and turn. If the agent omits the folder when it reports running the command, Telmoni uses the folder in the request.
 
@@ -116,7 +138,7 @@ In the line-by-line chat, Telmoni's questions and notes are bold, and so is the 
 | In the chat | What it does |
 | --- | --- |
 | `/model`, `/model 3` | List every agent's models, or pick one. |
-| `/mode`, `/mode 2` | List the working agent's modes, or pick one. |
+| `/mode`, `/mode 2`, `/mode next` | List the working agent's modes, pick one, or go on to the next. |
 | `@codex MESSAGE` | Send a message to another agent, which works from then on. |
 | `/brief codex` | Show what that agent would be sent to catch up. |
 | `/thread`, `/thread 4` | List the chat's messages by number, or show one whole. |
@@ -133,6 +155,7 @@ In the line-by-line chat, Telmoni's questions and notes are bold, and so is the 
 | `/help` | List every command. |
 | `/quit`, `/exit` | End the chat. Type it again if an agent doesn't stop. |
 | Ctrl-C | Stop the turn. Press it again to end the chat. |
+| Ctrl-\ | End the chat, also during a turn. Press it again if the chat doesn't end. |
 
 If you add text to a chat command that takes no arguments, Telmoni shows how to use it and sends nothing. For example, `/help topic` stays in the chat. To send an agent its own command of the same name, address it explicitly with `/claude /help topic`.
 
@@ -150,12 +173,12 @@ Begin a message with `@` and an agent to choose who works next. Later messages s
 
 Before an agent is told what another was asked or said, you see all it would be sent to catch up, and nothing goes until you say `yes`. That includes an agent that comes back, also after another's turn failed or in a chat you reopen with it, and another agent's message that you pinned. `edit` lets you change it first: Telmoni names the file to edit, then shows you the result and asks again. `/exclude`, `/include`, `/note`, `/pin` and `/unpin` work at the question too, and show you what would go by then. If it has to go once more, because the agent refused the message or stopped, Telmoni writes it anew without your changes, says so and asks you first. The agent already at work is told of what you did yourself, such as a note or a file you edited, without a question, and `/handoff` shows what it was sent. Telmoni tells an agent each thing once:
 
-- The task as you first put it and what the chat [keeps](#keep-what-was-decided). After that, a session gets new or changed notes and the decisions they affect. An unrelated note won't send a pin again, even if you edited it out of an earlier hand-over.
-- What was said since that agent's last turn. A long answer is told in short, with up to 16 of the lines that settle, correct or rule something out. Long error messages are shortened too.
+- The task as you first put it and what the chat [keeps](#keep-what-was-decided). After that, a session gets new or changed notes and the decisions they affect. If shortening a reply could hide a correction to a decision the agent knows, that correction gets space ahead of other proposals. If it still won't fit, Telmoni says the old decision no longer stands. An unrelated note won't send a pin again, even if you edited it out of an earlier hand-over.
+- What was said since that agent's last turn. A long answer is told in short, with up to 16 of the lines that settle, correct or rule something out. When several replies compete for space, Telmoni sets aside room for up to three passages per older answer, including reasons and lists. If your own long messages fill that space, the oldest are shortened to make room, unless that would cut off words such as “instead” or “not”. Your messages and Telmoni's updates get first use of the freed space so a later correction can travel with the older answer. Telmoni uses English words such as “agreed” and “corrected” to pick lines, so it can miss a decision. Use `/note` or `/pin` for anything the next agent must know. Long error messages are shortened too.
 - What changed in the files, by hand too, and which turns you undid. If files changed during an agent's turn without the agent reporting it, that agent also gets the list with its next message, even after you reopen the chat.
-- Where it can read the whole chat, in a file written for that agent.
+- Where it can look up earlier messages by number, in a copy of the chat written for that agent. The copy follows the same rules as a hand-over: it leaves out what you excluded, and what other agents were asked and said appears there only once you've said `yes` to sending it.
 
-Agents' answers are quoted in it, so none can pass for your words. Telmoni names none of the [files it never copies](#see-and-undo-changes) there, though an agent's answer might. Where an agent says how much context it has left, you see that beside the question.
+Agents' answers are quoted in it, so none can pass for your words. Telmoni names none of the [files it never copies](#see-and-undo-changes) there, though an agent's answer might. Where an agent says how much context it has left, you see that beside the question, after its turns and in `/usage`. A chat you reopen remembers the last figure, as long as the agent goes on in the same session.
 
 If an agent reaches its plan's limit, Telmoni asks which of your other agents goes on with your message, even if that agent stops meanwhile. Nothing moves until you pick one. A review goes on only with an agent that has a review mode configured. If you choose `wait` after `/quit`, the chat ends when the turn finishes, even if the agent reaches its limit.
 
@@ -221,7 +244,7 @@ Agents can propose constraints, decisions and rejected approaches with the same 
 
 Use `/note 3 keep` or repeat the proposal yourself to confirm it. An agent’s suggested change to your note stays a proposal until you accept it. A corrected decision stays retired when an agent repeats it with a different reason or quotes a shortened hand-over. If an agent reports `Done 3:`, your note stays open until you mark it complete.
 
-`/exclude 4 @codex` keeps message 4, and what was noted from it, out of all that Telmoni tells that agent, also when you retry a message or reopen the chat. That includes a pin of the line that keeps such a note. What the files in the checkout show is separate: an excluded message's changes are still there to read. Without a name, no agent is told. Telmoni clears excluded messages from saved copies, including copies left by agents that are no longer available. It checks again when you reopen the chat. Telmoni warns you if an agent already has it in its session, or may have it from a message that failed, since that can't be taken back. That agent gets a new session the next time it's started. If the chat's record is damaged where an exclusion may have been, Telmoni says so and keeps everything before that from every agent, until you `/include` it. This isn't a lock: agents run as you, and one that goes looking can read any file you can.
+`/exclude 4 @codex` keeps message 4, and what was noted from it, out of all that Telmoni tells that agent, also when you retry a message or reopen the chat. That includes a pin of the line that keeps such a note. What the files in the checkout show is separate: an excluded message's changes are still there to read. Without a name, no agent is told. Telmoni clears excluded messages from saved copies, including copies left by agents that are no longer available. After `/include`, a message that never went to that agent is in its copy only once you've said `yes` to sending it. It checks again when you reopen the chat. Telmoni warns you if an agent already has it in its session, or may have it from a message that failed, since that can't be taken back. That agent gets a new session the next time it's started. If the chat's record is damaged where an exclusion may have been, Telmoni says so and keeps everything before that from every agent, until you `/include` it. This isn't a lock: agents run as you, and one that goes looking can read any file you can.
 
 ### One agent at a time in a folder
 

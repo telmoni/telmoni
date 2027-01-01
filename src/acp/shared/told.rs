@@ -121,6 +121,10 @@ impl Told {
         }
     }
 
+    pub(crate) fn recalls(&mut self, context: Context) {
+        self.context = context;
+    }
+
     pub(crate) fn session(&self) -> &Arc<str> {
         &self.session
     }

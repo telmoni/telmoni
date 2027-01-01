@@ -533,6 +533,18 @@ fn chat_reads_past_a_byte_that_is_not_text() {
     assert_eq!(stdout(&out), "Fake 1.0\none\ntwo\n");
 }
 
+/// What the screen draws until all of `parts` were in it, to the end of that
+/// frame. ⚠ Only what changed is drawn: which of them comes first, and whether in
+/// one frame, depends on how fast all this goes.
+#[cfg(target_os = "linux")]
+fn drawn_until(screen: &impl std::os::fd::AsFd, parts: &[&str]) -> String {
+    let mut drawn = String::new();
+    while !parts.iter().all(|part| drawn.contains(part)) {
+        drawn.push_str(&read_until(screen, "\x1b[?2026l"));
+    }
+    drawn
+}
+
 /// Reads `from` until what has been read ends with `text`, and fails where
 /// that has not come in `PATIENCE`.
 fn read_until(from: &impl std::os::fd::AsFd, text: &str) -> String {
@@ -3919,7 +3931,8 @@ fn the_screen_shows_the_address_before_the_turn_begins() {
     keys.write_all(b"@opencode hello\n").unwrap();
     let output = read_until(&screen, "hi there");
     let (_, after) = output.split_once("@opencode is the agent Fake").unwrap();
-    assert!(after.contains("\x1b[H"), "{output}");
+    // In a frame of its own.
+    assert!(after.contains("\x1b[?2026h"), "{output}");
     keys.write_all(b"/quit\n").unwrap();
     assert!(output_of(chat).status.success());
 }
@@ -3948,6 +3961,69 @@ fn an_agent_is_reached_by_the_name_of_its_program() {
     );
     assert_eq!(stdout(&out), "Fake 1.0\n(now Antigravity)\nseen\nagain\n");
     assert_eq!(prompts(&sent), [["look"], ["and there"]]);
+}
+
+#[test]
+fn a_long_gap_is_shortened_again_on_retry_after_reopening() {
+    use support::{Step, expect, opening, opening_as, prompts};
+    let sandbox = Sandbox::new();
+    let edge = "x".repeat(400);
+    let plan = format!("{edge}\nWe agreed to stream rows.\nReason: exports exceed RAM.\n{edge}");
+    let bulk = "y".repeat(13_130);
+    let path = added_agent(
+        &sandbox,
+        &answering(
+            &sandbox.root.join("first"),
+            opening(),
+            &["We agreed on HIDDEN.", &plan, &bulk, &bulk, &bulk],
+        ),
+    );
+    let sent = sandbox.root.join("sent");
+    let other = || opening_as("Other", serde_json::Value::Null);
+    let mut fails = vec![Step::Keep(sent.clone())];
+    fails.extend(other());
+    fails.extend([expect(r#""method":"session/prompt""#), Step::Exit(2)]);
+    another_agent(&sandbox, &path, "other", &fails);
+    let input = b"plan\ngo on\ngo on\ngo on\ngo on\n/exclude 2 @other\n";
+    let seed = typed(&sandbox, &["chat"], &path, input);
+    assert!(seed.status.success(), "{}", stderr(&seed));
+    let chat = sandbox.held();
+    let cut = typed(
+        &sandbox,
+        &["resume", &chat, "--agent", "other"],
+        &path,
+        b"build\nyes\n",
+    );
+    assert_eq!(cut.status.code(), Some(1));
+    support::plant_agent(
+        &sandbox.root.join("other"),
+        &answering(&sent, other(), &["ok", "ok"]),
+    );
+    let retry = typed(
+        &sandbox,
+        &["resume", &chat],
+        &path,
+        b"/retry\nyes\nfollow up\n",
+    );
+    assert!(retry.status.success(), "{}", stderr(&retry));
+    let sent = prompts(&sent);
+    assert_eq!(sent.len(), 3);
+    for (attempt, output, before) in [(&sent[0], &cut, "your"), (&sent[1], &retry, "the")] {
+        let heading = format!("Before {before} message, Other would be sent this to catch it up:");
+        assert_eq!(attempt[0], quoted_under(&stderr(output), &heading));
+        assert_eq!(attempt[1], "build");
+        assert!(!attempt[0].contains("HIDDEN"));
+        assert!(
+            attempt[0].contains("> We agreed to stream rows.\n> Reason: exports exceed RAM.\n")
+        );
+        assert!(!attempt[0].contains(&edge));
+    }
+    assert_eq!(sent[2], ["follow up"]);
+    let copy = sandbox
+        .telmoni_dir()
+        .join(format!("shared/other/{chat}.md"));
+    let copy = std::fs::read_to_string(copy).unwrap();
+    assert!(copy.contains(&edge) && !copy.contains("HIDDEN"));
 }
 
 // A message whose delivery was cut short is sent again only by a yes, with
@@ -6108,6 +6184,197 @@ fn an_agent_whose_message_never_ends_is_done_with() {
     );
 }
 
+// A switch and a command to the same agent could both go without a hand-over.
+// Older records did not mark either command as having gone alone.
+#[test]
+fn an_older_chat_keeps_an_agents_command_alone_after_reopening() {
+    use support::{opening, opening_as, prompts, update};
+    let sandbox = Sandbox::new();
+    let fake = answering(
+        &sandbox.root.join("fake"),
+        opening(),
+        &["approved answer", "unshared answer\nDecision: use JSON"],
+    );
+    let path = added_agent(&sandbox, &fake);
+    let kept = sandbox.root.join("to-other");
+    let mut steps = opening_as("Other", serde_json::Value::Null);
+    steps.push(update(
+        "available_commands_update",
+        serde_json::json!({"availableCommands": [{"name": "compact", "description": "x"}]}),
+    ));
+    another_agent(
+        &sandbox,
+        &path,
+        "other",
+        &answering(&kept, steps, &["ok", "short", "shorter"]),
+    );
+    let lines = b"one\n@other two\nyes\n@opencode three\nyes\n/pin 6\n@other /compact\n/compact\n@other continue\nno\n";
+    let first = typed(&sandbox, &["chat"], &path, lines);
+    assert!(first.status.success(), "{}", stderr(&first));
+    let sent = prompts(&kept);
+    assert_eq!(sent.len(), 3, "{}", stderr(&first));
+    assert_eq!(sent[1], ["/compact"]);
+    assert_eq!(sent[2], ["/compact"]);
+    let chat = sandbox.held();
+    let copy = sandbox
+        .telmoni_dir()
+        .join(format!("shared/other/{chat}.md"));
+    let check = || {
+        let read = std::fs::read_to_string(&copy).unwrap();
+        assert!(
+            read.contains("approved answer") && read.contains("shorter"),
+            "{read}"
+        );
+        assert!(
+            !read.contains("unshared answer") && !read.contains("use JSON"),
+            "{read}"
+        );
+        assert!(
+            !read.contains("to Fake: three") && !read.contains("Pinned:"),
+            "{read}"
+        );
+    };
+    check();
+
+    let file = sandbox.telmoni_dir().join(format!("chats/{chat}.jsonl"));
+    let mut rows = telmoni::chat::record_rows(&std::fs::read(&file).unwrap()).rows;
+    for row in &mut rows {
+        if row["text"] == "/compact" {
+            assert_eq!(
+                row.as_object_mut().unwrap().remove("alone"),
+                Some(true.into())
+            );
+        }
+    }
+    let old: String = rows.iter().map(|row| format!("{row}\n")).collect();
+    std::fs::write(file, old).unwrap();
+    let reopened = typed(
+        &sandbox,
+        &["resume", &chat],
+        &path,
+        b"/note todo: ship it\n",
+    );
+    assert!(reopened.status.success(), "{}", stderr(&reopened));
+    check();
+    assert!(std::fs::read_to_string(copy).unwrap().contains("ship it"));
+}
+
+// A copy of the chat that an earlier version left can hold more than its agent
+// may read: that is gone before any agent runs, not only before one is asked.
+#[test]
+fn an_older_copy_is_emptied_before_an_agent_runs() {
+    use support::{Step, opening, shell};
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let out = typed(&sandbox, &["chat"], &path, b"hello\n");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let chat = sandbox.held();
+    let copy = sandbox
+        .telmoni_dir()
+        .join(format!("shared/opencode/{chat}.md"));
+    let read = sandbox.root.join("read");
+    std::fs::write(&copy, "all of it, with SECRET-ONE\n").unwrap();
+    let reads = format!("/bin/cp '{}' '{}'", copy.display(), read.display());
+    let mut steps = vec![shell(&reads)];
+    steps.extend(opening());
+    steps.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin/opencode"), &steps);
+    let out = typed(&sandbox, &["resume", &chat], &path, b"");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!std::fs::read_to_string(&read).unwrap().contains("SECRET"));
+    let now = std::fs::read_to_string(&copy).unwrap();
+    assert!(now.contains("hi there") && !now.contains("SECRET"), "{now}");
+}
+
+// Where the copy of a chat can be neither written nor emptied, its agent could
+// still read what is kept from it since: it is sent nothing, and is not started.
+#[cfg(unix)]
+#[test]
+fn an_agent_whose_copy_cannot_be_emptied_gets_nothing() {
+    use support::{Step, chunk, done, expect, expect_all, opening, opening_as, shell};
+    let sandbox = Sandbox::new();
+    let copies = sandbox.telmoni_dir().join("shared/other");
+    let locks = |modes: [&str; 2]| {
+        let [files, folder] = modes;
+        let at = copies.display();
+        shell(&format!(
+            "/bin/chmod {files} '{at}'/*.md; /bin/chmod {folder} '{at}'"
+        ))
+    };
+    let turn = |id: u64, says: &str| {
+        [
+            expect(r#""method":"session/prompt""#),
+            chunk(says),
+            done(id, "end_turn"),
+        ]
+    };
+    let mut steps = opening();
+    steps.extend(turn(3, "SECRET-ONE"));
+    steps.push(expect(r#""method":"session/prompt""#));
+    steps.extend([locks(["400", "500"]), chunk("locked"), done(4, "end_turn")]);
+    steps.push(Step::UntilInputCloses);
+    let path = added_agent(&sandbox, &steps);
+    let other = sandbox.root.join("bin/other");
+    let mut steps = opening_as("Other", serde_json::json!(null));
+    steps.extend(turn(3, "read"));
+    steps.push(Step::UntilInputCloses);
+    support::plant_agent(&other, &steps);
+    let added = [
+        "agent",
+        "add",
+        "other",
+        "--command",
+        other.to_str().unwrap(),
+    ];
+    assert!(sandbox.run(&added, &[("PATH", &path)]).status.success());
+
+    // One that is in the chat.
+    let lines = b"hello\n@other look\nyes\n@opencode lock\nyes\n/exclude 2 @other\n@other go\n";
+    let out = typed(&sandbox, &["chat"], &path, lines);
+    let told = "it could still read what you kept from it";
+    assert!(
+        stderr(&out).contains(&format!("nothing was sent to Other: {told}")),
+        "{out:?}"
+    );
+    let end = "locked\n(nothing was sent; still Fake)\n";
+    assert!(stdout(&out).ends_with(end), "{out:?}");
+
+    // One that would be started. It stands in for an agent that reads at once.
+    let chmod = |mode: &str, path: &Path| {
+        let done = Command::new("/bin/chmod").arg(mode).arg(path).status();
+        assert!(done.unwrap().success());
+    };
+    let chat = sandbox.held();
+    let copy = copies.join(format!("{chat}.md"));
+    assert!(
+        std::fs::read_to_string(&copy)
+            .unwrap()
+            .contains("SECRET-ONE")
+    );
+    chmod("700", &copies);
+    chmod("600", &copy);
+    let started = sandbox.root.join("started");
+    let mut steps = vec![shell(&format!("echo > '{}'", started.display()))];
+    steps.extend(opening_as("Other", serde_json::json!(null)));
+    support::plant_agent(&other, &steps);
+    let mut steps = opening();
+    steps.push(expect_all(&[r#""method":"session/prompt""#]));
+    steps.extend([locks(["400", "500"]), chunk("locked"), done(3, "end_turn")]);
+    steps.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin/opencode"), &steps);
+    let resume = ["resume", &chat, "--agent", "opencode"];
+    let out = typed(
+        &sandbox,
+        &resume,
+        &path,
+        b"lock\nyes\n/exclude 1 @other\n@other go\nyes\n",
+    );
+    chmod("700", &copies);
+    let refused = format!("(other could not be started: {told}");
+    assert!(stdout(&out).contains(&refused), "{out:?}");
+    assert!(!started.exists());
+}
+
 #[test]
 fn requesting_a_screen_on_a_pipe_preserves_the_line_chat() {
     let sandbox = Sandbox::new();
@@ -6161,6 +6428,338 @@ fn the_screen_and_line_chat_give_the_same_pin_and_correction_replies() {
         writeln!(keys, "/quit").unwrap();
         let out = output_of(chat);
         assert!(out.status.success(), "{}", stdout(&out));
+    }
+}
+
+// The screen always shows who is there, whom the next message goes to, who may
+// change files, and the mode, model and effort that are on. All of it is drawn
+// in the terminal's own colours, an agent's in one.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_shows_who_works_in_which_mode_and_colour() {
+    use serde_json::json;
+    use std::io::Write;
+    use support::{Step, chunk, done, expect, expect_all, offering, opening_as};
+    let sandbox = Sandbox::new();
+    let options = |mode: &str| {
+        let mut options = offering("alpha", &[("alpha", "Alpha One")]);
+        options.as_array_mut().unwrap().push(json!({
+            "id": "mode", "name": "Mode", "category": "mode", "type": "select",
+            "currentValue": mode, "options": [
+                { "value": "ask", "name": "Ask First" }, { "value": "plan", "name": "Plan Only" }]
+        }));
+        options
+    };
+    let picks = |id: u64, mode: &str| {
+        let value = format!(r#""value":"{mode}""#);
+        [
+            expect_all(&[r#""configId":"mode""#, &value]),
+            Step::Send(json!({ "jsonrpc": "2.0", "id": id,
+                "result": { "configOptions": options(mode) } })),
+        ]
+    };
+    let mut steps = opening_as("First Agent", options("ask"));
+    steps.extend(picks(3, "plan"));
+    steps.extend(picks(4, "ask"));
+    steps.extend([
+        expect(r#""text":"hello""#),
+        chunk("hi there"),
+        done(5, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let mut other = opening_as("Second Agent", json!(null));
+    other.extend([
+        expect(r#""method":"session/prompt""#),
+        chunk("me too"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let second = sandbox.root.join("bin/second");
+    support::plant_agent(&second, &other);
+    let added = [
+        "agent",
+        "add",
+        "other",
+        "--command",
+        second.to_str().unwrap(),
+    ];
+    assert!(sandbox.run(&added, &[("PATH", &path)]).status.success());
+    let begin = "unset NO_COLOR; export TERM=xterm; /bin/stty rows 40 cols 110";
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --screen");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    let plain = |text: &str| -> String {
+        let mut pieces = text.split("\x1b[");
+        let first = pieces.next().unwrap_or_default().to_owned();
+        let rest =
+            pieces.map(|piece| piece.trim_start_matches(|c: char| "0123456789;?".contains(c)));
+        first
+            + &rest
+                .map(|piece| piece.get(1..).unwrap_or_default())
+                .collect::<String>()
+    };
+    let mut all = String::new();
+    let until = |all: &mut String, text: &str| {
+        let shown = read_until(&screen, text);
+        all.push_str(&shown);
+        plain(&shown)
+    };
+    // The header, the agents, the box and the row below it, in one frame.
+    let shown = until(&mut all, "Low\x1b[0m");
+    for part in [
+        concat!("Telmoni ", env!("CARGO_PKG_VERSION"), "  "),
+        "○ Ready",
+        "› First Agent · Alpha One ✎ can edit   ○ other",
+        "Ask First   Shift+Tab · mode",
+        "First Agent · Alpha One · Low",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    // Twice round, back to where it began.
+    keys.write_all(b"\x1b[Z").unwrap();
+    until(&mut all, "Plan Only\x1b[0m");
+    keys.write_all(b"\x1b[Z").unwrap();
+    until(&mut all, "Ask First\x1b[0m");
+    keys.write_all(b"hello\n").unwrap();
+    // Its answer and its end can come in one frame, or in one each.
+    let mut shown = String::new();
+    loop {
+        shown.push_str(&until(&mut all, "\x1b[?25h"));
+        if shown.contains("hi there") && shown.contains("✓ Finished") {
+            break;
+        }
+    }
+    keys.write_all(b"@other hello too\n").unwrap();
+    until(&mut all, "Answer › ");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    keys.write_all(b"yes\n").unwrap();
+    until(&mut all, "me too");
+    let shown = plain(&all);
+    let list = "● First Agent · Alpha One   › Second Agent ✎ can edit";
+    assert!(shown.contains(list), "{shown}");
+    // The rest of that frame, with the message box.
+    until(&mut all, "\x1b[?25h");
+    keys.write_all(b"/quit\n").unwrap();
+    drop(keys);
+    assert!(chat.wait().unwrap().success());
+    for (colour, name, said) in [
+        ("36", "First Agent", "hi there"),
+        ("35", "Second Agent", "me too"),
+    ] {
+        for drawn in [
+            format!("\x1b[1;{colour}m● {name}\x1b[0m"),
+            format!("\x1b[{colour}m│ \x1b[0m{said}"),
+            format!("\x1b[1;{colour}m› \x1b[0m"),
+        ] {
+            assert!(all.contains(&drawn), "{drawn:?} is not in {all:?}");
+        }
+    }
+    // None of the program's own making, and nothing behind the text.
+    for code in all.split("\x1b[").skip(1) {
+        let Some((codes, _)) = code.split_once('m') else {
+            continue;
+        };
+        if codes.chars().all(|c| c.is_ascii_digit() || c == ';') {
+            let own = |code: &str| matches!(code.parse(), Ok(0 | 1 | 2 | 30..=37 | 90..=97));
+            assert!(codes.split(';').all(own), "{codes}");
+        }
+    }
+}
+
+// A terminal set up to draw signs twice as wide says so when it is asked, and no
+// row is too long for it from then on.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_fits_a_terminal_that_draws_its_signs_wide() {
+    use std::io::Write;
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let begin = "export TERM=xterm; /bin/stty rows 24 cols 90";
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --screen");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "\x1b[2;1H·\x1b[6n");
+    let rule = format!("H{}\x1b[K", "─".repeat(89));
+    drawn_until(&screen, &[&rule, "● Fake 1.0"]);
+    // Most answer so, and nothing changes.
+    keys.write_all(b"\x1b[2;2R").unwrap();
+    keys.write_all(b"a").unwrap();
+    let typed = read_until(&screen, "› a");
+    assert!(!typed.contains('─'), "{typed:?}");
+    keys.write_all(b"\x1b[2;3R").unwrap();
+    read_until(&screen, &format!("H{}\x1b[K", "─".repeat(44)));
+    keys.write_all(b"\x15/quit\n").unwrap();
+    drop(keys);
+    let ended = ended_within(&mut chat, PATIENCE);
+    assert!(ended.is_some_and(|status| status.success()));
+}
+
+// Whether to leave is asked as any other question is: in the message box, which
+// keeps what was typed of a message.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_asks_whether_to_wait_or_to_stop_in_its_message_box() {
+    use std::io::Write;
+    use support::{Step, chunk, done, expect, opening, shell};
+    let sandbox = Sandbox::new();
+    let go = sandbox.root.join("go");
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""method":"session/prompt""#),
+        chunk("at it"),
+        shell(&format!(
+            "until [ -e '{}' ]; do /bin/sleep .1; done",
+            go.display()
+        )),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let begin = "export TERM=xterm; /bin/stty rows 24 cols 90";
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --screen");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "● Fake 1.0");
+    keys.write_all(b"hello\n").unwrap();
+    read_until(&screen, "│ at it");
+    keys.write_all(b"/quit\n").unwrap();
+    let asks = [
+        "? Still going: this turn.",
+        "Answer › ",
+        "wait or stop   Enter · answer",
+    ];
+    drawn_until(&screen, &asks);
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    keys.write_all(b"wait\n").unwrap();
+    read_until(&screen, "H› ");
+    std::fs::write(&go, "").unwrap();
+    let ended = ended_within(&mut chat, PATIENCE);
+    assert!(ended.is_some_and(|status| status.success()));
+}
+
+// While another chat has the folder nobody here is said to be able to edit, and
+// the one the message goes to is the one it was typed for.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_tells_of_no_one_who_can_edit_while_another_chat_has_the_folder() {
+    use std::io::Write;
+    use support::{Step, done, expect, opening_as};
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let other = sandbox.root.join("bin/other");
+    let mut steps = opening_as("Other", serde_json::json!(null));
+    steps.extend([
+        expect(r#""method":"session/prompt""#),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    support::plant_agent(&other, &steps);
+    let added = [
+        "agent",
+        "add",
+        "other",
+        "--command",
+        other.to_str().unwrap(),
+    ];
+    assert!(sandbox.run(&added, &[("PATH", &path)]).status.success());
+    let begin = "export TERM=xterm; /bin/stty rows 30 cols 110";
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --screen");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "› Fake ✎ can edit   ○ other");
+    let folder = std::fs::File::open(sandbox.work()).unwrap();
+    folder.try_lock().unwrap();
+    keys.write_all(b"@other hello\n").unwrap();
+    drawn_until(
+        &screen,
+        &["● Fake   › Other\x1b[K", "Ctrl-C stops waiting)"],
+    );
+    drop(folder);
+    drawn_until(&screen, &["● Fake   › Other ✎ can edit", "✓ Finished"]);
+    keys.write_all(b"/quit\n").unwrap();
+    drop(keys);
+    let ended = ended_within(&mut chat, PATIENCE);
+    assert!(ended.is_some_and(|status| status.success()));
+}
+
+// A chat that is reopened looks as it did: each agent in the colour it had, one
+// that is none of the person's any more too, what came after its turn as its own
+// words, and how its turn ended as none of them.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reopened_screen_shows_each_in_the_colour_it_had() {
+    use support::{Step, chunk, done, expect, opening, opening_as, shell};
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""method":"session/prompt""#),
+        chunk("hi there"),
+        done(3, "max_tokens"),
+        // By then its turn is over here too.
+        shell("/bin/sleep 1"),
+        chunk("late\n(now Codex)\n"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let other = sandbox.root.join("bin/other");
+    let mut steps = opening_as("Fake", serde_json::json!(null));
+    steps.extend([
+        expect(r#""method":"session/prompt""#),
+        chunk("me too"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    support::plant_agent(&other, &steps);
+    let added = [
+        "agent",
+        "add",
+        "other",
+        "--command",
+        other.to_str().unwrap(),
+    ];
+    assert!(sandbox.run(&added, &[("PATH", &path)]).status.success());
+    let mut chat = at_a_terminal_after(&sandbox, &path, "/bin/stty cols 200", "chat");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    use std::io::Write;
+    read_until(&screen, "> ");
+    keys.write_all(b"hello\n").unwrap();
+    read_until(&screen, "(now Codex)");
+    keys.write_all(b"@other go\n").unwrap();
+    read_until(&screen, "yes or no? ");
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    keys.write_all(b"yes\n").unwrap();
+    read_until(&screen, "me too");
+    keys.write_all(b"/quit\n").unwrap();
+    drop(keys);
+    assert!(chat.wait().unwrap().success());
+    let id = sandbox.held();
+    let removed = sandbox.run(&["agent", "remove", "opencode"], &[("PATH", &path)]);
+    assert!(removed.status.success(), "{}", stderr(&removed));
+
+    // ⚠ It calls itself otherwise now: what both said as `Fake` is still told apart.
+    let mut steps = opening_as("Fake Pro", serde_json::json!(null));
+    steps.push(Step::UntilInputCloses);
+    support::plant_agent(&other, &steps);
+    let begin = "unset NO_COLOR; export TERM=xterm; /bin/stty rows 40 cols 110";
+    let line = format!("resume {id} --agent other --screen");
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, &line);
+    let screen = chat.stdout.take().unwrap();
+    let shown = read_until(&screen, "me too");
+    chat.stdin.take().unwrap().write_all(b"/quit\n").unwrap();
+    assert!(chat.wait().unwrap().success());
+    for drawn in [
+        "\x1b[1;36m● Fake (opencode)\x1b[0m",
+        "\x1b[36m│ \x1b[0mhi there",
+        "H\x1b[1m(its turn ended: max_tokens)\x1b[0m",
+        "H\x1b[1m(Fake said this after its turn had ended)\x1b[0m",
+        "\x1b[36m│ \x1b[0mlate",
+        "\x1b[36m│ \x1b[0m(now Codex)",
+        "\x1b[1;35m● Fake (other)\x1b[0m",
+        "\x1b[35m│ \x1b[0mme too",
+    ] {
+        assert!(shown.contains(drawn), "{drawn:?} is not in {shown:?}");
     }
 }
 
@@ -6225,17 +6824,22 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
     let ready = read_until(screen, "Fake 1.0");
     assert!(ready.contains("\x1b[?1049h"), "{ready}");
     keys.write_all("cafex\x7f\x7fé\n".as_bytes()).unwrap();
-    let first = read_until(screen, "Tab · next");
+    let first = drawn_until(screen, &["Tab · next", "? $ make all"]);
     assert!(
         first.contains("Checking[2J now") && !first.contains("\x1b[2J"),
         "{first}"
     );
-    read_until(screen, "? $ make all");
     keys.write_all(b"\t").unwrap();
     read_until(screen, "? $ rm -rf out");
     // The row breaks where the folder's name, which differs by run, puts it.
     let warned = read_until(screen, "once)");
-    let unbroken = warned.replace("\\\r\r\n\x1b[2K    ", "");
+    let rows = warned.split("\\\x1b[K");
+    let unbroken: String = rows
+        .map(|row| match row.split_once("H    ") {
+            Some((place, rest)) if place.starts_with("\x1b[") => rest,
+            _ => row,
+        })
+        .collect();
     assert!(
         unbroken.contains("only yes, in full, allows it"),
         "{warned}"
@@ -6244,8 +6848,10 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
     keys.write_all(b"1\n").unwrap();
     read_until(screen, "Type yes in full");
     keys.write_all(b"yes\n").unwrap();
-    read_until(screen, "Permission 12 · answered · Allow");
-    read_until(screen, "? $ make all");
+    drawn_until(
+        screen,
+        &["Permission 12 · answered · Allow", "? $ make all"],
+    );
     std::thread::sleep(Duration::from_millis(600));
     keys.write_all(b"no\n").unwrap();
     read_until(screen, "Permission 11 · answered · Reject");
@@ -6266,4 +6872,202 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
     read_until(screen, "Finished both.");
     keys.write_all(b"\x04").unwrap();
     restored(chat);
+}
+
+// The screen is drawn for what happens: another size has all of it drawn in
+// that, Ctrl-L again as it is, and a key only the row it is typed in. The wheel,
+// which a terminal sends as arrows, moves the chat, and the arrows the cursor.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_follows_the_window_and_sends_only_what_changed() {
+    use std::io::Write;
+    use support::{Step, chunk, done, expect, opening, shell};
+    let sandbox = Sandbox::new();
+    let go = sandbox.root.join("go");
+    let mut steps = opening();
+    let lines: String = (0..40).map(|n| format!("line {n};\n")).collect();
+    steps.extend([
+        expect(r#""text":"ab c d""#),
+        chunk(&lines),
+        shell(&format!(
+            "until [ -e '{}' ]; do /bin/sleep .1; done",
+            go.display()
+        )),
+        chunk("and on\n"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let tty = sandbox.root.join("tty");
+    let begin = format!(
+        "/usr/bin/tty >'{}'; export TERM=xterm; /bin/stty rows 24 cols 90",
+        tty.display()
+    );
+    let mut chat = at_a_terminal_after(&sandbox, &path, &begin, "chat --screen");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    let ends = "\x1b[?2026l";
+    read_until(&screen, "● Fake 1.0");
+    read_until(&screen, ends);
+    let rule = |columns: usize| format!("H{}\x1b[K", "─".repeat(columns - 1));
+
+    // `acd`, the cursor moved in three ways terminals have, and letters put in.
+    keys.write_all(b"acd").unwrap();
+    let typed = read_until(&screen, "› acd\x1b7\x1b[K");
+    assert!(
+        !typed.contains("Telmoni") && !typed.contains('─'),
+        "{typed:?}"
+    );
+    keys.write_all(b"\x1b[D \x1bOD\x1b[1;5D").unwrap();
+    read_until(&screen, "› \x1b7ac d\x1b[K");
+    keys.write_all(b"\x1b[Cb ").unwrap();
+    read_until(&screen, "› ab \x1b7c d\x1b[K");
+
+    let tty = std::fs::read_to_string(&tty).unwrap();
+    let size = |columns: &str| {
+        let set = Command::new("/bin/stty")
+            .args(["-F", tty.trim(), "cols", columns])
+            .status();
+        assert!(set.unwrap().success());
+    };
+    size("70");
+    read_until(&screen, "\x1b[H\x1b[J");
+    read_until(&screen, &rule(70));
+    read_until(&screen, ends);
+    keys.write_all(b"\x0c").unwrap();
+    read_until(&screen, "\x1b[H\x1b[J");
+    read_until(&screen, "● Fake 1.0");
+    read_until(&screen, &rule(70));
+    read_until(&screen, ends);
+
+    keys.write_all(b"\n").unwrap();
+    read_until(&screen, "line 39;");
+    read_until(&screen, ends);
+    keys.write_all(b"\x1b[A\x1bOA\x1b[A").unwrap();
+    read_until(&screen, "PgDn · newer");
+    // What comes below there leaves every row of the chat as it is.
+    std::fs::write(&go, "").unwrap();
+    let finished = read_until(&screen, "✓ Finished");
+    assert!(!finished.contains("and on") && !finished.contains("line"));
+    keys.write_all(b"\x1b[6~").unwrap();
+    read_until(&screen, "and on");
+    keys.write_all(b"/quit\n").unwrap();
+    let ended = ended_within(&mut chat, PATIENCE);
+    assert!(ended.is_some_and(|status| status.success()));
+}
+
+// A chat stopped and gone on with, as by Ctrl-Z and `fg`, has the keys again:
+// the shell between has set the terminal as it has it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_takes_the_terminal_again_once_it_goes_on() {
+    use std::io::Write;
+    let sandbox = Sandbox::new();
+    let path = added_agent(&sandbox, &hello_agent());
+    let (tty, id) = (sandbox.root.join("tty"), sandbox.root.join("id"));
+    let begin = format!(
+        "/usr/bin/tty >'{}'; echo $$ >'{}'; export TERM=xterm; \
+         /bin/stty rows 24 cols 90",
+        tty.display(),
+        id.display()
+    );
+    let mut chat = at_a_terminal_after(&sandbox, &path, &begin, "chat --screen");
+    let mut keys = chat.stdin.take().unwrap();
+    let screen = chat.stdout.take().unwrap();
+    read_until(&screen, "● Fake 1.0");
+    read_until(&screen, "\x1b[?2026l");
+    let [tty, id] = [tty, id].map(|held| std::fs::read_to_string(held).unwrap());
+    let set = Command::new("/bin/stty")
+        .args(["-F", tty.trim(), "sane"])
+        .status();
+    assert!(set.unwrap().success());
+    let sent = Command::new("/bin/kill")
+        .args(["-CONT", "--", &format!("-{}", id.trim())])
+        .status();
+    assert!(sent.unwrap().success());
+    read_until(&screen, "\x1b[H\x1b[J");
+    keys.write_all(b"x").unwrap();
+    read_until(&screen, "› x\x1b7");
+    keys.write_all(b"\x15/quit\n").unwrap();
+    let ended = ended_within(&mut chat, PATIENCE);
+    assert!(ended.is_some_and(|status| status.success()));
+}
+
+// Ctrl-\ gives the terminal back too. It ends the chat as being told to end
+// does, its turn kept as far as it went. Pressed again it ends one that is
+// held up, here by a Git that waits for its settings, without waiting for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_quit_key_ends_the_screen_and_restores_the_terminal() {
+    use std::io::Write;
+    use std::time::Duration;
+    use support::{Step, chunk, expect, opening};
+
+    // The shell has the key as well, and goes on to look at the terminal.
+    let start = |sandbox: &Sandbox, path: &str, more: &str| {
+        let begin = format!(
+            "trap ':' QUIT; export TERM=xterm{more}; /bin/stty rows 24 cols 92 || exit 1; \
+             before=$(/bin/stty -g) || exit 1"
+        );
+        let line = "chat --screen; status=$?; after=$(/bin/stty -g) || exit 1; \
+                    test \"$before\" = \"$after\" && echo \"restored $status\"";
+        at_a_terminal_after(sandbox, path, &begin, line)
+    };
+    let restored = |mut chat: std::process::Child, status: &str| {
+        let screen = chat.stdout.take().unwrap();
+        // The last thing drawn is that the screen is left.
+        let left = read_until(&screen, "\x1b[?1049l");
+        let after = read_until(&screen, &format!("restored {status}\r\n"));
+        assert!(!after.contains('\x1b'), "{left}{after}");
+        let ended = ended_within(&mut chat, Duration::from_secs(8));
+        assert_eq!(ended.and_then(|status| status.code()), Some(0));
+    };
+
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.extend([
+        expect(r#""text":"begin""#),
+        chunk("half of it\n"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let mut chat = start(&sandbox, &path, "");
+    let mut keys = chat.stdin.take().unwrap();
+    read_until(chat.stdout.as_ref().unwrap(), "Fake 1.0");
+    keys.write_all(b"begin\n").unwrap();
+    read_until(chat.stdout.as_ref().unwrap(), "half of it");
+    keys.write_all(b"\x1c").unwrap();
+    restored(chat, "0");
+    let mut again = opening();
+    again.push(Step::UntilInputCloses);
+    support::plant_agent(&sandbox.root.join("bin").join("opencode"), &again);
+    let reopened = typed(&sandbox, &["resume", &sandbox.held()], &path, b"");
+    assert!(stdout(&reopened).contains("half of it"), "{reopened:?}");
+
+    let sandbox = Sandbox::new();
+    let mut steps = opening();
+    steps.push(Step::UntilInputCloses);
+    let path = added_agent(&sandbox, &steps);
+    let made = Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .current_dir(sandbox.work())
+        .env_clear()
+        .env("HOME", sandbox.home())
+        .status();
+    assert!(made.unwrap().success());
+    let settings = sandbox.root.join("settings");
+    support::fifo(&settings);
+    let more = format!(" GIT_CONFIG_GLOBAL='{}'", settings.display());
+    let mut chat = start(&sandbox, &path, &more);
+    let mut keys = chat.stdin.take().unwrap();
+    read_until(chat.stdout.as_ref().unwrap(), "\x1b[?1049h");
+    keys.write_all(b"begin\n").unwrap();
+    // Opens once Git is there to read it, which then waits for its end.
+    let held_up = std::fs::File::options().write(true).open(&settings);
+    keys.write_all(b"\x1c").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(chat.try_wait().unwrap().is_none(), "nothing held it up");
+    keys.write_all(b"\x1c").unwrap();
+    restored(chat, "1");
+    drop(held_up);
 }

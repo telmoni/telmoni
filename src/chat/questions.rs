@@ -21,7 +21,7 @@ pub(super) enum Asked {
     Send(Recipient, Delivery),
     /// Lines typed for where the chat then did not move, to be taken by the
     /// agent in that slot, which works now.
-    Here(usize, Vec<String>),
+    Here(usize, (String, Option<String>), Vec<String>),
     /// A message that begins with an `@` that names nobody, to be sent as it
     /// is to the agent in that slot, which works now; and that name.
     AsItIs(usize, String, String),
@@ -36,11 +36,11 @@ pub(super) enum Asked {
 }
 
 impl Asked {
-    /// What the line that waits for the answer begins with.
+    /// What the line that waits for the answer can say.
     pub(super) fn waits_for(&self) -> &'static str {
         match self {
-            Self::Instead(..) => "a number, or no? ",
-            _ => "yes or no? ",
+            Self::Instead(..) => "a number, or no",
+            _ => "yes or no",
         }
     }
 
@@ -273,9 +273,22 @@ impl Chat<'_> {
             &format!("You typed this for {wanted}, and {here} works here:"),
             &lines.join("\n"),
         )?;
-        let question = format!("? Send it to {here}? yes sends it; no drops it");
-        self.ask(screen, &question, Asked::Here(self.current, lines))?;
+        self.ask_here(screen, lines)?;
         Ok(true)
+    }
+
+    /// The id of the mode the agent working now is in: two can have one name.
+    fn mode_here(&self) -> Option<String> {
+        let seat = self.seat(self.current).ok()?;
+        seat.mode().map(str::to_owned)
+    }
+
+    /// Asks whether the agent working now is to have `lines`, in the mode it is in.
+    fn ask_here(&mut self, screen: &mut Screen<'_, '_>, lines: Vec<String>) -> Result<()> {
+        let here = self.here();
+        let question = format!("? Send it to {here}? yes sends it; no drops it");
+        let here = (here, self.mode_here());
+        self.ask(screen, &question, Asked::Here(self.current, here, lines))
     }
 
     /// Shows `question`, a yes or no to `asked`, and waits for the answer.
@@ -369,7 +382,12 @@ impl Chat<'_> {
         screen.settle()?;
         match pending.asked {
             Asked::Send(recipient, delivery) => self.deliver(screen, recipient, delivery, yes),
-            Asked::Here(_, lines) => {
+            Asked::Here(_, here, lines) => {
+                // ⚠ The yes was to another mode than it is in by now.
+                if yes && here != (self.here(), self.mode_here()) {
+                    self.ask_here(screen, lines)?;
+                    return Ok(None);
+                }
                 if yes {
                     let at = Some(Instant::now());
                     for text in lines.into_iter().rev() {
@@ -412,10 +430,11 @@ impl Chat<'_> {
             return Ok(());
         }
         self.leaving = Some(Leaving::Asked(Instant::now()));
-        screen.aside(
+        screen.asks_meanwhile(Some((
             "? Still going: this turn. wait ends the chat when that has finished; \
              stop stops it first",
-        )
+            "wait or stop",
+        )))
     }
 
     /// Drops what was shown for a yes, and what was typed and not yet sent,
@@ -436,7 +455,7 @@ impl Chat<'_> {
                 screen.aside("(the message shown for a yes was not sent)")?;
             }
             Some(Asked::PutBack(_)) => screen.aside("(no file was put back)")?,
-            Some(Asked::Here(_, lines)) => unsent += lines.len(),
+            Some(Asked::Here(_, _, lines)) => unsent += lines.len(),
             // It was sent, and is in the record: that nobody goes on with it is
             // how it was.
             Some(Asked::Instead(..)) | None => {}
@@ -466,6 +485,7 @@ impl Chat<'_> {
             "s" | "stop" => true,
             _ => return screen.aside("(answer wait or stop)"),
         };
+        screen.asks_meanwhile(None)?;
         self.leaving = Some(Leaving::Soon);
         if !stop {
             return screen.aside("(the chat ends after this turn)");

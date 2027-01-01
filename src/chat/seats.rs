@@ -18,8 +18,9 @@ use super::options::{Modes, Wanted};
 use super::permission::turn_down;
 use super::questions::{Astray, Leaving};
 use super::screen::Screen;
-use super::sessions::Began;
+use super::sessions::{Began, Filled};
 use super::turn::Turn;
+use super::usage::holding;
 use super::{Chat, Event, INPUT_LOST, UPDATE};
 use crate::acp::{
     GLANCE, Incoming, NO_SESSIONS, NOT_FOUND, Offer, Process, Protocol, Reopens, RpcError, Said,
@@ -58,6 +59,8 @@ pub(super) struct Seat {
     /// that holds them.
     pub(super) models: Option<(String, Offer)>,
     pub(super) modes: Option<Modes>,
+    /// How hard its model is to think, where it offers a choice of that.
+    pub(super) effort: Option<Offer>,
     /// The commands of its own it says a line may start with, each with
     /// what it says of it.
     pub(super) commands: Vec<(String, String)>,
@@ -200,6 +203,7 @@ impl Seat {
         let options = opened.get("configOptions");
         self.models = options.and_then(|options| self.protocol.models(options));
         self.modes = Modes::said(self.protocol, opened);
+        self.effort = options.and_then(|options| self.protocol.effort(options));
         (self.commands, self.commands_by) = if self.protocol.opens_whole() {
             (Seat::commands_from(opened), None)
         } else {
@@ -382,7 +386,14 @@ impl Chat<'_> {
         };
         match (&seat.modes, seat.mode()) {
             (Some(modes), Some(mode)) => {
-                format!("{} in {}", seat.signed(), printable(modes.offer.name(mode)))
+                // ⚠ It may still be in another, which can allow more.
+                let sure = if modes.is_confirmed() {
+                    ""
+                } else {
+                    " (not confirmed)"
+                };
+                let name = printable(modes.offer.name(mode));
+                format!("{} in {name}{sure}", seat.signed())
             }
             _ => seat.signed(),
         }
@@ -663,7 +674,7 @@ impl Chat<'_> {
         }
         let protocol = started.protocol;
         let (began, again) = self.again(&mut agent, slot, &id, &started)?;
-        let (opened, standing) = match again {
+        let (opened, standing, context) = match again {
             Some(again) => again,
             None => {
                 let opened = self
@@ -677,7 +688,7 @@ impl Chat<'_> {
                     trusted,
                     ..Standing::default()
                 };
-                (opened, standing)
+                (opened, standing, Filled::default())
             }
         };
         let name = |key| text(&started.info, key);
@@ -691,6 +702,7 @@ impl Chat<'_> {
             session: protocol.session(""),
             models: None,
             modes: None,
+            effort: None,
             commands: Vec::new(),
             commands_by: None,
             standing: Standing::default(),
@@ -704,10 +716,22 @@ impl Chat<'_> {
         };
         seat.begin(&opened)?;
         seat.standing = standing;
-        if began != Began::Again {
-            self.begins_anew(&seat.id);
+        if began == Began::Again {
+            self.resumes(&seat.id, &seat.title, context);
+            seat.session.recalls(holding(context));
+        } else {
+            // ⚠ The new one can have the same name.
+            self.let_go(&seat.id);
         }
-        self.record.keep(&seat.row());
+        let mut row = seat.row();
+        // Of those before it too, where the chat is older than that.
+        let mut colours = self.colours();
+        let known = |id: &String| *id == seat.id || self.record.names.contains_key(id);
+        colours.retain(|id, _| known(id) && !self.record.colours.contains_key(id));
+        if !colours.is_empty() {
+            row["colours"] = json!(colours);
+        }
+        self.record.keep(&row);
         Ok((seat, began))
     }
 
@@ -736,6 +760,9 @@ impl Chat<'_> {
         let gone = result.as_ref().is_err_and(|why| why.code == NOT_FOUND);
         if gone && let Ok(seat) = self.seat_mut(slot) {
             seat.lost = true;
+            // At once: the chat can end before another is opened.
+            let id = seat.id.clone();
+            self.let_go(&id);
         }
     }
 
@@ -774,8 +801,6 @@ impl Chat<'_> {
                 screen.note(&format!("({title} could open none: {why})"))?;
                 continue;
             }
-            let id = self.seat(slot)?.id.clone();
-            self.begins_anew(&id);
             // What was asked of the other one and is yet to be answered.
             self.unheard.retain(|(of, _, _)| *of != slot);
             let row = self.seat(slot)?.row();

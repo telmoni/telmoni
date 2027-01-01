@@ -2,6 +2,7 @@
 //! one of them; and `resume` and `forget`, for the chats already held.
 
 mod interactive;
+mod keys;
 
 use std::cell::Cell;
 use std::ffi::OsStr;
@@ -16,8 +17,8 @@ use anyhow::{Context as _, Result, bail};
 use telmoni::acp::Process;
 use telmoni::agents::{Roots, by_program, scan};
 use telmoni::chat::{
-    EDITED, Event, Other, Place, Stopped, Terminal, WRITTEN_AS, erase, finish, from_person, now,
-    record_rows, run, unshare,
+    EDITED, Event, Other, Place, Stopped, Terminal, WRITTEN_AS, blank, erase, finish, from_person,
+    now, record_rows, run, unshare,
 };
 use telmoni::text::{cut_to, printable};
 
@@ -443,6 +444,15 @@ fn hold(
     if !interactive {
         typed_lines(edge.sender.clone(), edge.at_terminal);
     }
+    if reopened && let Some(chat) = record.file_stem().and_then(OsStr::to_str) {
+        blank(&edge.shared, chat).with_context(|| {
+            format!(
+                "an agent could still read what you kept from it: the copies of this chat in {} \
+                 could not be emptied",
+                edge.shared.display()
+            )
+        })?;
+    }
     let first = start(id, 0)?;
     let place = Place {
         thread: record
@@ -630,15 +640,17 @@ fn git_environment() -> Vec<(&'static str, std::ffi::OsString)> {
 
 /// Sends each Ctrl-C to the chat as an interrupt, where it stops the turn
 /// and then the chat, in place of ending the program where it stands. Told to
-/// end, or its terminal gone, the program ends as from there too: what was
-/// said in the turn is then kept. Each agent is in a process group of its
-/// own, so the key reaches this alone.
+/// end, by Ctrl-\ too, or its terminal gone, the program ends as from there:
+/// what was said in the turn is kept, and the terminal is given back. Each
+/// agent is in a process group of its own, so the keys reach this alone.
 #[cfg(unix)]
 fn interrupts(chat: &Sender<Event>) -> Result<()> {
     use nix::sys::signal::{SigSet, Signal};
-    let ends = [Signal::SIGHUP, Signal::SIGTERM].into_iter();
+    let ends = [Signal::SIGHUP, Signal::SIGQUIT, Signal::SIGTERM].into_iter();
     let ends = ends.filter(|signal| !ignored(*signal));
-    let heard: SigSet = ends.chain([Signal::SIGINT]).collect();
+    // The last two are for the screen, which is then drawn again.
+    let others = [Signal::SIGINT, Signal::SIGWINCH, Signal::SIGCONT];
+    let heard: SigSet = ends.chain(others).collect();
     // Held back here and in each thread started after, and so left for the
     // one that waits: also in what is started, whose keeper lets it through.
     heard.thread_block()?;
@@ -648,6 +660,8 @@ fn interrupts(chat: &Sender<Event>) -> Result<()> {
             match heard.wait() {
                 Ok(Signal::SIGINT) if chat.send(Event::Interrupt).is_ok() => {}
                 Ok(Signal::SIGINT) | Err(_) => return,
+                Ok(Signal::SIGWINCH) => interactive::resized(),
+                Ok(Signal::SIGCONT) => interactive::continued(),
                 Ok(_) => break,
             }
         }
@@ -656,10 +670,25 @@ fn interrupts(chat: &Sender<Event>) -> Result<()> {
         }
         // ⚠ A chat can be held up by a reader that has stopped reading it:
         // it ends all the same, and its agents with it.
-        std::thread::sleep(HELD_UP);
-        std::process::exit(1);
+        std::thread::spawn(|| {
+            std::thread::sleep(HELD_UP);
+            end_now();
+        });
+        // Who presses Ctrl-\ once more does not wait for that.
+        while let Ok(signal) = heard.wait() {
+            if signal == Signal::SIGQUIT {
+                end_now();
+            }
+        }
     });
     Ok(())
+}
+
+/// Ends the program where it stands, its terminal given back.
+#[cfg(unix)]
+fn end_now() -> ! {
+    interactive::give_back();
+    std::process::exit(1)
 }
 
 /// How long a chat is given to end once the program is told to: time to stop

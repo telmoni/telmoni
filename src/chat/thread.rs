@@ -28,6 +28,9 @@ const PAST: usize = 10;
 #[derive(Default)]
 pub(super) struct Hidden {
     rules: Vec<Rule>,
+    /// While the copy an agent reads is written: what waits for a yes before
+    /// it is told that.
+    waiting: BTreeSet<usize>,
 }
 
 /// One message kept from one agent, or from all, or no longer kept.
@@ -67,7 +70,14 @@ impl Hidden {
         let of = |rule: &&Rule| {
             rule.number == number && rule.agent.as_deref().is_none_or(|agent| agent == id)
         };
-        self.rules.iter().rfind(of).is_some_and(|rule| rule.hidden)
+        self.waiting.contains(&number)
+            || self.rules.iter().rfind(of).is_some_and(|rule| rule.hidden)
+    }
+
+    /// Keeps the messages `numbers` from every agent too, until this is called
+    /// with none: for one copy to be written by the rules all else goes by.
+    pub(super) fn wait_for(&mut self, numbers: BTreeSet<usize>) {
+        self.waiting = numbers;
     }
 
     /// The rows that say of the message `number` what was said of the one `of`.
@@ -572,6 +582,7 @@ impl Chat<'_> {
             names: BTreeSet::new(),
             asked: None,
             late: false,
+            note: true,
         };
         self.record.push(Entry::Told(told), row);
         self.lasts(screen)
@@ -599,6 +610,7 @@ impl Chat<'_> {
             names: BTreeSet::new(),
             asked: None,
             late: true,
+            note: false,
         });
         let (row, _) = self.with_kept(row, &said, &entry);
         // Its own words: it is not told them again.
@@ -911,7 +923,7 @@ impl Chat<'_> {
             return self.shared_again(screen);
         }
         let is = if numbers.len() == 1 { "is" } else { "are" };
-        self.apply_exclusions(screen)?;
+        self.copies_anew(screen)?;
         screen.aside(&format!(
             "({shown} {is} kept from {whom}: out of every hand-over, and out of the copy of the \
              chat an agent can read)"

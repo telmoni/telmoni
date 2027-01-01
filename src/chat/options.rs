@@ -36,6 +36,11 @@ impl Modes {
         self.confirmed && self.offer.current == id && self.offers(id)
     }
 
+    /// Whether its agent said that it is in the mode it is taken to be in.
+    pub(super) fn is_confirmed(&self) -> bool {
+        self.confirmed
+    }
+
     /// The modes a session `opened` says it has.
     pub(super) fn said(protocol: Protocol, opened: &Value) -> Option<Self> {
         let (option, offer) = protocol.modes(opened)?;
@@ -315,6 +320,7 @@ impl Chat<'_> {
         else {
             return Ok(());
         };
+        seat.effort = seat.protocol.effort(options);
         let Some((option, offer)) = seat.protocol.mode_option(options) else {
             // An option that is no longer among them can no longer be set.
             let removed = seat.modes.take_if(|modes| modes.option.is_some());
@@ -364,8 +370,9 @@ impl Chat<'_> {
         screen.listed(&lines)
     }
 
-    /// Asks the working agent for the mode `pick`: its number in the list,
-    /// its id, or its id or name as a line gives one. ⚠ A pick that names
+    /// Asks the working agent for the mode `pick`: `next` for the one behind the
+    /// one it is in, its number in the list, its id, or its id or name as a line
+    /// gives one. ⚠ A pick that names
     /// no one mode changes nothing.
     pub(super) fn pick_mode(&mut self, screen: &mut Screen<'_, '_>, pick: &str) -> Result<()> {
         let seat = self.seat(self.current)?;
@@ -374,13 +381,36 @@ impl Chat<'_> {
             return screen
                 .aside("(this agent reviews here. Use /reviewer off before changing its mode.)");
         }
+        // ⚠ One picked by what the screen showed is that mode of that agent, whatever
+        // either has moved to since.
+        let (pick, bound) = match pick.rsplit_once(" @") {
+            Some((mode, id)) => (mode, Some(id)),
+            None => (pick, None),
+        };
+        if bound.is_some_and(|id| id != seat.id) {
+            let of = self.title_of(bound.unwrap_or_default());
+            screen.aside(&format!(
+                "(mode not changed: it was picked for {of}, and {title} works now)"
+            ))?;
+            // ⚠ What was typed behind it was meant for that mode.
+            self.strays(format!("mode `{}` of {of}", printable(pick)), true);
+            return Ok(());
+        }
         let Some(Modes { offer, .. }) = &seat.modes else {
             screen.aside("(this agent offers no choice of mode)")?;
             self.strays(format!("mode `{}`", printable(pick)), true);
             return Ok(());
         };
         let wanted = pick.to_lowercase();
-        let numbered = self.numbered(pick, true, offer);
+        // ⚠ One that an agent calls so can still be picked by its number.
+        let numbered = match pick {
+            "next" => offer.next(),
+            pick if bound.is_some() => {
+                let mut ids = offer.choices.iter().map(|choice| &choice.id);
+                ids.find(|id| *id == pick).cloned()
+            }
+            pick => self.numbered(pick, true, offer),
+        };
         let exactly = offer.choices.iter().find(|choice| choice.id == pick);
         let mut named = offer.choices.iter().filter(|one| is_called(one, &wanted));
         let found = match (exactly, named.next(), named.next()) {

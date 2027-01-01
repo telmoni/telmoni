@@ -14,6 +14,7 @@ mod folder;
 mod handoff;
 mod interactive;
 mod limit;
+mod look;
 mod mentions;
 mod message;
 mod names;
@@ -33,14 +34,16 @@ mod thread;
 mod turn;
 mod undo;
 mod usage;
+mod who;
 
 pub use handoff::EDITED;
 pub use interactive::{Interactive, Key};
+pub use look::Row;
 pub use names::Name;
 pub use permission::Answer;
 pub use record::{Rows, Said, WRITTEN_AS, from_person, now, record_rows, said};
 pub use seats::Other;
-pub use shared::{erase, unshare};
+pub use shared::{blank, erase, unshare};
 pub use undo::finish;
 
 use std::collections::{BTreeMap, VecDeque};
@@ -269,10 +272,13 @@ fn run_chat(
         unwatched: false,
         bound: None,
         astray: None,
+        goes: None,
         before: None,
         folder: Folder::new(place.folders.clone(), place.cwd, place.thread),
         place,
     };
+    chat.recall_contexts();
+    chat.shows(&screen);
     // A line can be typed, and so name something, while the first agent starts.
     if let Some(names) = screen.names() {
         names(chat.names());
@@ -282,6 +288,9 @@ fn run_chat(
         return Ok(());
     }
     chat.files.tidied();
+    // ⚠ Before an agent can read them: an earlier version kept more in them, and
+    // the chat can have ended between an exclusion and its copies.
+    chat.copies_anew(&mut screen)?;
     let (seat, began) = chat.seated(Some(first), 0, chat.place.first)?;
     chat.current = seat.slot;
     let heading = format!("{} {}", seat.title, seat.version);
@@ -289,7 +298,9 @@ fn run_chat(
     chat.opened = true;
     // What was typed by now is taken a line at a time, a word to leave too.
     chat.gather();
-    screen.note(heading.trim_end())?;
+    chat.shows(&screen);
+    let id = chat.seat(chat.current)?.id.clone();
+    screen.joins(&id, heading.trim_end())?;
     if let Some(why) = unrecorded {
         screen.note(&format!("(this chat is not recorded: {why})"))?;
     }
@@ -309,7 +320,6 @@ fn run_chat(
         chat.recover(&mut screen)?;
         chat.look(&mut screen)?;
     }
-    chat.apply_exclusions(&mut screen)?;
     if let Some(change) = chat.record.change.clone() {
         screen.aside(&change.standing().summary())?;
     }
@@ -385,7 +395,7 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn
                 None => {
                     if !prompted {
                         let asked = chat.pending.as_ref().map(|pending| &pending.asked);
-                        screen.hint(asked.map_or("> ", Asked::waits_for))?;
+                        screen.prompt(asked.map(Asked::waits_for))?;
                     }
                     prompted = true;
                     if std::mem::take(&mut going) {
@@ -395,7 +405,7 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Screen<'_, '_>, turn: &mut Option<Turn
             }
         }
         going |= turn.is_some();
-        let line = match chat.next_event(turn.is_some())? {
+        let line = match chat.next_event(screen, turn.is_some())? {
             Event::Line(text) => Line { text, at: None },
             Event::Typed(text, at) => Line { text, at: Some(at) },
             Event::Answer(answer) => {
@@ -483,6 +493,9 @@ struct Chat<'a> {
     /// agents have sent by then is taken.
     bound: Option<usize>,
     astray: Option<Astray>,
+    /// The slot of the agent that a message waits to go to, where the chat has not
+    /// moved there yet.
+    goes: Option<usize>,
     /// The agent that worked before the chat moved, until the one it moved
     /// to has finished a turn: a first turn that fails goes back to it.
     before: Option<usize>,
@@ -654,7 +667,11 @@ impl Chat<'_> {
             }
             (_, AgentEvent::Usage(Usage::Context(context))) if own => {
                 if let Some(used) = self.used_by(slot) {
-                    used.context = context.clone();
+                    used.fills(context.clone());
+                }
+                if number.is_none() {
+                    let id = self.seat(slot)?.id.clone();
+                    self.keep_context(&id);
                 }
             }
             (_, AgentEvent::Usage(Usage::Limit(limit))) => {
@@ -811,7 +828,7 @@ impl Chat<'_> {
             Asked::Send(Recipient::Open(to), _) => *to == slot,
             Asked::Send(Recipient::Retry(target), _) => target.id == gone.id,
             // ⚠ It was asked of that agent: a yes is none for the next one.
-            Asked::Here(to, _) | Asked::AsItIs(to, _, _) => *to == slot,
+            Asked::Here(to, ..) | Asked::AsItIs(to, _, _) => *to == slot,
             Asked::Review(..) | Asked::Instead(..) | Asked::PutBack(_) => false,
         });
         if let Some(pending) = &awaited {
@@ -824,7 +841,8 @@ impl Chat<'_> {
     /// What to take next, waited for where nothing has come. ⚠ In a turn an
     /// interrupt is taken before all that came ahead of it: an agent can send
     /// more than is drawn in any time a person waits.
-    fn next_event(&mut self, in_turn: bool) -> Result<Event> {
+    fn next_event(&mut self, screen: &Screen<'_, '_>, in_turn: bool) -> Result<Event> {
+        self.shows(screen);
         while in_turn && let Ok(event) = self.events.try_recv() {
             if matches!(event, Event::Interrupt) {
                 return Ok(event);
@@ -846,7 +864,10 @@ impl Chat<'_> {
                 };
                 match next {
                     Ok(event) => return Ok(event),
-                    Err(RecvTimeoutError::Timeout) => self.rests(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        self.rests();
+                        self.shows(screen);
+                    }
                     Err(RecvTimeoutError::Disconnected) => bail!(INPUT_LOST),
                 }
             },
@@ -912,7 +933,14 @@ impl Chat<'_> {
                 (Command::Model, "") => self.list_models(screen)?,
                 (Command::Model, pick) => return self.pick_model(screen, pick),
                 (Command::Mode, "") => self.list_modes(screen)?,
-                (Command::Mode, pick) => self.pick_mode(screen, pick)?,
+                (Command::Mode, pick) => {
+                    let picked = self.pick_mode(screen, pick);
+                    // The screen names the agent too, which a person need not.
+                    if pick.contains(" @") {
+                        screen.took_mode();
+                    }
+                    picked?;
+                }
                 (Command::Brief, name) => self.brief(screen, name)?,
                 (Command::Changes, path) => self.changes(screen, path)?,
                 (Command::Undo, "") => self.undo(screen, false)?,

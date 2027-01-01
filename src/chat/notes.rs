@@ -161,6 +161,8 @@ pub(super) struct Note {
     /// The agent whose word it is, by its name: none where it is the
     /// person's, or they made it theirs.
     pub(super) by: Option<String>,
+    /// The agent whose word it was before the person made it theirs.
+    pub(super) proposed: Option<String>,
     /// The preceding step in this correction chain, if any.
     replaces: Option<usize>,
     pub(super) standing: Standing,
@@ -506,6 +508,7 @@ impl Notes {
                 kept: number,
                 since: number,
                 confirmed: None,
+                proposed: None,
                 by: None,
                 replaces: None,
                 standing: Standing::Dropped,
@@ -553,6 +556,7 @@ impl Notes {
             kept: number,
             since: number,
             confirmed: None,
+            proposed: None,
             by: by.map(str::to_owned),
             replaces,
             standing: Standing::Stands,
@@ -700,8 +704,9 @@ impl Notes {
             Deed::Done => note.standing = Standing::Settled(by),
             Deed::Drop => note.standing = Standing::Dropped,
             Deed::Keep => {
-                note.by = None;
-                note.confirmed = Some(number);
+                if let Some(by) = note.by.take() {
+                    (note.proposed, note.confirmed) = (Some(by), Some(number));
+                }
             }
         }
         if deed != Deed::Keep {
@@ -1422,7 +1427,8 @@ fn colon(text: &str) -> Option<(&str, &str)> {
     Some((label.trim_matches(MARKS), unmarked(said.trim())))
 }
 
-fn reason_label(label: &str) -> bool {
+/// Whether `label` heads the reason for what is said above it.
+pub(super) fn reason_label(label: &str) -> bool {
     ["reason", "reasons", "rationale", "why", "because"]
         .iter()
         .any(|known| label.trim().eq_ignore_ascii_case(known))

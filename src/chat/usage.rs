@@ -5,6 +5,7 @@ use anyhow::Result;
 use super::Chat;
 use super::changes::some;
 use super::screen::Screen;
+use super::sessions::Filled;
 use crate::acp::event::{Context, Limit, Tokens};
 use crate::text::printable;
 
@@ -24,6 +25,8 @@ pub(super) struct Use {
     unsaid: usize,
     /// Its context, as it last said.
     pub(super) context: Context,
+    /// Whether that is from before the chat was reopened.
+    earlier: bool,
     plan: Option<Plan>,
     /// Whether its plan refused what the turn that goes on asked for; whether
     /// that was the last word on it; and whether the person was told.
@@ -77,6 +80,19 @@ impl Use {
         (size > 0).then(|| (size.saturating_sub(used), size))
     }
 
+    /// Whether all that was known of it is what the record had.
+    fn is_bare(&self) -> bool {
+        self.earlier
+            && self.said + self.unsaid == 0
+            && self.tokens.total.is_none()
+            && self.plan.is_none()
+    }
+
+    /// Keeps what its agent says of its context now.
+    pub(super) fn fills(&mut self, context: Context) {
+        (self.context, self.earlier) = (context, false);
+    }
+
     /// Keeps `limit`, of the plan it works on, as it said at `now`.
     pub(super) fn limit(&mut self, limit: Limit, now: u64) {
         self.refused = limit.refused;
@@ -128,6 +144,50 @@ impl Chat<'_> {
         for used in self.used.iter_mut().filter(|used| used.id == id) {
             used.context = Context::default();
         }
+        // Of one known only by what it said before there is nothing to tell.
+        self.used.retain(|used| used.id != id || !used.is_bare());
+    }
+
+    /// The agent `id`, which the chat shows as `title`, goes on in the session
+    /// it had: so does what it told of its context, which that was `filled` by.
+    pub(super) fn resumes(&mut self, id: &str, title: &str, filled: Filled) {
+        if self.context_of(id) != filled {
+            self.recalls(id, filled);
+        }
+        for used in self.used.iter_mut().filter(|used| used.id == id) {
+            title.clone_into(&mut used.title);
+        }
+    }
+
+    /// Takes what the agent `id` said of its context from the record.
+    fn recalls(&mut self, id: &str, filled: Filled) {
+        let context = holding(filled);
+        if let Some(used) = self.used.iter_mut().find(|used| used.id == id) {
+            (used.context, used.earlier) = (context, true);
+        } else if filled != Filled::default() {
+            self.used.push(Use {
+                id: id.to_owned(),
+                title: self.title_of(id),
+                context,
+                earlier: true,
+                ..Use::default()
+            });
+        }
+    }
+
+    /// Takes what each agent last said of its context from the record of a chat
+    /// that is reopened, where the session that was said of can be too.
+    pub(super) fn recall_contexts(&mut self) {
+        for id in self.record.sessions.agents() {
+            let kept = self.record.to_open(&id).map(|kept| kept.context);
+            self.recalls(&id, kept.unwrap_or_default());
+        }
+    }
+
+    /// What the agent `id` has said of its context.
+    pub(super) fn context_of(&self, id: &str) -> Filled {
+        let used = self.used.iter().find(|used| used.id == id);
+        used.map_or_default(|used| (used.context.used, used.context.size))
     }
 
     /// How much of its context the agent `id` has left for `text`, where it
@@ -200,7 +260,10 @@ impl Chat<'_> {
     /// that said nothing is named as not counted, never guessed at, and a
     /// chat reopened says its count begins there.
     pub(super) fn usage(&self, screen: &mut Screen<'_, '_>, now: u64) -> Result<()> {
-        if self.used.is_empty() {
+        // One number of its context says nothing by itself.
+        let tells = |used: &&Use| !used.is_bare() || used.left().is_some();
+        let told: Vec<&Use> = self.used.iter().filter(tells).collect();
+        if told.is_empty() {
             return screen.aside(if self.record.reopened {
                 "(no agent has said anything of its use since this chat was reopened)"
             } else {
@@ -209,7 +272,7 @@ impl Chat<'_> {
         }
         let mut lines = Vec::new();
         let (mut all, mut unsaid) = (0u64, 0usize);
-        for used in &self.used {
+        for used in told {
             let (name, what) = (used.title.clone(), "turn");
             let Tokens {
                 total,
@@ -246,10 +309,19 @@ impl Chat<'_> {
                 let more = some(used.unsaid, what);
                 lines.push((format!("    not counted: {more} that said nothing"), false));
             }
-            if let (Some(filled), Some(size)) = (used.context.used, used.context.size) {
+            // One that is not started may not get that session back by now.
+            let gone = used.earlier
+                && !self.seats.iter().any(|seat| seat.id == used.id)
+                && self.record.to_open(&used.id).is_none();
+            let context = used.context.used.zip(used.context.size);
+            if let Some((filled, size)) = context.filter(|_| !gone) {
                 let left = count(size.saturating_sub(filled));
                 let (filled, size) = (count(filled), count(size));
-                let line = format!("    context: {filled} of {size} tokens, {left} left");
+                let when = match used.earlier {
+                    true => ", said before this chat was reopened",
+                    false => "",
+                };
+                let line = format!("    context: {filled} of {size} tokens, {left} left{when}");
                 lines.push((line, false));
             }
             if let Some(plan) = &used.plan {
@@ -272,6 +344,15 @@ impl Chat<'_> {
             lines.push((since.to_owned(), false));
         }
         screen.listed(&lines)
+    }
+}
+
+/// A context so `filled`.
+pub(super) fn holding((used, size): Filled) -> Context {
+    Context {
+        used,
+        size,
+        cost: None,
     }
 }
 

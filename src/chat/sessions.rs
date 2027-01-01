@@ -37,11 +37,21 @@ pub(super) enum Began {
     Without,
 }
 
+/// What an agent answered as it opened the session it had, how that stands to
+/// the chat, and what fills it.
+pub(super) type Reopened = (Value, Standing, Filled);
+
+/// The tokens in a session's context and how many that can hold, each where its
+/// agent says.
+pub(super) type Filled = (Option<u64>, Option<u64>);
+
 /// An agent's session as the chat last left it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Kept {
     session: String,
     pub(super) standing: Standing,
+    /// What its agent last said of its context.
+    pub(super) context: Filled,
 }
 
 /// What a session knows, as `row` has it: its messages are numbered from one
@@ -58,6 +68,12 @@ fn seen(row: &Value) -> Option<Seen> {
         own: places("own"),
         without: places("without"),
     })
+}
+
+/// What `row` has of a session's context.
+fn filled(row: &Value) -> Filled {
+    let count = |key: &str| row.get("context")?.get(key)?.as_u64();
+    (count("used"), count("size"))
 }
 
 /// Writes `seen` into `row`.
@@ -92,6 +108,7 @@ impl Kept {
                 may: row.get("may").and_then(seen).unwrap_or_default(),
                 trusted: row.get("passed") == Some(&Value::Bool(true)),
             },
+            context: filled(row),
         })
     }
 
@@ -103,6 +120,9 @@ impl Kept {
         write_seen(&mut row, &self.standing.seen);
         if self.standing.may != Seen::default() {
             write_seen(&mut row["may"], &self.standing.may);
+        }
+        if self.context != (None, None) {
+            row["context"] = json!({ "used": self.context.0, "size": self.context.1 });
         }
         row
     }
@@ -123,6 +143,11 @@ impl Sessions {
         if let Some(kept) = self.0.get_mut(id) {
             kept.standing.seen.spoke(index);
         }
+    }
+
+    /// The agents that have a session here, by their ids, in order.
+    pub(super) fn agents(&self) -> BTreeSet<String> {
+        self.0.keys().cloned().collect()
     }
 
     /// The agents whose sessions know one of the messages `numbers`, by their
@@ -151,6 +176,9 @@ impl Sessions {
                 Some(kept) => self.0.insert(id.to_owned(), kept),
                 None => self.0.remove(id),
             };
+        }
+        if let Some(kept) = text(row, "fills").and_then(|id| self.0.get_mut(id)) {
+            kept.context = filled(row);
         }
         // ⚠ An agent that joins in another session has nothing of the last.
         if let (Some(id), Some(session)) = (text(row, "agent"), text(row, "session"))
@@ -183,14 +211,32 @@ impl Chat<'_> {
         let kept = Kept {
             session: seat.session.id().to_string(),
             standing,
+            context: self.context_of(&seat.id),
         };
         let row = kept.row(&seat.id);
         self.record.keep(&row);
     }
 
+    /// Keeps what the agent `id` said of its context outside its turns: what it
+    /// says in one is kept with the end of that.
+    pub(super) fn keep_context(&mut self, id: &str) {
+        let now = self.context_of(id);
+        if self
+            .record
+            .sessions
+            .of(id)
+            .is_some_and(|kept| kept.context != now)
+        {
+            let context = json!({ "used": now.0, "size": now.1 });
+            self.record
+                .keep(&json!({ "fills": id, "context": context }));
+        }
+    }
+
     /// Has the agent `id` open no session again that it had here: the next one
-    /// it is started for is new.
-    fn let_go(&mut self, id: &str) {
+    /// it is started for is new. What it told of its context was of that one.
+    pub(super) fn let_go(&mut self, id: &str) {
+        self.begins_anew(id);
         if self.record.sessions.of(id).is_some() {
             self.record.keep(&json!({ "knows": id }));
         }
@@ -208,7 +254,10 @@ impl Chat<'_> {
     ) -> Result<(Seat, Began)> {
         let agent = match started {
             Some(agent) => agent,
-            None => (self.place.start)(id, slot)?,
+            None => {
+                self.shared_first(id)?;
+                (self.place.start)(id, slot)?
+            }
         };
         let had = self.record.sessions.of(id).is_some();
         match self.open(agent, slot, id.to_owned()) {
@@ -232,7 +281,7 @@ impl Chat<'_> {
         slot: usize,
         id: &str,
         started: &Initialized,
-    ) -> Result<(Began, Option<(Value, Standing)>)> {
+    ) -> Result<(Began, Option<Reopened>)> {
         let had = self.record.sessions.of(id).is_some();
         let Some(how) = started.capabilities.reopens().filter(|_| had) else {
             return Ok((Began::New, None));
@@ -244,15 +293,19 @@ impl Chat<'_> {
         let mut params = new_session(self.place.cwd);
         params["sessionId"] = json!(kept.session);
         let answer = self.answer(agent, slot, how.method(), params);
-        if how == Reopens::Loads {
-            self.replayed(slot, &kept.session);
+        // ⚠ What it told of one it then did not open is of no session here, and
+        // the next can have the same name.
+        match &answer {
+            Ok(Ok(_)) if how != Reopens::Loads => {}
+            Ok(Ok(_)) => self.drops(slot, &kept.session, &NOW),
+            _ => self.drops(slot, &kept.session, &[]),
         }
         let why = match answer {
             Ok(Ok(said)) => {
                 let mut opened = if said.is_object() { said } else { json!({}) };
                 opened["sessionId"] = json!(kept.session);
                 self.replaced(slot, started.protocol, &opened);
-                return Ok((Began::Again, Some((opened, kept.standing))));
+                return Ok((Began::Again, Some((opened, kept.standing, kept.context))));
             }
             Ok(Err(refusal)) => refused(how.method(), &refusal),
             Err(why) => match why.downcast_ref::<Unheard>() {
@@ -269,9 +322,10 @@ impl Chat<'_> {
         Ok((Began::Instead(printable(&format!("{why:#}"))), None))
     }
 
-    /// Drops what the agent in `slot` told, as it loaded `session`, of what
-    /// was said there before: the chat has that.
-    fn replayed(&mut self, slot: usize, session: &str) {
+    /// Drops what the agent in `slot` told of `session` as it was to open that,
+    /// but for the kinds `keeps`: as it loads one it tells again of what was said
+    /// there before, which the chat has.
+    fn drops(&mut self, slot: usize, session: &str, keeps: &[&str]) {
         self.deferred.retain(|event| {
             let Event::Agent(from, Incoming::Notification { method, params }) = event else {
                 return true;
@@ -279,7 +333,7 @@ impl Chat<'_> {
             let named = text(params, "sessionId");
             let its = *from == slot && method == UPDATE && named.is_none_or(|of| of == session);
             let kind = text(&params["update"], "sessionUpdate").unwrap_or_default();
-            !its || NOW.contains(&kind)
+            !its || keeps.contains(&kind)
         });
     }
 }
@@ -310,12 +364,14 @@ mod tests {
                 may: standing(6, &[], &[1]).seen,
                 ..standing(4, &[5], &[1])
             },
+            context: (Some(45), Some(100)),
         };
         let row = kept.row("fake");
         assert_eq!(
             row,
             json!({ "knows": "fake", "session": "s1", "through": 4, "passed": true,
-                "own": [6], "without": [2], "may": { "through": 6, "without": [2] } })
+                "own": [6], "without": [2], "may": { "through": 6, "without": [2] },
+                "context": { "used": 45, "size": 100 } })
         );
         let mut all = Sessions::default();
         all.heed(&row);
@@ -369,6 +425,7 @@ mod tests {
         let row = Kept {
             session: "s1".to_owned(),
             standing: standing(4, &[5], &[]),
+            context: (None, None),
         }
         .row("fake");
         let mut all = Sessions::default();

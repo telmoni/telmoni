@@ -15,7 +15,7 @@ use super::notes::{About, Note, Standing};
 use super::record::Entry;
 use super::screen::{Screen, lines};
 use super::seats::{Seat, Seen};
-use super::shorten::shortened;
+use super::shorten::{PASSAGES, excerpt, loses_words, shortened, strongest};
 use crate::snapshots::How;
 use crate::snapshots::git::uncommitted;
 use crate::text::{cut_to, printable};
@@ -131,16 +131,28 @@ impl Chat<'_> {
             .into_iter()
             .map(|(index, entry)| (index + 1, entry))
             .collect();
-        // A private update can close an item this session knows. Its row
-        // may be absent from the shortened history even alongside public news.
+        let shapes = shapes(&missed, BUDGET);
+        // A private update can close an item this session knows. A public
+        // retirement can also fall out of both the history and the notes.
         let mut retired = String::new();
+        let mut omitted = BTreeSet::new();
         if record.notes.changed > seen.through {
             for note in record.notes.all() {
                 if note.since <= seen.through
                     || !seen.knows(note.kept - 1)
-                    || !record.hides(note.since, id)
                     || record.withholds(note, id)
                 {
+                    continue;
+                }
+                if !record.hides(note.since, id) {
+                    if note.put_aside()
+                        && matches!(note.about, About::Pinned | About::Decision)
+                        && missed
+                            .binary_search_by_key(&note.since, |(n, _)| *n)
+                            .is_ok_and(|at| !matches!(shapes[at], Shape::Whole))
+                    {
+                        omitted.insert(note.id);
+                    }
                     continue;
                 }
                 let status = match note.standing {
@@ -192,7 +204,7 @@ impl Chat<'_> {
             .is_some_and(|(number, _)| *number <= seen.through);
         if seen.nothing() || record.notes.changed > seen.through || included {
             let updated = self.updated_notes(&numbers, &restored, seen);
-            text.push_str(&self.what_stands(id, Some(&updated)));
+            text.push_str(&self.what_stands(id, Some(&updated), omitted));
         }
         if seen.nothing()
             && let Some(task) = self.task(id, told)
@@ -205,7 +217,6 @@ impl Chat<'_> {
             } else {
                 "\nWhat happened since you last spoke, in order:\n"
             });
-            let shapes = shapes(&missed, BUDGET);
             text.push_str(&self.told_of(&missed, &shapes, id, false));
         }
         let copy = self.copy_of(id).filter(|path| path.is_file());
@@ -222,9 +233,9 @@ impl Chat<'_> {
         if let Some(path) = copy {
             text.push_str(&format!(
                 "\nThe whole chat, as far as you may read it, is in {}, each message under its \
-                 number. Read it when you need an earlier one rather than guessing; what was \
-                 decided there stands unless it says otherwise above, or the developer reopens \
-                 it.\n",
+                 number, on a line that begins with `- #` and that number. Read it when you need \
+                 an earlier one rather than guessing; what was decided there stands unless it \
+                 says otherwise above, or the developer reopens it.\n",
                 path.display()
             ));
         }
@@ -382,20 +393,32 @@ impl Chat<'_> {
 
     /// The hand-over gives the updated notes with their correction history.
     /// The agent's copy has every visible note and no length limit.
-    fn what_stands(&self, id: &str, updated: Option<&BTreeSet<usize>>) -> String {
+    fn what_stands(
+        &self,
+        id: &str,
+        updated: Option<&BTreeSet<usize>>,
+        mut omitted: BTreeSet<usize>,
+    ) -> String {
         let record = &self.record;
         let whole = updated.is_none();
         let last = |most: usize| if whole { usize::MAX } else { most };
         let all = record.notes.all().iter();
         let all = all.filter(|note| updated.is_none_or(|ids| ids.contains(&note.id)));
         let all: Vec<&Note> = all.filter(|note| !record.withholds(note, id)).collect();
-        let mut told: Vec<(&Note, String)> = Vec::new();
+        let mut told = Vec::new();
         let mut replaced = BTreeSet::new();
+        let mut mentioned = Vec::new();
         for note in all.iter().filter(|note| note.stands()) {
             let mut text = self.note_told(note, id, whole);
             let before = record.notes.before(note).into_iter();
             let before: Vec<&Note> = before.filter(|one| !record.withholds(one, id)).collect();
+            // Even a shortened quotation can lack the line that corrected
+            // a decision. Check the whole chain before cutting its history.
+            let needed = before.iter().any(|one| omitted.contains(&one.id));
             for one in before.iter().take(last(CORRECTED)) {
+                if omitted.contains(&one.id) {
+                    mentioned.push((one.id, note.id));
+                }
                 text.push_str(&format!(
                     "  It took the place of {}",
                     self.bare_note(one, id, whole)
@@ -407,11 +430,18 @@ impl Chat<'_> {
                 "  ",
             ));
             replaced.extend(before.iter().map(|one| one.id));
-            told.push((note, text));
+            told.push((*note, text, needed));
         }
         let mut left = last(NOTED);
         let mut out = BTreeSet::new();
-        for (note, text) in told.iter().rev().filter(|(note, _)| note.by.is_some()) {
+        // Give those corrections room before unrelated proposals. Keep
+        // newest first within each group and print in the original order.
+        let proposals = |needed| {
+            told.iter().rev().filter(move |(note, _, first)| {
+                *first == needed && record.word_of(note, id).is_some()
+            })
+        };
+        for (note, text, _) in proposals(true).chain(proposals(false)) {
             match left.checked_sub(text.chars().count()) {
                 Some(more) => left = more,
                 None => {
@@ -422,12 +452,12 @@ impl Chat<'_> {
         }
         let mut text = String::new();
         for about in About::ALL {
-            let of = told.iter().filter(|(note, _)| note.about == about);
-            let mut of = of.filter(|(note, _)| !out.contains(&note.id)).peekable();
+            let of = told.iter().filter(|(note, ..)| note.about == about);
+            let mut of = of.filter(|(note, ..)| !out.contains(&note.id)).peekable();
             if of.peek().is_some() {
                 text.push_str(&format!("{}:\n", about.heading()));
             }
-            text.extend(of.map(|(_, told)| told.as_str()));
+            text.extend(of.map(|(_, told, _)| told.as_str()));
         }
         if !out.is_empty() {
             text.push_str(&format!(
@@ -472,7 +502,17 @@ impl Chat<'_> {
         let earlier = gone.len().saturating_sub(last(PAST));
         text.push_str(&in_the_copy(earlier, "earlier one", ""));
         for note in gone.iter().skip(earlier) {
+            omitted.remove(&note.id);
             text.push_str(&format!("- {}", self.bare_note(note, id, whole)));
+        }
+        // A replacement's history only counts if the replacement made it in.
+        for (old, by) in mentioned {
+            if !out.contains(&by) {
+                omitted.remove(&old);
+            }
+        }
+        for old in omitted {
+            text.push_str(&format!("Note {old} no longer stands.\n"));
         }
         if text.is_empty() {
             return text;
@@ -686,9 +726,10 @@ impl Chat<'_> {
             return format!("{}: #{}, whole\n", note.id, note.source());
         }
         let from = format!(" ({})", self.came_from(note.source()));
-        let text = note.as_told(whole || note.by.is_none());
+        let by = self.record.word_of(note, id);
+        let text = note.as_told(whole || by.is_none());
         let progress = self.progress(note, Some(id));
-        if let Some(by) = &note.by {
+        if let Some(by) = by {
             return format!(
                 "{}, said by {}{from}: {text}{progress}\n",
                 note.id,
@@ -778,8 +819,8 @@ impl Chat<'_> {
                     let to = as_name(to);
                     text.push_str(&match shape {
                         Shape::Short(short, left) => format!(
-                            "The developer, to {to}, in short ({} left out):\n{}\n",
-                            changes::some(*left, "line"),
+                            "The developer, to {to}, in short ({}):\n{}\n",
+                            left_out(*left),
                             quote(short)
                         ),
                         Shape::Beginning => {
@@ -808,11 +849,18 @@ impl Chat<'_> {
                 (Entry::Agent { by, text: said, .. }, shape) => {
                     let by = as_name(by);
                     text.push_str(&match shape {
-                        Shape::Short(short, left) => format!(
-                            "{by} answered, in short ({} left out):\n{}\n",
-                            changes::some(*left, "line"),
-                            quote(short)
-                        ),
+                        Shape::Short(short, left) | Shape::Excerpt(short, left) => {
+                            let how = if matches!(shape, Shape::Excerpt(..)) {
+                                "selected lines"
+                            } else {
+                                "in short"
+                            };
+                            format!(
+                                "{by} answered, {how} ({}):\n{}\n",
+                                left_out(*left),
+                                quote(short)
+                            )
+                        }
                         Shape::Beginning => {
                             let first = said.lines().find(|line| !line.trim().is_empty());
                             let first = cut(first.unwrap_or(""), BEGINNING);
@@ -859,26 +907,46 @@ impl Chat<'_> {
     }
 
     /// The chat as the agent `id` may read it, whole: all but what is kept
-    /// from it, each message under its number.
-    pub(super) fn as_read_by(&self, id: &str) -> String {
+    /// from it and what it is yet to be told, each message under its number.
+    pub(super) fn as_read_by(&mut self, id: &str) -> String {
+        let numbers = 1..=self.record.entries.len();
+        let kept = numbers.filter(|number| self.record.hides(*number, id));
+        let kept = kept.count();
+        let waiting = self.record.waiting_for(id);
+        // ⚠ Notes, marks and pins that come of a message wait with it.
+        self.record.hidden.wait_for(waiting);
+        let text = self.copy_for(id, kept);
+        self.record.hidden.wait_for(BTreeSet::new());
+        text
+    }
+
+    /// [`Self::as_read_by`], the messages that are to wait being kept from the
+    /// agent for now, beside the `kept` ones the developer excluded.
+    fn copy_for(&self, id: &str, kept: usize) -> String {
         let all = self.record.entries.iter().enumerate();
         let all = all.map(|(index, entry)| (index + 1, entry));
         let may: Vec<(usize, &Entry)> = all
             .filter(|(number, _)| !self.record.hides(*number, id))
             .collect();
         let whole: Vec<Shape> = may.iter().map(|_| Shape::Whole).collect();
-        let left = self.record.entries.len() - may.len();
+        let waits = self.record.entries.len() - may.len() > kept;
         let mut text = String::from(
             "The chat you are in, written by Telmoni for you to read: every message under its \
              number. A line behind > is quoted. Telmoni writes this anew as the chat goes on.\n",
         );
-        if left > 0 {
+        if kept > 0 {
             text.push_str(&format!(
                 "The developer keeps {} from you: the numbers left out here.\n",
-                changes::some(left, "message")
+                changes::some(kept, "message")
             ));
         }
-        text.push_str(&self.what_stands(id, None));
+        if waits {
+            text.push_str(
+                "What others were asked and said since you last spoke is not here yet: the \
+                 developer decides what you are told of it.\n",
+            );
+        }
+        text.push_str(&self.what_stands(id, None, BTreeSet::new()));
         text.push_str("\nWhat has happened in the chat, in order:\n");
         text.push_str(&self.told_of(&may, &whole, id, true));
         lines(&text)
@@ -910,7 +978,9 @@ impl Chat<'_> {
                 (id, seen, called)
             }
         };
-        self.share(&id);
+        if !self.may_read(screen, &id)? {
+            return Ok(());
+        }
         match self.hand_over_to(&id, &seen, &[], false) {
             Some(hand_over) => {
                 screen.shown(&format!("{} would be sent:", printable(&title)), &hand_over)
@@ -938,17 +1008,47 @@ enum Shape {
     Whole,
     /// Its weightiest lines, and how many more there are.
     Short(String, usize),
+    /// Passages reserved when even the usual summary might not fit.
+    Excerpt(String, usize),
     /// How it begins, where there is no room for more.
     Beginning,
     /// Not even that.
     Out,
 }
 
-/// How much is told of each of `entries`, by their numbers, that all of them
-/// take no more than a `budget` of characters. The last answer comes first,
-/// then what the person said, then what became of the files, then the other
-/// answers: the later, the sooner. What they say was settled is kept where one
-/// is told in short.
+impl Shape {
+    /// Whether restoring a developer message in full could recover a correction.
+    fn cut_words(&self, entry: &Entry) -> bool {
+        let Entry::Developer { text, .. } = entry else {
+            return false;
+        };
+        matches!(self, Self::Short(..) | Self::Beginning)
+            && text.chars().nth(WHOLE).is_none()
+            && loses_words(text)
+    }
+
+    /// An upgrade can spend the space already charged to its quotation.
+    /// Each new entry pays for its label once.
+    fn room(&self, left: usize) -> Option<usize> {
+        match self {
+            Self::Out => left.checked_sub(LABEL),
+            Self::Beginning => Some(left + BEGINNING),
+            Self::Excerpt(text, _) => Some(left + text.chars().count()),
+            _ => None,
+        }
+    }
+}
+
+/// What a message told in short lacks: where no line is gone, one was cut.
+fn left_out(lines: usize) -> String {
+    match lines {
+        0 => "long lines cut".to_owned(),
+        _ => format!("{} left out", changes::some(lines, "line")),
+    }
+}
+
+/// Choose from the visible, missed entries only. Keep the latest answer,
+/// developer messages and Telmoni updates ahead of older agent quotations.
 fn shapes(entries: &[(usize, &Entry)], budget: usize) -> Vec<Shape> {
     let answers = |entry: &Entry| matches!(entry, Entry::Agent { silent: false, .. });
     let last = entries.iter().rposition(|(_, entry)| answers(entry));
@@ -960,14 +1060,123 @@ fn shapes(entries: &[(usize, &Entry)], budget: usize) -> Vec<Shape> {
     let said = of(|entry| matches!(entry, Entry::Developer { .. }));
     let told = of(|entry| matches!(entry, Entry::Told(_)));
     let answers = of(|entry| matches!(entry, Entry::Agent { .. }));
-    let order = last.into_iter().chain(said).chain(told);
-    let order = order.chain(answers.filter(|at| Some(*at) != last));
-
+    let first = last.into_iter().chain(said.clone()).chain(told);
+    let earlier = answers.filter(|at| Some(*at) != last);
     let mut shapes: Vec<Shape> = entries.iter().map(|_| Shape::Out).collect();
-    let mut left = budget;
+    let mut left = fill(entries, first.clone(), &mut shapes, budget);
+    fill(entries, earlier.clone(), &mut shapes, left);
+    // Preserve the ordinary hand-over whenever all the answers fit.
+    let lost = |shapes: &[Shape], at: usize| {
+        matches!(shapes[at], Shape::Beginning | Shape::Out)
+            && matches!(entries[at].1, Entry::Agent { silent: false, .. })
+    };
+    if earlier.clone().any(|at| lost(&shapes, at)) {
+        // At most a fifth of the history, leaving the rest for recent work.
+        let most = budget / 5;
+        let settles = |at: usize| matches!(entries[at].1, Entry::Agent { text, silent: false, .. } if !strongest(text).is_empty());
+        // ⚠ The developer's own long messages can fill the gap alone. The
+        // oldest are told in short, which keeps what they settle, before an
+        // older answer's decision is the one to go.
+        if left < most && earlier.clone().any(|at| lost(&shapes, at) && settles(at)) {
+            for at in said.clone().rev() {
+                // A later correction may have been cut or skipped entirely.
+                // Give it the same priority as on the first pass.
+                if let Some(freed) = spare(entries[at].1, &mut shapes[at]) {
+                    left = fill(entries, first.clone(), &mut shapes, left + freed);
+                    if left >= most && !said.clone().any(|i| shapes[i].cut_words(entries[i].1)) {
+                        break;
+                    }
+                }
+            }
+        }
+        let allowance = left.min(most);
+        let used = reserve(entries, earlier.clone(), &mut shapes, allowance);
+        fill(entries, earlier, &mut shapes, left - used);
+    }
+    shapes
+}
+
+/// The space a long developer message can give up without losing a correction.
+fn spare(entry: &Entry, shape: &mut Shape) -> Option<usize> {
+    let (Shape::Whole, Entry::Developer { text, .. }) = (&*shape, entry) else {
+        return None;
+    };
+    let whole = text.chars().count();
+    if whole <= LINE || loses_words(text) {
+        return None;
+    }
+    let (short, out) = shortened(text)?;
+    let freed = whole - short.chars().count();
+    *shape = Shape::Short(short, out);
+    Some(freed)
+}
+
+/// One passage per answer before a second or third. More decisive wording
+/// comes first, then the later answer. Only keep indexes until a passage fits.
+fn reserve(
+    entries: &[(usize, &Entry)],
+    earlier: impl Iterator<Item = usize>,
+    shapes: &mut [Shape],
+    allowance: usize,
+) -> usize {
+    let mut choices = Vec::new();
+    for at in earlier {
+        shapes[at] = Shape::Out;
+        if let Entry::Agent {
+            text,
+            silent: false,
+            ..
+        } = entries[at].1
+        {
+            let best = strongest(text);
+            if !best.is_empty() {
+                choices.push((at, text, best));
+            }
+        }
+    }
+    let mut left = allowance;
+    for rank in 0..PASSAGES {
+        choices.retain(|(at, _, best)| {
+            best.len() > rank && (rank == 0 || matches!(shapes[*at], Shape::Excerpt(..)))
+        });
+        choices.sort_unstable_by_key(|(at, _, best)| (best[rank].0, *at));
+        for &(at, text, ref best) in choices.iter().rev() {
+            let Some(room) = shapes[at].room(left) else {
+                break;
+            };
+            let (shape, cost) = match excerpt(text, &best[..=rank]) {
+                Some((short, out)) => {
+                    let cost = short.chars().count();
+                    (Shape::Excerpt(short, out), cost)
+                }
+                None => (Shape::Whole, text.chars().count()),
+            };
+            if cost <= room {
+                shapes[at] = shape;
+                left = room - cost;
+            }
+        }
+    }
+    allowance - left
+}
+
+fn fill(
+    entries: &[(usize, &Entry)],
+    order: impl Iterator<Item = usize>,
+    shapes: &mut [Shape],
+    mut left: usize,
+) -> usize {
     for at in order {
-        let Some(room) = left.checked_sub(LABEL) else {
-            break;
+        // Keep the summaries made by spare. An earlier pass may also have
+        // shortened a message whose correction fell beyond the cut.
+        let room = match &shapes[at] {
+            shape @ Shape::Short(short, _) if shape.cut_words(entries[at].1) => {
+                Some(left + short.chars().count())
+            }
+            shape => shape.room(left),
+        };
+        let Some(room) = room else {
+            continue;
         };
         let (text, whole) = match entries[at].1 {
             Entry::Told(told) => (None, told.line.chars().count().min(LINE)),
@@ -982,14 +1191,16 @@ fn shapes(entries: &[(usize, &Entry)], budget: usize) -> Vec<Shape> {
             let short = short.map(|(short, out)| (short.chars().count(), short, out));
             match short.filter(|(long, _, _)| *long <= room) {
                 Some((long, short, out)) => (Shape::Short(short, out), long),
-                None if text.is_some() && room >= BEGINNING => (Shape::Beginning, BEGINNING),
+                None if matches!(shapes[at], Shape::Out) && text.is_some() && room >= BEGINNING => {
+                    (Shape::Beginning, BEGINNING)
+                }
                 None => continue,
             }
         };
         shapes[at] = shape;
         left = room - takes;
     }
-    shapes
+    left
 }
 
 struct Listed {
@@ -1189,6 +1400,7 @@ mod tests {
                 unnamed: String::new(),
                 asked: None,
                 late: false,
+                note: true,
             })
         };
         let told = |entries: &[Entry], budget: usize| -> String {
@@ -1196,6 +1408,7 @@ mod tests {
             let shape = |shape: &Shape| match shape {
                 Shape::Whole => 'w',
                 Shape::Short(..) => 's',
+                Shape::Excerpt(..) => 'e',
                 Shape::Beginning => 'b',
                 Shape::Out => '.',
             };
@@ -1223,6 +1436,163 @@ mod tests {
         let answer = [agent(&"a".repeat(WHOLE + 1))];
         assert_eq!(told(&answer, LABEL + BEGINNING), "b");
         assert_eq!(told(&answer, LABEL + BEGINNING - 1), ".");
+        // Reserving a line of an older answer must not crowd out a later
+        // correction, even one the developer never labelled as a note.
+        let older = format!(
+            "{}\nWe decided on CSV.\n{}",
+            "x".repeat(300),
+            "y".repeat(300)
+        );
+        let priority = [
+            agent(&older),
+            developer("Use JSON instead."),
+            line("The developer unpinned #2".to_owned()),
+            agent(&"x".repeat(400)),
+        ];
+        assert_eq!(told(&priority, 600), ".www");
+        assert_eq!(told(&priority, 800), "ewww");
+        let small = "We agreed.\nx\nWe decided.";
+        let fits = [agent(small), agent(&"x".repeat(400))];
+        assert_eq!(told(&fits, 2 * LABEL + 400 + small.len()), "ww");
+    }
+
+    /// The developer's own long messages used to leave an older answer no
+    /// room at all. The oldest is told in short, and no more of them than
+    /// the decision needs.
+    #[test]
+    fn a_long_gap_of_the_developers_messages_leaves_room_for_an_older_decision() {
+        let developer = |text: String| Entry::Developer {
+            to: "Fake".to_owned(),
+            text,
+        };
+        let agent = |text: String| Entry::Agent {
+            by: "Fake".to_owned(),
+            text,
+            silent: false,
+            files: Vec::new(),
+            unsaid: Vec::new(),
+        };
+        let pasted = |mark: &str| format!("{mark}\nUse JSON instead.\n{}\nend", "x".repeat(13_000));
+        let edge = "y".repeat(9_000);
+        let entries = [
+            agent(format!("{edge}\nWe decided on CSV.\n{edge}")),
+            developer(pasted("one")),
+            developer(pasted("two")),
+            developer(pasted("three")),
+            agent("ok".to_owned()),
+        ];
+        let numbered: Vec<_> = (1..).zip(&entries).collect();
+        let chosen = shapes(&numbered, BUDGET);
+        let [
+            Shape::Short(decision, _),
+            Shape::Short(first, _),
+            Shape::Whole,
+            Shape::Whole,
+            Shape::Whole,
+        ] = chosen.as_slice()
+        else {
+            let told: Vec<_> = chosen
+                .iter()
+                .map(|shape| match shape {
+                    Shape::Whole => "whole",
+                    Shape::Short(..) => "short",
+                    Shape::Excerpt(..) => "excerpt",
+                    Shape::Beginning => "beginning",
+                    Shape::Out => "out",
+                })
+                .collect();
+            panic!("expected only the oldest of the developer's messages in short: {told:?}");
+        };
+        assert!(decision.contains("\nWe decided on CSV.\n"), "{decision}");
+        // What the developer corrected there is kept.
+        assert!(first.contains("Use JSON instead."), "{first}");
+        // ⚠ One whose correction would be cut off stays whole. The next
+        // makes the room.
+        let late = format!("{} Use JSON instead.", "x ".repeat(6_500));
+        let entries = [
+            agent(format!("{edge}\nWe decided on CSV.\n{edge}")),
+            developer(late),
+            developer(pasted("two")),
+            developer(pasted("three")),
+            agent("ok".to_owned()),
+        ];
+        let numbered: Vec<_> = (1..).zip(&entries).collect();
+        assert!(matches!(
+            shapes(&numbered, BUDGET).as_slice(),
+            [
+                Shape::Short(..),
+                Shape::Whole,
+                Shape::Short(..),
+                Shape::Whole,
+                Shape::Whole
+            ]
+        ));
+        // Without an older decision to make room for, all of them stay whole.
+        let entries = [
+            agent(format!("{edge}\nIt parses the rows.\n{edge}")),
+            developer(pasted("one")),
+            developer(pasted("two")),
+            developer(pasted("three")),
+            agent("ok".to_owned()),
+        ];
+        let numbered: Vec<_> = (1..).zip(&entries).collect();
+        let chosen = shapes(&numbered, BUDGET);
+        assert!(matches!(
+            chosen.as_slice(),
+            [
+                Shape::Out | Shape::Beginning,
+                Shape::Whole,
+                Shape::Whole,
+                Shape::Whole,
+                Shape::Whole
+            ]
+        ));
+    }
+
+    #[test]
+    fn a_long_gap_gives_each_answer_a_chance_before_taking_more_lines() {
+        let strong = "We agreed on α because it is fast.";
+        let earlier = "We chose β.";
+        let later = "We chose γ.";
+        let another = "We chose δ.";
+        let agent = |text: String| Entry::Agent {
+            by: "Fake".to_owned(),
+            text,
+            silent: false,
+            files: Vec::new(),
+            unsaid: Vec::new(),
+        };
+        let edge = "x".repeat(300);
+        let old = |text: &str| agent(format!("{edge}\n{text}\n{edge}"));
+        // Only two passages fit. Count characters, including each newline
+        // and one label per answer, even when adding a second passage.
+        let spare = 2 * LABEL + strong.chars().count() + later.chars().count() + 2;
+        let entries = [
+            old(&format!("{strong}\n{another}")),
+            old(earlier),
+            old(later),
+            agent("x".repeat(800)),
+        ];
+        let numbered: Vec<_> = (1..).zip(&entries).collect();
+        for extra in [0, another.chars().count() + 1] {
+            let chosen = shapes(&numbered, LABEL + 800 + spare + extra);
+            let [
+                Shape::Excerpt(first, _),
+                Shape::Out,
+                Shape::Excerpt(third, _),
+                Shape::Whole,
+            ] = chosen.as_slice()
+            else {
+                panic!("expected the strongest and the later of two equally weighted answers");
+            };
+            assert_eq!(third, &format!("{later}\n"));
+            assert!(first.starts_with(strong));
+            assert_eq!(first.contains(another), extra > 0);
+            assert_eq!(
+                first.chars().count() + third.chars().count() + 2 * LABEL,
+                spare + extra
+            );
+        }
     }
 
     /// Files are listed in the order they first came, whatever their names,

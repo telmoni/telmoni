@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::calls::{Calls, listed};
 use super::started::Started;
 use super::turn::Work;
-use crate::acp::shared::event::{Call, Ongoing, Permission};
+use crate::acp::shared::event::{Call, Context, Ongoing, Permission};
 use crate::acp::shared::session::{Asked, Goes, Left};
 use crate::acp::shared::told::Happened;
 use crate::acp::{self, Offer, text};
@@ -299,6 +299,10 @@ impl acp::Session for Session {
         self.rests();
         self.calls.told.turn = Some(number);
         Some(Work::new())
+    }
+
+    fn recalls(&mut self, context: Context) {
+        self.calls.told.recalls(context);
     }
 
     fn rests(&mut self) {

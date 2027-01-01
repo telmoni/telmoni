@@ -448,6 +448,239 @@ fn what_went_before_an_agents_own_command_is_shown_with_the_next_message() {
     assert!(shown < asked, "{}", came.hints);
 }
 
+/// Has an agent keep what it can read of the chat in `checkout` as `name`, the
+/// way it would look something up in the middle of its turn.
+fn looks_up(checkout: &Checkout, name: &str) -> Step {
+    let copy = checkout.0.join("shared/other-acp/one.md");
+    let kept = checkout.0.join(name);
+    shell(&format!("/bin/cp {} {}", copy.display(), kept.display()))
+}
+
+// ⚠ An agent can read its copy of the chat whenever it works, also when it was
+// sent a command of its own with no word of what it missed. What others were
+// asked and said is in it once the developer said yes to that and no sooner,
+// with the notes that came of it; also in a chat that was reopened since.
+#[test]
+fn an_agent_can_look_up_what_it_was_let_have_and_nothing_newer() {
+    let checkout = Checkout::new();
+    let commands = json!({ "availableCommands": [{ "name": "compact", "description": "x" }] });
+    let offers = || update("available_commands_update", commands.clone());
+    let came = between(
+        &checkout,
+        vec![
+            vec![chunk("The order is id, name, price.")],
+            vec![chunk("The key is SECRET-ONE\nDecision: use SECRET-TWO")],
+        ],
+        vec![
+            vec![offers(), looks_up(&checkout, "first.md"), chunk("B")],
+            vec![looks_up(&checkout, "alone.md"), chunk("smaller")],
+        ],
+        in_turn(&[
+            "one",
+            "/other two",
+            "yes",
+            "/fake three",
+            "yes",
+            "/pin 6",
+            "/note constraint: keep it small (#1)",
+            "/other /compact",
+            "/other and now",
+            "no",
+        ]),
+    );
+    let read = |name: &str| std::fs::read_to_string(checkout.0.join(name)).unwrap();
+    // It finds an earlier message by its number, as it was told to.
+    assert!(came.other[0][0].contains("on a line that begins with `- #` and that number"));
+    let first = read("first.md");
+    let found = part(&first, "- #2 ", "\n- #3 ");
+    assert!(found.contains("> The order is id, name, price."), "{first}");
+    let waits = "What others were asked and said since you last spoke is not here yet";
+    assert!(!first.contains(waits), "{first}");
+    // Sent nothing but a command, it can read nothing more; nor after a no.
+    for copy in [read("alone.md"), copy_of_other(&checkout)] {
+        assert!(free(&copy) && !copy.contains("three"), "{copy}");
+        assert!(copy.contains(waits), "{copy}");
+        assert!(copy.contains("The order is id, name, price."), "{copy}");
+        // The developer's own notes wait for nobody.
+        assert!(copy.contains("keep it small"), "{copy}");
+    }
+    // The chat reopened, all of that still holds until there is a yes.
+    between(&checkout, vec![], vec![], in_turn(&["/note todo: ship it"]));
+    let copy = copy_of_other(&checkout);
+    assert!(free(&copy) && copy.contains("ship it"), "{copy}");
+    between(
+        &checkout,
+        vec![],
+        vec![vec![looks_up(&checkout, "last.md"), chunk("D")]],
+        in_turn(&["/other and now", "yes"]),
+    );
+    let last = read("last.md");
+    assert!(
+        last.contains("> The key is SECRET-ONE\n") && last.contains("use SECRET-TWO"),
+        "{last}"
+    );
+    assert!(!last.contains(waits), "{last}");
+}
+
+// What the developer keeps from an agent is in nothing it can look up, though
+// it was let have all that was said around it; and it can once it may.
+#[test]
+fn an_agent_cannot_look_up_what_is_excluded_from_it() {
+    let checkout = Checkout::new();
+    let looks = |name: &str| vec![looks_up(&checkout, name), chunk("ok")];
+    between(
+        &checkout,
+        vec![
+            vec![chunk("plain words")],
+            vec![chunk("The key is SECRET-ONE\nDecision: use SECRET-TWO")],
+        ],
+        vec![looks("without.md"), looks("with.md"), looks("again.md")],
+        in_turn(&[
+            "one",
+            "two",
+            "/exclude 4 @other",
+            "/other three",
+            "yes",
+            "/include 4 @other",
+            "four",
+            "yes",
+            "/exclude 4 @other",
+            "five",
+        ]),
+    );
+    let read = |name: &str| std::fs::read_to_string(checkout.0.join(name)).unwrap();
+    for name in ["without.md", "again.md"] {
+        let copy = read(name);
+        assert!(free(&copy), "{name}: {copy}");
+        assert!(copy.contains("> plain words\n"), "{name}: {copy}");
+        let kept = "The developer keeps 1 message from you: the numbers left out here.\n";
+        assert!(copy.contains(kept), "{name}: {copy}");
+    }
+    assert!(!free(&read("with.md")), "{}", read("with.md"));
+}
+
+// ⚠ A message that was excluded as an agent was caught up has had no yes. To
+// include it again is none: it waits for the hand-over that shows it.
+#[test]
+fn what_is_included_again_is_looked_up_only_after_a_yes() {
+    let checkout = Checkout::new();
+    let copies = std::cell::RefCell::new(Vec::new());
+    let keeps = |text: &'static str| {
+        let (copies, checkout) = (&copies, &checkout);
+        then("> ", move || {
+            copies.borrow_mut().push(copy_of_other(checkout));
+            vec![line(text)]
+        })
+    };
+    let mut lines = in_turn(&["one", "/exclude 1-2 @other", "/other hi"]);
+    lines.pop();
+    lines.push(typing("> ", "/include 2 @other"));
+    lines.push(keeps("next"));
+    lines.push(typing("yes or no? ", "no"));
+    lines.push(keeps("/other next"));
+    lines.push(typing("yes or no? ", "yes"));
+    lines.push(keeps("/thread"));
+    lines.push(ends());
+    between(
+        &checkout,
+        vec![vec![chunk("The key is SECRET-ONE")]],
+        vec![vec![chunk("hello")], vec![chunk("ok")]],
+        lines,
+    );
+    let copies = copies.into_inner();
+    let has: Vec<bool> = copies.iter().map(|copy| !free(copy)).collect();
+    assert_eq!(has, [false, false, true], "{copies:#?}");
+}
+
+// What the chat tells of a turn names its message and its files: an agent that
+// was not let have the turn can look up neither.
+#[test]
+fn an_undone_turn_is_not_looked_up_before_the_turn_is() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![
+            vec![chunk("ok")],
+            vec![edit("private.txt", None, "x\n"), chunk("done")],
+        ],
+        vec![vec![chunk("hello")]],
+        in_turn(&[
+            "one",
+            "/other hi",
+            "yes",
+            "/fake change the PRIVATE part",
+            "yes",
+            "/undo",
+            "yes",
+        ]),
+    );
+    let hidden = |copy: &str| !copy.contains("private.txt") && !copy.contains("PRIVATE");
+    let copy = copy_of_other(&checkout);
+    assert!(hidden(&copy), "{copy}");
+    // An older record names the turn only by quoting it.
+    let record = checkout.0.join("chats/one.jsonl");
+    let rows = std::fs::read_to_string(&record).unwrap();
+    assert_eq!(rows.matches("\"asked\":5").count(), 1, "{rows}");
+    std::fs::write(&record, rows.replace("\"asked\":5", "\"was\":5")).unwrap();
+    between(
+        &checkout,
+        vec![],
+        vec![],
+        in_turn(&["/note todo: go on (#1)"]),
+    );
+    let copy = copy_of_other(&checkout);
+    assert!(hidden(&copy) && copy.contains("go on"), "{copy}");
+}
+
+// Whose word a note is changes as the developer says the same. An agent that is
+// not let have that message still reads it as the other's word.
+#[test]
+fn a_confirmation_an_agent_may_not_read_leaves_the_note_its_agents_word() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk("Decision: use text")]],
+        vec![vec![chunk("ok")]],
+        in_turn(&["one", "/other Decision: use text", "yes"]),
+    );
+    let fakes = || std::fs::read_to_string(checkout.0.join("shared/fake/one.md")).unwrap();
+    let proposed = "- 1, said by Fake (#2): use text\n";
+    assert!(fakes().contains(proposed), "{}", fakes());
+    assert!(copy_of_other(&checkout).contains("- 1 (#2): use text\n"));
+    // Told of it, Fake reads it as the developer's; excluded, no more.
+    for (lines, known) in [
+        (&["/fake go on", "yes"][..], true),
+        (&["/exclude 3 @fake"][..], false),
+    ] {
+        between(&checkout, vec![vec![chunk("ok")]], vec![], in_turn(lines));
+        assert_eq!(fakes().contains(proposed), !known, "{}", fakes());
+    }
+}
+
+// ⚠ An earlier version wrote all that was said into every copy. That is out of
+// it before the agent it is for can read it in a chat reopened.
+#[test]
+fn an_older_copy_is_written_anew_before_its_agent_starts() {
+    let checkout = Checkout::new();
+    between(
+        &checkout,
+        vec![vec![chunk("plain words")]],
+        vec![vec![chunk("The key is SECRET-ONE")]],
+        in_turn(&["one", "/other hi", "yes"]),
+    );
+    let copy = checkout.0.join("shared/fake/one.md");
+    std::fs::write(&copy, "all of it, with SECRET-ONE\n").unwrap();
+    let kept = checkout.0.join("read.md");
+    let mut steps = opening();
+    let reads = format!("/bin/cp {} {}", copy.display(), kept.display());
+    steps.insert(1, shell(&reads));
+    steps.push(Step::UntilInputCloses);
+    let (held, _, _, _) = chat_in_among(&checkout, steps, vec![], vec![ends()]);
+    held.unwrap();
+    let read = std::fs::read_to_string(kept).unwrap();
+    assert!(free(&read) && read.contains("plain words"), "{read}");
+}
+
 // A long answer is told in short, and what was decided in the middle of it is
 // in that: so an agent that missed it knows. What was corrected later in the
 // chat is told as it is now.
@@ -495,6 +728,391 @@ fn a_decision_buried_in_a_long_answer_reaches_an_agent_that_missed_it() {
     assert!(told.contains(&*copy.to_string_lossy()), "{told}");
     let copy = std::fs::read_to_string(copy).unwrap();
     assert!(copy.contains("> Row 1799 walks through the parser.\n"));
+}
+
+const STREAM: &str = "We agreed to stream rows because the export must fit in memory.";
+
+fn buried(sentence: &str) -> String {
+    let detail = "The parser reads another row.\n".repeat(399);
+    format!(
+        "First detail {}\n{detail}{sentence}\n{detail}Last detail {}",
+        "a".repeat(300),
+        "b".repeat(300)
+    )
+}
+
+fn long_gap(first: &str, size: usize) -> Vec<Vec<Step>> {
+    let mut replies = vec![vec![chunk(first)]];
+    for marker in ["alpha", "bravo", "delta"] {
+        let first = "x".repeat(size / 2);
+        let last = "y".repeat(size - marker.len() - first.len() - 1);
+        replies.push(vec![chunk(&format!("{marker}{first}\n{last}"))]);
+    }
+    replies
+}
+
+/// The developer's own messages can fill the gap too, as when they paste a
+/// log. They come first, but not at the price of an older decision.
+#[test]
+fn a_buried_decision_survives_a_long_gap_of_the_developers_own_messages() {
+    let checkout = Checkout::new();
+    let paste = |mark: &str| -> &'static str {
+        // One line, as it is typed.
+        let text = format!("{mark} {}", "log ".repeat(3_300));
+        Box::leak(text.into_boxed_str())
+    };
+    let came = between(
+        &checkout,
+        vec![
+            vec![chunk(&buried(STREAM))],
+            vec![chunk("one")],
+            vec![chunk("two")],
+            vec![chunk("three")],
+        ],
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "plan",
+            paste("first"),
+            paste("second"),
+            paste("third"),
+            "/other write it",
+            "yes",
+        ]),
+    );
+    let told = &came.other[0][0];
+    assert_eq!(told.matches(STREAM).count(), 1, "{told}");
+    // Only the oldest of them makes room. The later ones are whole.
+    assert!(
+        told.contains("- #3 The developer, to Fake, in short (long lines cut):\n> first log"),
+        "{told}"
+    );
+    for whole in [
+        "- #5 The developer, to Fake: second log",
+        "- #7 The developer, to Fake: third log",
+    ] {
+        assert!(told.contains(whole), "{told}");
+    }
+    assert!(copy_of_other(&checkout).contains(paste("first").trim_end()));
+}
+
+#[test]
+fn a_long_gap_restores_the_developers_correction_with_the_older_answer() {
+    // Initially #3 is omitted, reduced to its beginning, or cut at 400 characters.
+    // The longest correction needs space from two pastes.
+    for (size, prefix) in [(13_274, 0), (13_194, 300), (13_110, 550), (13_274, 13_000)] {
+        let checkout = Checkout::new();
+        let correction = made(format!(
+            "{}Buffer the export instead.",
+            "x ".repeat(prefix / 2)
+        ));
+        let came = between(
+            &checkout,
+            vec![
+                vec![chunk(&buried(STREAM))],
+                vec![chunk("ok")],
+                vec![chunk("ok")],
+                vec![chunk("ok")],
+                vec![chunk("ack")],
+            ],
+            vec![vec![chunk("ok")]],
+            in_turn(&[
+                "plan",
+                correction,
+                made("x".repeat(size)),
+                made("y".repeat(size)),
+                made("z".repeat(size)),
+                "/other write it",
+                "yes",
+            ]),
+        );
+        let told = &came.other[0][0];
+        assert!(part(told, "- #2 ", "\n- #3 ").contains(STREAM));
+        assert!(
+            told.contains(&format!("- #3 The developer, to Fake: {correction}\n")),
+            "size {size}"
+        );
+        assert_eq!(told.matches("Buffer the export instead.").count(), 1);
+        assert!(told.contains("- #5 The developer, to Fake, in short"));
+        assert!(told.contains("- #9 The developer, to Fake: zzz"));
+    }
+}
+
+#[test]
+fn a_buried_decision_reaches_the_next_agent_across_a_long_gap() {
+    // The later turns leave 11 or 251 characters. The first answer used
+    // to vanish entirely or be reduced to its opening line.
+    for size in [13_230, 13_150] {
+        let checkout = Checkout::new();
+        let came = between(
+            &checkout,
+            long_gap(&buried(STREAM), size),
+            vec![vec![chunk("ok")]],
+            in_turn(&["plan", "go on", "go on", "go on", "/other write it", "yes"]),
+        );
+        let told = &came.other[0][0];
+        let reply = part(told, "- #2 ", "\n- #3 ");
+        assert!(
+            reply.starts_with("Fake answered") && reply.contains("lines left out"),
+            "{reply}"
+        );
+        assert!(
+            reply
+                .lines()
+                .any(|line| line.strip_prefix("> ") == Some(STREAM)),
+            "{reply}"
+        );
+        assert_eq!(told.matches(STREAM).count(), 1);
+        assert!(told.contains("> delta") && !told.contains("The parser reads another row."));
+        assert_eq!(
+            *told,
+            quoted(
+                &came.hints,
+                "Before your message, Other would be sent this to catch it up:"
+            )
+        );
+        let copy = copy_of_other(&checkout);
+        assert!(copy.contains("First detail") && copy.contains("Last detail"));
+        assert_eq!(copy.matches("The parser reads another row.").count(), 798);
+    }
+}
+
+#[test]
+fn a_returning_agent_gets_the_approved_long_gap_once() {
+    for edit in [false, true] {
+        let checkout = Checkout::new();
+        let mut lines = in_turn(&[
+            "/other start",
+            "/fake plan",
+            "yes",
+            "go on",
+            "go on",
+            "go on",
+            "/other build",
+        ]);
+        lines.pop();
+        if edit {
+            lines.push(typing("yes or no? ", "edit"));
+            let file = checkout.0.join("chats/one.handover.md");
+            lines.push(then("yes or no? ", move || {
+                let shown = std::fs::read_to_string(&file).unwrap();
+                assert_eq!(shown.matches(STREAM).count(), 1);
+                std::fs::write(&file, "Use the new plan.\n").unwrap();
+                vec![line("yes")]
+            }));
+        }
+        lines.extend(in_turn(&["yes", "/note todo: tests", "continue"]));
+        let came = between(
+            &checkout,
+            long_gap(&buried(STREAM), 13_150),
+            vec![vec![chunk("ready")], vec![chunk("ok")], vec![chunk("ok")]],
+            lines,
+        );
+        if edit {
+            assert_eq!(came.other[1], ["Use the new plan.\n", "build"]);
+        } else {
+            assert_eq!(came.other[1][0].matches(STREAM).count(), 1);
+        }
+        assert!(came.other[2][0].contains("tests"));
+        assert!(!came.other[2][0].contains(STREAM));
+    }
+}
+
+#[test]
+fn a_long_gap_preserves_a_later_developer_correction_and_unpin() {
+    // First the unpin fits ahead of the old answer. Then even the
+    // developer's messages alone leave too little room for its row.
+    for size in [13_650, 13_740] {
+        let checkout = Checkout::new();
+        let came = between(
+            &checkout,
+            vec![
+                vec![chunk("The earlier pin.")],
+                vec![chunk(&buried(STREAM))],
+                vec![chunk("ok")],
+                vec![chunk("ok")],
+                vec![chunk(&"z".repeat(15_000))],
+            ],
+            vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+            in_turn(&[
+                "start",
+                "/pin 2",
+                "/other read",
+                "yes",
+                "/fake plan",
+                "yes",
+                "/unpin #2",
+                "Buffer the export instead.",
+                made("x".repeat(11_000)),
+                made("y".repeat(size)),
+                "/other build",
+                "yes",
+                "continue",
+            ]),
+        );
+        assert!(came.other[0][0].contains("Pinned:"));
+        let told = &came.other[1][0];
+        assert!(told.contains("Buffer the export instead."));
+        assert_eq!(
+            told.matches("The developer unpinned #2").count()
+                + told.matches("Note 1 no longer stands.").count(),
+            1,
+            "size {size}"
+        );
+        assert!(!told.contains("The earlier pin."));
+        assert_eq!(came.other[2], ["continue"]);
+    }
+}
+
+#[test]
+fn a_long_gap_announces_retirements_that_fit_neither_history_nor_recent_notes() {
+    let checkout = Checkout::new();
+    let mut lines = vec![
+        "start",
+        "/pin Stay local.",
+        "/note decision: use CSV",
+        "/note decision: use tabs",
+        "/note decision: stream rows",
+        "/other read",
+        "yes",
+        "/fake plan",
+        "yes",
+        "/unpin 1",
+        "/note 2 drop",
+        "/note 3: use spaces",
+        "/note 4: SECRET-ONE",
+        "/exclude 14 @other",
+    ];
+    for id in 7..17 {
+        lines.push(made(format!("/note todo: task {id}")));
+        lines.push(made(format!("/note {id} drop")));
+    }
+    lines.extend([
+        made("x".repeat(11_000)),
+        made("y".repeat(13_850)),
+        "/other build",
+        "yes",
+        "again",
+    ]);
+    let came = between(
+        &checkout,
+        vec![
+            vec![chunk("ok")],
+            vec![chunk("ok")],
+            vec![chunk("ok")],
+            vec![chunk(&"z".repeat(15_000))],
+        ],
+        vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&lines),
+    );
+    let first = &came.other[0][0];
+    assert!(first.contains("Stay local.") && first.contains("use CSV"));
+    let next = &came.other[1][0];
+    assert!(next.contains("3 earlier ones are in the copy"));
+    assert!(next.contains("use spaces") && next.contains("It took the place of 3"));
+    assert!(!next.contains("Note 3 no longer stands."));
+    assert!(!next.contains("6 took its place"));
+    assert!(free(next) && free(&copy_of_other(&checkout)));
+    for id in [1, 2, 4] {
+        assert_eq!(
+            next.matches(&format!("Note {id} no longer stands."))
+                .count(),
+            1
+        );
+    }
+    assert_eq!(came.other[2], ["again"]);
+}
+
+#[test]
+fn a_long_gap_keeps_a_correction_cut_from_a_shortened_reply() {
+    let checkout = Checkout::new();
+    // Higher-ranked lines crowd the correction out of the quotation.
+    let mut middle = String::from("Decision 1: JSON (reason: preserve types)");
+    for i in 0..16 {
+        middle.push_str(&format!("\nWe agreed because we must preserve row {i}."));
+    }
+    let mut replies = vec![vec![chunk("Decision: CSV")], vec![chunk(&buried(&middle))]];
+    // Newer proposals also fill the space for notes from agents.
+    for turn in 0..3 {
+        let items: String = (0..12)
+            .map(|i| format!("To do: item {turn}-{i} {}\n", "a".repeat(390)))
+            .collect();
+        replies.push(vec![chunk(&items)]);
+    }
+    let came = between(
+        &checkout,
+        replies,
+        vec![vec![chunk("ok")], vec![chunk("ok")], vec![chunk("ok")]],
+        in_turn(&[
+            "plan",
+            "/other check",
+            "yes",
+            "/fake revise",
+            "yes",
+            "more",
+            "more",
+            "more",
+            "/other write it",
+            "yes",
+            "again",
+        ]),
+    );
+    assert!(came.other[0][0].contains("1, said by Fake (#2): CSV"));
+    let told = &came.other[1][0];
+    assert!(told.contains("earlier notes that agents gave left out"));
+    assert!(told.contains("- #6 Fake answered, in short"));
+    assert!(told.contains("2, said by Fake (#6): JSON (reason: preserve types)"));
+    assert!(told.contains("It took the place of 1, said by Fake (#2): CSV"));
+    assert!(!told.contains("Note 1 no longer stands."));
+    assert_eq!(came.other[2], ["again"]);
+}
+
+#[test]
+fn a_long_gap_keeps_pins_and_the_current_correction_with_both_budgets_full() {
+    let checkout = Checkout::new();
+    let mut replies = vec![vec![chunk(&buried(STREAM))]];
+    for turn in 0..3 {
+        let mut reply: String = (0..12)
+            .map(|i| format!("To do: item {turn}-{i} {}\n", "x".repeat(390)))
+            .collect();
+        reply.push_str(&"z".repeat(12_990 - reply.len()));
+        replies.push(vec![chunk(&reply)]);
+    }
+    let came = between(
+        &checkout,
+        replies,
+        vec![vec![chunk("ok")]],
+        in_turn(&[
+            "plan",
+            "/pin Stay local.",
+            "/pin #2",
+            "/note decision: stream rows (#2)",
+            "/note 3: buffer rows",
+            "/note 4: page rows (reason: bounded memory)",
+            "go on",
+            "go on",
+            "go on",
+            "/other write it",
+            "yes",
+        ]),
+    );
+    let told = &came.other[0][0];
+    let notes = part(told, "What stands in this chat", "The task, as");
+    assert!(notes.contains("Stay local.") && notes.contains("#2, by Fake, whole:"));
+    assert!(notes.contains("page rows (reason: bounded memory)"));
+    assert!(notes.contains("It took the place of 4") && notes.contains("It took the place of 3"));
+    let omitted: usize = part(notes, "\n(", " earlier notes that agents gave")
+        .parse()
+        .unwrap();
+    assert_eq!(notes.matches("said by Fake").count() + omitted, 36);
+    let warning = "Its decision 3 no longer stands: 5 took its place.";
+    assert!(notes.contains(warning));
+    let reply = part(told, "- #2 Fake answered", "\n- #3 ");
+    assert!(
+        reply.contains("selected lines"),
+        "{}",
+        reply.lines().next().unwrap()
+    );
+    assert!(reply.contains(STREAM) && reply.contains(warning));
 }
 
 /// A checkout whose chat holds what Other is not to have: an answer of Fake's
@@ -3066,6 +3684,15 @@ fn a_later_report_can_be_linked_back_to_the_edit_even_after_the_task_closed() {
             .contains("1. add a column (#2) [done by #4, 1 file changed]"),
         "{}",
         reopened.hints
+    );
+    // Nobody has said yes to sending #4 yet, which was excluded until now.
+    let copy = copy_of_other(&checkout);
+    assert!(!copy.contains("by #4") && !copy.contains("- #4 "), "{copy}");
+    between(
+        &checkout,
+        vec![],
+        vec![vec![chunk("ok")]],
+        in_turn(&["/other look again", "yes"]),
     );
     for text in [&reopened.hints, &copy_of_other(&checkout)] {
         assert_eq!(

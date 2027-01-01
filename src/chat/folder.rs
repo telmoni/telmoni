@@ -48,6 +48,9 @@ pub(super) struct Word {
     /// The agent at work, by its name: none where files are put back.
     #[serde(default)]
     agent: Option<String>,
+    /// That agent's id, for this chat alone: none in another's word.
+    #[serde(skip)]
+    id: Option<String>,
     /// Whether that is work beside its turns.
     #[serde(default)]
     beside: bool,
@@ -314,6 +317,18 @@ impl Folder {
         self.held.is_some()
     }
 
+    /// Where this chat holds it, the id of the agent that has it, none where files
+    /// are put back, and whether that only reads.
+    pub(super) fn holder(&self) -> Option<(Option<&str>, bool)> {
+        let Held { word, .. } = self.held.as_ref()?;
+        Some((word.id.as_deref(), word.reads))
+    }
+
+    /// Whether this chat waits for another to let go of it.
+    pub(super) fn is_elsewhere(&self) -> bool {
+        self.waits && self.held.is_none()
+    }
+
     /// An agent told of work beside its turns that no message was sent for.
     pub(super) fn wants(&mut self) {
         self.wanted = true;
@@ -387,6 +402,7 @@ impl Chat<'_> {
             folder: self.folder.path.clone(),
             since: now(),
             agent: seat.map(|seat| seat.title.clone()),
+            id: seat.map(|seat| seat.id.clone()),
             beside: false,
             reads: seat.is_some_and(|seat| self.reviews(&seat.id) && self.review_ready(seat)),
             processes: self.seats.iter().map(|seat| seat.agent.id()).collect(),
@@ -467,6 +483,8 @@ impl Chat<'_> {
         long: Duration,
         Wait(_, not): &Wait,
     ) -> Result<bool> {
+        // What is said of who works here changes while it waits.
+        self.shows(screen);
         let until = Instant::now() + long;
         loop {
             let left = until.saturating_duration_since(Instant::now());
@@ -561,6 +579,7 @@ impl Chat<'_> {
         };
         let word = Word {
             agent: Some(seat.title.clone()),
+            id: Some(seat.id.clone()),
             beside: true,
             ..held.word.clone()
         };
@@ -582,6 +601,7 @@ mod tests {
             folder: folder.to_owned(),
             since: 100,
             agent: Some("Fake".to_owned()),
+            id: None,
             beside: false,
             reads,
             processes: Vec::new(),

@@ -15,7 +15,7 @@ use super::message::Messages;
 use super::names::stops;
 use super::notes::Found;
 use super::permission::Ask;
-use super::record::{Entry, millis, now, told, with};
+use super::record::{Entry, millis, now, told, with, with_through};
 use super::screen::Screen;
 use super::seats::{Seat, Standing};
 use super::usage::count;
@@ -344,9 +344,11 @@ impl Chat<'_> {
         let row = with(row, "began", seen.map(|_| millis()));
         let row = with(row, "review", self.reviews(&id).then_some(true));
         let row = with(row, "attempt", self.record.attempt(handoff, index));
+        let row = with_through(row, index, delivery.context_through);
         self.files.heed(&row);
+        self.shows(screen);
         if let Some(live) = screen.live {
-            live.begin(&title, &delivery.message);
+            live.begin(&id, &title, &delivery.message);
         }
         let entry = Entry::Developer {
             to: title,
@@ -374,6 +376,9 @@ impl Chat<'_> {
         // later row says what is in the session.
         let unsure = stood.clone().unsure(&seat.standing.seen, delivery.changed);
         self.keep_session(slot, unsure);
+        // What it was let have with this it may look up from here on. ⚠ One that
+        // cannot be written holds less than that, and no more.
+        let _ = self.share(&id);
         let seat = self.seat_mut(slot)?;
         let request = seat.agent.request(
             "session/prompt",

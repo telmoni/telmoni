@@ -58,6 +58,13 @@ impl Offer {
         Self::new(text(option, "currentValue")?, choices)
     }
 
+    /// The id of the choice behind the current one, the first behind the last.
+    pub(crate) fn next(&self) -> Option<String> {
+        let ids = || self.choices.iter().map(|choice| &choice.id);
+        let behind = ids().skip_while(|id| **id != self.current).nth(1);
+        behind.or_else(|| ids().next()).cloned()
+    }
+
     /// The name of the choice `id`, else the id itself.
     pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
         self.choices
@@ -78,6 +85,12 @@ impl Protocol {
     /// the selector in the category `mode`, with its id.
     pub fn mode_option(self, options: &Value) -> Option<(String, Offer)> {
         self.selector(options, "mode")
+    }
+
+    /// How hard a model is to think, among `options`: the selector in the category
+    /// `thought_level`.
+    pub(crate) fn effort(self, options: &Value) -> Option<Offer> {
+        Some(self.selector(options, "thought_level")?.1)
     }
 
     /// The modes in `said`, an agent's answer that opened a session or tells what

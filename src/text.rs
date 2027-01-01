@@ -1,5 +1,7 @@
 //! Text from elsewhere, made safe to show in a terminal.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// `text` without what could disguise it on a terminal: control characters
 /// and the platform's hidden set (`name::hidden`), which keeps the joiners.
 /// ⚠ Every string a host answered passes through here, or through [`exact`],
@@ -76,6 +78,17 @@ const NARROWEST: usize = 20;
 /// to break it, blanks in it could bring any part of it to the left edge,
 /// where that would pass for a line of its own.
 pub(crate) fn folded(line: &str, columns: usize) -> Vec<String> {
+    folded_by(line, columns, after)
+}
+
+/// [`folded`] for what a person is asked to agree to. ⚠ Many letters are drawn
+/// twice as wide by a terminal set up for it, and nothing says whether one is: no
+/// part of this may be off the screen for that.
+pub(crate) fn folded_safely(line: &str, columns: usize) -> Vec<String> {
+    folded_by(line, columns, at_most)
+}
+
+fn folded_by(line: &str, columns: usize, after: fn(usize, char) -> usize) -> Vec<String> {
     // Some begin another row as soon as one is full: one column is left free.
     let room = columns.max(NARROWEST) - 1;
     let margin = margin(line);
@@ -121,15 +134,105 @@ fn margin(line: &str) -> String {
     " ".repeat((blanks + 2).max(4))
 }
 
+/// Whether the terminal said that it draws signs and letters twice as wide which
+/// most draw as wide as any: a setting of some, for Chinese, Japanese and Korean.
+static WIDE: AtomicBool = AtomicBool::new(false);
+
+/// From here on no row is longer than it can be in a terminal that draws so.
+pub(crate) fn drawn_wide() {
+    WIDE.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn is_drawn_wide() -> bool {
+    WIDE.load(Ordering::Relaxed)
+}
+
 /// The column a terminal is at once `c` is drawn at `at`. ⚠ Rather too far
 /// than not far enough: a row that is too long is broken after all.
 fn after(at: usize, c: char) -> usize {
     match c {
         '\t' => (at / 8 + 1) * 8,
+        c if !c.is_ascii() && is_drawn_wide() => at + 2,
         // None before these is drawn wider than a letter.
         c if c < '\u{1100}' => at + 1,
         _ => at + 2,
     }
+}
+
+/// The furthest a terminal can be once `c` is drawn at `at`.
+fn at_most(at: usize, c: char) -> usize {
+    after(at, c).max(at + 1 + usize::from(!c.is_ascii()))
+}
+
+/// The end of `text`, as much of it as `room` columns have in any terminal.
+pub(crate) fn end_of(text: &str, room: usize) -> &str {
+    let mut at = 0;
+    let fits = text.char_indices().rev().take_while(|(_, c)| {
+        at = at_most(at, *c);
+        at <= room
+    });
+    &text[fits.last().map_or(text.len(), |(index, _)| index)..]
+}
+
+/// The start of `text`, as much of it as `room` columns have in any terminal.
+pub(crate) fn start_of(text: &str, room: usize) -> &str {
+    let mut at = 0;
+    let fits = text.char_indices().take_while(|(_, c)| {
+        at = at_most(at, *c);
+        at <= room
+    });
+    &text[..fits.last().map_or(0, |(index, c)| index + c.len_utf8())]
+}
+
+/// `line` with blanks for its tabs, each behind a `mark` where there is one: where
+/// a tab leads depends on where the line begins, and that is not always the left
+/// edge.
+pub(crate) fn untabbed(line: &str, mark: Option<char>) -> String {
+    let (mut at, mut flat) = (0, String::with_capacity(line.len()));
+    for c in line.chars() {
+        let next = after(at, c);
+        match c {
+            '\t' => {
+                flat.extend(mark);
+                let blanks = next - at - usize::from(mark.is_some());
+                flat.extend(std::iter::repeat_n(' ', blanks));
+            }
+            c => flat.push(c),
+        }
+        at = next;
+    }
+    flat
+}
+
+/// How many columns `text` takes at most.
+pub(crate) fn width(text: &str) -> usize {
+    text.chars().fold(0, after)
+}
+
+/// How many columns `text`, which has no tab, takes at most in any terminal.
+pub(crate) fn widest(text: &str) -> usize {
+    text.chars().fold(0, at_most)
+}
+
+/// `text` where `room` columns have all of it, else as [`shortened`].
+pub(crate) fn cut_at(text: &str, room: usize) -> String {
+    if width(text) <= room {
+        return text.to_owned();
+    }
+    shortened(text, room)
+}
+
+/// As much of `text` as `room` columns have with a mark behind it that there is
+/// more.
+pub(crate) fn shortened(text: &str, room: usize) -> String {
+    let mut at = 0;
+    let fits = |c: &char| {
+        at = after(at, *c);
+        at + 2 <= room
+    };
+    let mut kept: String = text.chars().take_while(fits).collect();
+    kept.push('…');
+    kept
 }
 
 /// At most `limit` characters of `text`, and then `more`, where that is not all

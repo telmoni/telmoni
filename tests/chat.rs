@@ -12154,6 +12154,85 @@ fn the_mode_list_is_shown_and_a_mode_picked() {
     );
 }
 
+// `/mode next` goes through them in the order they are offered, and from the
+// last to the first.
+#[test]
+fn the_next_mode_is_the_one_behind_this_one() {
+    let mut steps = opening_offering(with_modes("auto"));
+    for (id, mode) in [(3, "plan"), (4, "ask"), (5, "auto")] {
+        steps.extend([
+            expect_all(&[r#""configId":"mode""#, &format!(r#""value":"{mode}""#)]),
+            Step::Send(json!({ "jsonrpc": "2.0", "id": id,
+                "result": { "configOptions": with_modes(mode) } })),
+        ]);
+    }
+    steps.push(Step::UntilInputCloses);
+    // One picked by what was shown is that one of that agent, whatever it is in by
+    // the time the line is taken.
+    let lines = [
+        "/mode next",
+        "/mode next",
+        "/mode next",
+        "/mode auto @fake",
+        "/mode 1 @fake",
+        "/mode plan @other",
+        "meant for that mode",
+    ];
+    let lines = lines.map(line).into_iter().chain([Event::InputClosed]);
+    let (held, drawn) = chat(steps, lines.collect(), vec![]);
+    held.unwrap();
+    let (changed, kept) = drawn.split_at(drawn.find("(already").unwrap());
+    assert_eq!(
+        changed,
+        "Fake 1.0\n(mode: Plan Only)\n(mode: Ask First)\n(mode: Auto)\n"
+    );
+    assert_eq!(
+        kept,
+        "(already in Auto)\n(no mode `1` here: /mode lists them)\n\
+         (mode not changed: it was picked for other, and Fake works now)\n\
+         (not sent: \"meant for that mode\". It was for mode `plan` of other, and Fake · Alpha in \
+         Auto works here; a line that names an agent goes on)\n"
+    );
+}
+
+// Whether a message typed for a mode that was not taken is to go is asked with the
+// mode that is on, and with what is not known of it. ⚠ A yes to that is none once
+// the agent is in another.
+#[test]
+fn a_yes_to_send_in_one_mode_is_none_in_another() {
+    let checkout = Checkout::new();
+    let mut steps = opening_offering(with_modes("ask"));
+    steps.extend([
+        expect_all(&[r#""configId":"mode""#, r#""value":"plan""#]),
+        Step::Send(json!({ "jsonrpc": "2.0", "id": 3, "result": {} })),
+        prompt("go"),
+        chunk("went"),
+        done(4, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let moves = update(
+        "config_option_update",
+        json!({ "configOptions": with_modes("auto") }),
+    );
+    let mut moves = Some(moves);
+    let thens = vec![
+        typing("> ", "/mode plan"),
+        then("> ", || vec![line("/mode none"), line("go")]),
+        then("yes or no? ", || {
+            vec![said(0, moves.take().unwrap()), line("yes")]
+        }),
+        typing("yes or no? ", "yes"),
+        then("> ", || vec![Event::InputClosed]),
+    ];
+    let (held, drawn, hints, _) = chat_in(&checkout, steps, thens);
+    held.unwrap();
+    let first = "? Send it to Fake · Alpha in Plan Only (not confirmed)? yes";
+    let second = "? Send it to Fake · Alpha in Auto? yes";
+    assert!(hints.contains(first), "{hints}");
+    assert!(hints.find(first) < hints.find(second), "{hints}");
+    assert!(drawn.ends_with("(mode: Auto)\nwent\n"), "{drawn}");
+}
+
 #[test]
 fn a_v1_update_removes_only_modes_held_by_an_option_and_says_so_once() {
     for legacy in [false, true] {

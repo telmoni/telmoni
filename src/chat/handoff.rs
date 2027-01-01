@@ -298,7 +298,9 @@ impl Chat<'_> {
         if !self.hear_out(screen, slot)? || !self.stands(screen, slot, named)? {
             return Ok(None);
         }
-        self.share(&self.seat(slot)?.id);
+        if !self.may_read(screen, &id)? {
+            return self.unsent(screen, slot).map(|()| None);
+        }
         let seat = self.seat(slot)?;
         let seen = &seat.standing.seen;
         let missed = self.hand_over_to(&seat.id, seen, again.as_slice(), false);
@@ -786,7 +788,9 @@ impl Chat<'_> {
         if let Some(slot) = slot.filter(|_| command) {
             self.hear_commands(screen, slot)?;
         }
-        self.share(id);
+        if !self.may_read(screen, id)? {
+            return Ok(());
+        }
         let seat = slot.and_then(|slot| self.seat(slot).ok());
         let seen = seat.map_or_else(Seen::default, |seat| seat.standing.seen.clone());
         let name = target.name.clone();

@@ -199,6 +199,7 @@ impl Chat<'_> {
             names: names.files.into_iter().collect(),
             asked: asked(&row),
             late: false,
+            note: false,
         };
         let mut row = with(row, "told", Some(&told.line));
         if !told.names.is_empty() {

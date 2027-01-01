@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::call::Call;
-use super::event::Permission;
+use super::event::{Context, Permission};
 use super::told::Happened;
 use super::version::Protocol;
 use crate::acp::{v1, v2};
@@ -54,6 +54,10 @@ pub(crate) trait Session {
 
     /// The parameters that choose `value` for its `option`.
     fn choosing(&self, option: &str, value: &str) -> Value;
+
+    /// Goes on from `context`, what its agent said before it was opened again: an
+    /// update can leave out what has not changed since.
+    fn recalls(&mut self, context: Context);
 
     /// Begins the turn `number`, a message being sent: what is to be kept of
     /// its agent's work, where the answer to the message does not end the

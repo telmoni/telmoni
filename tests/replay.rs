@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use support::{Shared, Step, kept, plant_agent, quoted, watched};
 use telmoni::acp::event::{AgentEvent, Permission, Source, Usage};
 use telmoni::acp::{Incoming, Offered, Process, Protocol};
-use telmoni::chat::{Event, Interactive, Key, Place, run_interactive, run_with_events};
+use telmoni::chat::{Event, Interactive, Key, Place, Row, run_interactive, run_with_events};
 
 const RECORDINGS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/recordings");
 
@@ -293,6 +293,12 @@ impl Held {
     }
 }
 
+/// The text of `rows`, as the screen shows it without its colours.
+fn plain(rows: &[Row]) -> String {
+    let rows: Vec<String> = rows.iter().map(ToString::to_string).collect();
+    rows.join("\n")
+}
+
 /// Holds the conversation at `path` again: what the chat sends is the same.
 fn replay(path: &Path) -> Held {
     show(path, false)
@@ -357,11 +363,7 @@ fn show(path: &Path, interactive: bool) -> Held {
                 let id = request.id.to_string();
                 person.asked.insert(id.clone(), request.clone());
                 if let Some(screen) = &display {
-                    let frame = screen
-                        .frame(240, 80)
-                        .unwrap()
-                        .join("\n")
-                        .replace(&folder, FOLDER);
+                    let frame = plain(&screen.frame(240, 80).unwrap()).replace(&folder, FOLDER);
                     questions.push(frame);
                     person.read.insert(id);
                     person.act();
@@ -403,7 +405,7 @@ fn show(path: &Path, interactive: bool) -> Held {
         }
     });
     let drawn = match display {
-        Some(screen) => screen.frame(240, 80).unwrap().join("\n"),
+        Some(screen) => plain(&screen.frame(240, 80).unwrap()),
         None => String::from_utf8(drawn.into_inner().text).unwrap(),
     };
     let drawn = drawn.replace(&folder, FOLDER);
@@ -505,12 +507,13 @@ fn both_displays_show_the_same_conversation() {
                 let frame = open.next().expect("each approval has its own frame");
                 let (_, body) = frame.split_once("\nApproval ").expect("approval heading");
                 // The question fills the space between its heading and the
-                // last two rows (keys and input). The next line of the chat
-                // may be an indented tool result.
+                // last four rows (the input between its lines, and the keys).
+                // The next line of the chat may be an indented tool result.
                 let mut body = body.lines();
                 body.next();
-                body.next_back();
-                body.next_back();
+                for _ in 0..4 {
+                    body.next_back();
+                }
                 assert_eq!(body.next(), Some(row), "approval in {path:?}");
                 for detail in body {
                     assert_eq!(transcript.next(), Some(detail), "approval in {path:?}");

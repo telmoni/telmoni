@@ -54,7 +54,7 @@ const COMMANDS: &[(&str, Command, &str)] = &[
     (
         "mode",
         Command::Mode,
-        "List the working agent's modes; /mode <number> picks one",
+        "List the working agent's modes; /mode <number> picks one, /mode next the next",
     ),
     (
         "brief",
@@ -153,7 +153,7 @@ Chat commands
 /model              List agents and models
 /model <number>     Pick a model from the list
 /mode               List the working agent's modes
-/mode <number>      Pick a mode from the list
+/mode <number>      Pick a mode from the list; /mode next the one behind the current one
 /brief <name>       Preview what that agent would receive to catch up
 /handoff            Inspect the last handoff and its delivery status
 /retry              Preview an interrupted handoff and choose whether to send it
@@ -182,7 +182,8 @@ Chat commands
 
 Terminal keys
 Ctrl-C              Stop the turn; press again to end the chat
-Ctrl-D              Close input on an empty line; an active turn can finish";
+Ctrl-D              Close input on an empty line; an active turn can finish
+Shift+Tab           On the interactive screen, pick the working agent's next mode";
 
 /// What a line that names an agent or a model asks for.
 #[derive(Debug, Clone, PartialEq, Eq)]

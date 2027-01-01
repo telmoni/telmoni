@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::acp::shared::call::{How, Part, Said, is_whole};
-use crate::acp::shared::event::Permission;
+use crate::acp::shared::event::{Context, Permission};
 use crate::acp::shared::session::{Asked, Goes, Left};
 use crate::acp::shared::told::{Happened, Told};
 use crate::acp::{self, Choice, Offer, Work, text};
@@ -123,6 +123,10 @@ impl acp::Session for Session {
         self.told.lets_go(|_| false);
         self.told.turn = Some(number);
         None
+    }
+
+    fn recalls(&mut self, context: Context) {
+        self.told.recalls(context);
     }
 
     fn rests(&mut self) {

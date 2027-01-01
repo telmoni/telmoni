@@ -12,9 +12,9 @@ use serde_json::{Value, json};
 
 use super::files::{Files, read_path, read_paths};
 use super::handoff::Change;
-use super::notes::{Found, Notes};
+use super::notes::{Found, Note, Notes};
 use super::review::heeds;
-use super::screen::{Screen, lines};
+use super::screen::Screen;
 use super::seats::how_begun;
 use super::sessions::{Began, Sessions};
 use super::thread::Hidden;
@@ -22,6 +22,7 @@ use super::{Chat, changes};
 use crate::acp::text;
 use crate::snapshots::How;
 use crate::text::cut_to;
+use crate::text::printable;
 
 /// What is said of a record whose last line has no end.
 const CUT_SHORT: &str = "(⚠ the last line of this chat's record was cut short as the chat ended: \
@@ -107,6 +108,18 @@ pub(super) struct Told {
     pub(super) asked: Option<usize>,
     /// It is what an agent said once its turn was over.
     pub(super) late: bool,
+    /// It is a word of the developer's, or of this program's, and of no turn.
+    pub(super) note: bool,
+}
+
+/// Where an entry came from, as the chat shows it again.
+struct Origin {
+    /// The id of the agent that it was said to or by, where it was.
+    agent: Option<String>,
+    /// Who signed it, where an agent said it after its turn.
+    late: Option<String>,
+    /// What of its end is this program's own word.
+    own: String,
 }
 
 /// The chat as it happened, for catching agents up and reopening it. ⚠ It
@@ -118,9 +131,19 @@ pub(super) struct Record {
     /// What was said and done. ⚠ Each has its number here, from one: that is
     /// what a person, a note and an agent's copy of the chat name it by.
     pub(super) entries: Vec<Entry>,
+    /// Where each came from, in the order of those.
+    from: Vec<Origin>,
+    /// What each agent that joined last called itself, by its id.
+    pub(super) names: HashMap<String, String>,
+    /// Each name one ever had here, behind its id.
+    pub(super) called: BTreeSet<(String, String)>,
+    /// The number of the colour each was told apart by.
+    pub(super) colours: HashMap<String, usize>,
     /// What stands whoever works here, and what is kept from whom.
     pub(super) notes: Notes,
     pub(super) hidden: Hidden,
+    /// What each agent was let have of the chat, by its id.
+    had: HashMap<String, Had>,
     /// The sessions its agents can open again.
     pub(super) sessions: Sessions,
     /// The agents that review, by their ids: none of them can change a file.
@@ -135,6 +158,67 @@ pub(super) struct Record {
     pub(super) path: Option<PathBuf>,
     /// Why the record stopped being written, until the person is told.
     pub(super) unwritten: Option<String>,
+}
+
+/// What an agent was let have, whatever session it was told that in: the first
+/// `through` messages, none before it was sent any that did not go alone, but
+/// for those it was told `without`; and its `own`.
+#[derive(Default)]
+struct Had {
+    through: Option<usize>,
+    /// What was excluded from it as all else went. ⚠ Nobody has said yes to
+    /// sending that, also where it is included by now.
+    without: BTreeSet<usize>,
+    own: BTreeSet<usize>,
+}
+
+impl Had {
+    fn has(&self, number: usize) -> bool {
+        let told = self.through.is_some_and(|through| number <= through);
+        self.own.contains(&number) || told && !self.without.contains(&number)
+    }
+}
+
+/// How much of the chat goes with the message `index`, an agent being told of
+/// the first `through` before it. Mark even a full hand-over for a line that
+/// might otherwise be mistaken for an older command sent alone.
+pub(super) fn with_through(row: Value, index: usize, through: Option<usize>) -> Value {
+    match through {
+        // By how many it lacks: a line that is lost changes the numbers.
+        Some(through) => {
+            let lacks = index.checked_sub(through).filter(|&n| n > 0 || slash(&row));
+            with(row, "lacks", lacks)
+        }
+        None => with(row, "alone", Some(true)),
+    }
+}
+
+fn slash(row: &Value) -> bool {
+    text(row, "text").is_some_and(|s| s.trim_start().starts_with('/'))
+}
+
+/// What went with the developer's message at `index`. A count that cannot be
+/// read grants nothing. Older commands could go alone without saying so.
+fn read_through(row: &Value, index: usize, handoff: Option<&Value>) -> Option<usize> {
+    if row.get("alone").is_some() {
+        return None;
+    }
+    if let Some(lacks) = row.get("lacks") {
+        return index.checked_sub(usize::try_from(lacks.as_u64()?).ok()?);
+    }
+    if slash(row) {
+        // A path can start with / too. Use the original hand-over for this
+        // attempt, even if the developer later edited its text down to nothing.
+        let sent = handoff?;
+        let edited = sent.get("edited").and_then(Value::as_bool) == Some(true);
+        if sent.get("id")?.as_u64()? != row.get("attempt")?.as_u64()?
+            || text(sent, "recipient")? != text(row, "to")?
+            || (text(sent, "context").is_none() && !edited)
+        {
+            return None;
+        }
+    }
+    Some(index)
 }
 
 impl Record {
@@ -245,12 +329,12 @@ impl Record {
 
     /// Adds `entry`, written as `line`.
     pub(super) fn push(&mut self, entry: Entry, line: Value) {
-        self.add(entry, &line);
+        self.add(entry, &line, None);
         self.write(&line);
     }
 
     /// Adds `entry` to what is known here, with what its `line` keeps.
-    fn add(&mut self, entry: Entry, line: &Value) {
+    fn add(&mut self, entry: Entry, line: &Value, handoff: Option<&Value>) {
         let number = self.entries.len() + 1;
         let by = match &entry {
             Entry::Agent { by, .. } => Some(by.as_str()),
@@ -262,6 +346,21 @@ impl Record {
             }
             _ => None,
         };
+        self.let_have(&entry, line, handoff);
+        let agent = match entry {
+            Entry::Developer { .. } => text(line, "to"),
+            Entry::Agent { .. } => text(line, "by"),
+            Entry::Told(_) => text(line, "late"),
+        };
+        let late = matches!(&entry, Entry::Told(told) if told.late);
+        self.from.push(Origin {
+            agent: agent.map(str::to_owned),
+            late: text(line, "signed").filter(|_| late).map(str::to_owned),
+            own: match entry {
+                Entry::Agent { .. } => told("", stopped(line)),
+                _ => String::new(),
+            },
+        });
         let start = self.notes.all().len();
         self.notes.heed(line, number, by);
         self.notes.link_pins(start, |source| {
@@ -279,23 +378,115 @@ impl Record {
         self.entries.push(entry);
     }
 
+    /// Keeps whom this message is of and what its agent was let have with it.
+    fn let_have(&mut self, entry: &Entry, line: &Value, handoff: Option<&Value>) {
+        let key = match entry {
+            Entry::Developer { .. } => "to",
+            Entry::Agent { .. } => "by",
+            Entry::Told(_) => "late",
+        };
+        let Some(id) = text(line, key) else {
+            return;
+        };
+        let mut had = self.had.remove(id).unwrap_or_default();
+        had.own.insert(self.entries.len() + 1);
+        if matches!(entry, Entry::Developer { .. })
+            && let Some(through) = read_through(line, self.entries.len(), handoff)
+        {
+            let through = through.max(had.through.unwrap_or(0));
+            let without = (1..=through).filter(|one| !had.has(*one) && self.hides(*one, id));
+            had.without = without.collect();
+            had.through = Some(through);
+        }
+        self.had.insert(id.to_owned(), had);
+    }
+
+    /// The messages that wait for a yes before the agent `id` is told them, by
+    /// their numbers: what others were asked and said since it was last caught
+    /// up. ⚠ One that was sent nothing yet was let have nothing. What the chat
+    /// itself tells goes to an agent that works here unasked.
+    pub(super) fn waiting_for(&self, id: &str) -> BTreeSet<usize> {
+        let Some(had) = self.had.get(id).filter(|had| had.through.is_some()) else {
+            let own = self.had.get(id).map(|had| &had.own);
+            let all = 1..=self.entries.len();
+            return all
+                .filter(|number| own.is_none_or(|own| !own.contains(number)))
+                .collect();
+        };
+        let others = self.entries.iter().zip(1..).filter(|(entry, number)| {
+            !matches!(entry, Entry::Told(told) if !told.late) && !had.has(*number)
+        });
+        let mut waits: BTreeSet<usize> = others.map(|(_, number)| number).collect();
+        // ⚠ What is told of a turn names that and its files: it waits with the
+        // turn. An older line says which one only by quoting it.
+        let quotes = |line: &str| {
+            waits
+                .iter()
+                .any(|number| match self.entries.get(number - 1) {
+                    Some(Entry::Developer { text, .. }) => line.contains(&changes::quoted(text)),
+                    _ => false,
+                })
+        };
+        let of_those = self.entries.iter().zip(1..).filter(|(entry, number)| {
+            let Entry::Told(told) = entry else {
+                return false;
+            };
+            !told.late
+                && !had.has(*number)
+                && match told.asked {
+                    Some(asked) => waits.contains(&asked),
+                    // A note can quote anything.
+                    None => !told.note && quotes(&told.line),
+                }
+        });
+        let of_those: Vec<usize> = of_those.map(|(_, number)| number).collect();
+        waits.extend(of_those);
+        waits
+    }
+
+    /// Whose word `note` is, as the agent `id` may know it: the agent's whose it
+    /// was where the developer made it theirs in a message kept from this one.
+    pub(super) fn word_of<'n>(&self, note: &'n Note, id: &str) -> Option<&'n str> {
+        let unknown = note.confirmed.is_some_and(|number| self.hides(number, id));
+        let proposed = note.proposed.as_deref().filter(|_| unknown);
+        note.by.as_deref().or(proposed)
+    }
+
     /// Writes `row`, which is none of the chat's messages, and heeds it.
     pub(super) fn keep(&mut self, row: &Value) {
+        self.heed(row);
+        self.write(row);
+    }
+
+    /// Takes in what `row` says of the chat, a message or not.
+    fn heed(&mut self, row: &Value) {
         self.hidden.heed(row);
         self.sessions.heed(row);
-        self.write(row);
+        if let (Some(id), Some(name)) = (text(row, "agent"), text(row, "name")) {
+            self.names.insert(id.to_owned(), printable(name));
+            self.called.insert((id.to_owned(), printable(name)));
+            let colours = row.get("colours").and_then(Value::as_object);
+            for (id, colour) in colours.into_iter().flatten() {
+                if let Some(colour) = colour.as_u64().and_then(|one| usize::try_from(one).ok()) {
+                    self.colours.entry(id.clone()).or_insert(colour);
+                }
+            }
+        }
     }
 
     /// Takes in the `rows` of a record, as when they were written.
     fn recall(&mut self, rows: &[Value]) {
         let mut said = entries(rows).into_iter();
+        let mut handoff = None;
         for row in rows {
-            self.hidden.heed(row);
-            self.sessions.heed(row);
+            self.heed(row);
+            if let Some(sent) = row.get("handoff") {
+                handoff = Some(sent);
+            }
             if speaks(row)
                 && let Some(entry) = said.next()
             {
-                self.add(entry, row);
+                self.add(entry, row, handoff);
             }
         }
         self.sessions.within(self.entries.len());
@@ -366,14 +557,24 @@ impl Chat<'_> {
         })?;
         for (index, entry) in all.iter().enumerate().skip(from) {
             let more = format!(" […cut; /thread {} shows it whole]", index + 1);
+            let from = &self.record.from[index];
+            let id = from.agent.as_deref().unwrap_or_default();
             match entry {
                 Entry::Developer { to, text } => {
-                    let text = lines(&cut_to(text, 300, &more));
-                    screen.note(&format!("> {text} (to {to})"))?;
+                    screen.asked_before(id, to, &cut_to(text, 300, &more))?;
                 }
                 Entry::Agent { by, text, .. } => {
-                    screen.note(&format!("[{by}]"))?;
-                    screen.told(&lines(&cut_to(text.trim_end(), 1_000, &more)))?;
+                    // ⚠ Its last line can be none of the agent's.
+                    let said = text.strip_suffix(from.own.as_str()).unwrap_or(text);
+                    screen.said_before(id, by, &cut_to(said.trim_end(), 1_000, &more))?;
+                    if !from.own.is_empty() {
+                        screen.note(&from.own)?;
+                    }
+                }
+                Entry::Told(told) if let Some(by) = &from.late => {
+                    let (how, said) = told.line.split_once('\n').unwrap_or_default();
+                    screen.note(&format!("({})", how.trim_end_matches(':')))?;
+                    screen.said_before(id, by, &cut_to(said, 1_000, &more))?;
                 }
                 Entry::Told(told) => {
                     screen.note(&format!("({})", cut_to(&told.line, 1_000, &more)))?;
@@ -416,9 +617,12 @@ fn entries(rows: &[Value]) -> Vec<Entry> {
         .filter(|line| speaks(line))
         .filter_map(|line| {
             if let Some(told) = text(line, "told") {
+                let names = read_paths(line.get("names"));
                 return Some(Entry::Told(Told {
                     line: told.to_owned(),
-                    names: read_paths(line.get("names")),
+                    // ⚠ What is told of files has the one only with the other.
+                    note: names.is_empty() && text(line, "unnamed").is_some(),
+                    names,
                     unnamed: text(line, "unnamed").unwrap_or(told).to_owned(),
                     asked: asked(line),
                     late: line.get("late").is_some(),
@@ -608,6 +812,88 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an agent was let have is read from the messages that were sent to
+    /// it. ⚠ A word of that which cannot be read lets it have nothing more.
+    #[test]
+    fn what_waits_for_a_yes_is_read_from_the_record() {
+        let waits = |last: Value, id: &str| {
+            let mut sent = json!({ "by": "developer", "to": "b", "text": "hi" });
+            for (key, value) in last.as_object().unwrap() {
+                sent[key] = value.clone();
+            }
+            let rows = [
+                json!({ "by": "developer", "to": "a", "text": "one" }),
+                json!({ "by": "a", "text": "two" }),
+                json!({ "told": "a note" }),
+                json!({ "told": "late words", "late": "a" }),
+                sent,
+                json!({ "by": "b", "text": "six" }),
+                json!({ "told": "b note" }),
+            ];
+            let mut record = Record::default();
+            record.recall(&rows);
+            record.waiting_for(id).into_iter().collect::<Vec<_>>()
+        };
+        assert!(waits(json!({}), "b").is_empty());
+        // Its own, late words too, and what the chat tells wait for nobody.
+        assert_eq!(waits(json!({}), "a"), [5, 6]);
+        assert_eq!(waits(json!({}), "c"), [1, 2, 3, 4, 5, 6, 7]);
+        // What was said as it was asked about was not in that.
+        assert_eq!(waits(json!({ "lacks": 1 }), "b"), [4]);
+        for nothing in [
+            json!({ "alone": true }),
+            json!({ "lacks": "1" }),
+            json!({ "lacks": 9 }),
+            json!({ "lacks": null }),
+        ] {
+            assert_eq!(waits(nothing, "b"), [1, 2, 3, 4, 7]);
+        }
+        // A note that quotes what waits is the developer's own all the same. A
+        // line about files that does, in an older record, waits with the turn,
+        // whether or not it names any.
+        let mut record = Record::default();
+        record.recall(&[
+            json!({ "by": "developer", "to": "a", "text": "one" }),
+            json!({ "by": "developer", "to": "b", "text": "ok" }),
+            json!({ "told": "a note of \"ok\"", "unnamed": "a note of \"ok\"" }),
+            json!({ "told": "undid \"ok\": f", "names": ["f"], "unnamed": "undid \"ok\"" }),
+            json!({ "told": "B's turn (\"ok\") never finished: 1 file" }),
+        ]);
+        assert_eq!(record.waiting_for("a"), [2, 4, 5].into());
+        let excluded = json!({ "hide": [2], "for": ["b"] });
+        let mut record = Record::default();
+        record.recall(&[
+            json!({ "by": "developer", "to": "a", "text": "one" }),
+            json!({ "by": "a", "text": "two" }),
+            excluded,
+            json!({ "by": "developer", "to": "b", "text": "three" }),
+            json!({ "show": [2], "for": ["b"] }),
+        ]);
+        assert_eq!(record.waiting_for("b"), [2].into());
+    }
+
+    #[test]
+    fn an_older_slash_message_shares_only_what_its_own_hand_over_carried() {
+        let path = json!({"by":"developer", "to":"b", "text":" /some/file", "attempt":2});
+        let sent = json!({"id":2, "recipient":"b", "context":"previous work"});
+        assert_eq!(read_through(&path, 4, Some(&sent)), Some(4));
+        assert_eq!(read_through(&path, 4, None), None);
+        for other in [
+            json!({"id":1, "recipient":"b", "context":"previous work"}),
+            json!({"id":2, "recipient":"c", "context":"previous work"}),
+            json!({"id":2, "recipient":"b", "context":null}),
+        ] {
+            assert_eq!(read_through(&path, 4, Some(&other)), None);
+        }
+        let edited = json!({"id":2, "recipient":"b", "context":null, "edited":true});
+        assert_eq!(read_through(&path, 4, Some(&edited)), Some(4));
+        for through in [None, Some(2), Some(4)] {
+            let row = with_through(path.clone(), 4, through);
+            assert_eq!(read_through(&row, 4, None), through);
+            assert_eq!(read_through(&row, 4, Some(&sent)), through);
+        }
+    }
 
     #[test]
     fn only_structured_changes_with_a_path_inside_the_chat_are_reopened() {

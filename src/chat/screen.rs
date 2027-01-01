@@ -13,6 +13,7 @@ use super::beside::still_has;
 use super::call::{on_one_line, under, whole};
 use super::danger;
 use super::diff::{diff, undrawn};
+use super::look::Tone;
 use super::message::{Messages, News};
 use super::names::Name;
 use super::questions::{Line, Meant, TOO_SOON, answers};
@@ -24,24 +25,13 @@ use crate::acp::event::{
 use crate::acp::{AUTH_REQUIRED, Goes, RpcError, TO_SIGN_IN};
 use crate::text::{QUOTED, exact, folded, printable, unseen};
 
-/// How a line is drawn where the terminal takes colour.
-#[derive(Clone, Copy)]
-enum Tone {
-    /// As this program's own word. ⚠ What an agent says is never drawn so,
-    /// whatever it looks like.
-    Own,
-    Plain,
-    /// As what cannot be used.
-    Dim,
-}
-
 impl Terminal<'_> {
     /// `text`, a line or several, in rows that this terminal breaks nowhere.
     fn fitted(&self, text: &str, tone: Tone) -> String {
         let (on, off) = match tone {
             _ if !self.colour => ("", ""),
-            Tone::Own => ("\u{1b}[1m", "\u{1b}[22m"),
-            Tone::Plain => ("", ""),
+            Tone::Own | Tone::Warns => ("\u{1b}[1m", "\u{1b}[22m"),
+            Tone::Plain | Tone::Change => ("", ""),
             Tone::Dim => ("\u{1b}[2m", "\u{1b}[22m"),
         };
         let columns = (self.columns)();
@@ -134,12 +124,13 @@ impl<'a, 'b> Screen<'a, 'b> {
 
     /// Draws `text` of the chat, once no question stands.
     fn draw(&mut self, text: &str) -> Result<()> {
-        if let Some(waiting) = &mut self.waiting {
-            waiting.push_str(text);
+        // Its question has a place of its own, which nothing can push it from.
+        if let Some(live) = self.live {
+            live.note(&[(text.to_owned(), Tone::Own)]);
             return Ok(());
         }
-        if let Some(live) = self.live {
-            live.note(text);
+        if let Some(waiting) = &mut self.waiting {
+            waiting.push_str(text);
             return Ok(());
         }
         if self.unread {
@@ -219,9 +210,23 @@ impl<'a, 'b> Screen<'a, 'b> {
         self.terminal.is_some()
     }
 
+    /// What a line waited for begins with, for a person at a terminal: `answers`
+    /// where a question stands, the kinds it takes.
+    pub(super) fn prompt(&mut self, answers: Option<&'static str>) -> Result<()> {
+        match (self.live, answers) {
+            (Some(live), answers) => {
+                live.takes(answers.unwrap_or_default());
+                Ok(())
+            }
+            (None, None) => self.hint("> "),
+            (None, Some(answers)) => self.hint(&format!("{answers}? ")),
+        }
+    }
+
     /// `text` for a person at a terminal, and for nobody else.
     pub(super) fn hint(&mut self, text: &str) -> Result<()> {
-        if self.live.is_some() && text == "> " {
+        if let Some(live) = self.live {
+            live.note(&[(text.to_owned(), Tone::Own)]);
             return Ok(());
         }
         if let Some(at) = &self.terminal {
@@ -235,10 +240,6 @@ impl<'a, 'b> Screen<'a, 'b> {
     }
 
     fn write_beside(&mut self, text: &str) -> Result<()> {
-        if let Some(live) = self.live {
-            live.note(text);
-            return Ok(());
-        }
         if self.unseen {
             return Ok(());
         }
@@ -265,6 +266,10 @@ impl<'a, 'b> Screen<'a, 'b> {
     }
 
     fn beside(&mut self, lines: &[(String, Tone)]) -> Result<()> {
+        if let Some(live) = self.live {
+            live.note(lines);
+            return Ok(());
+        }
         if self.waiting.is_none() {
             self.end_line()?;
         }
@@ -374,8 +379,58 @@ impl<'a, 'b> Screen<'a, 'b> {
         self.told(&line)
     }
 
-    /// Something an agent said before, on lines of its own.
-    pub(super) fn told(&mut self, text: &str) -> Result<()> {
+    /// A line that picks a mode is done with.
+    pub(super) fn took_mode(&self) {
+        if let Some(live) = self.live {
+            live.took_mode();
+        }
+    }
+
+    /// The agent `id` is here, `called` so.
+    pub(super) fn joins(&mut self, id: &str, called: &str) -> Result<()> {
+        if let Some(live) = self.live {
+            live.joins(id, called);
+            return Ok(());
+        }
+        self.note(called)
+    }
+
+    /// Asks `question` while a turn goes on, which takes one of `answers`, or with
+    /// none has it over.
+    pub(super) fn asks_meanwhile(&mut self, question: Option<(&str, &'static str)>) -> Result<()> {
+        match (self.live, question) {
+            (Some(live), question) => {
+                live.confirm(question.map(|(question, _)| question));
+                live.takes(question.map_or("", |(_, answers)| answers));
+                Ok(())
+            }
+            (None, Some((question, _))) => self.aside(question),
+            (None, None) => Ok(()),
+        }
+    }
+
+    /// A message of before the chat was reopened, to the agent `id`, called `to`.
+    pub(super) fn asked_before(&mut self, id: &str, to: &str, text: &str) -> Result<()> {
+        if let Some(live) = self.live {
+            live.asked_before(id, text);
+            return Ok(());
+        }
+        self.note(&format!("> {} (to {to})", lines(text)))
+    }
+
+    /// What the agent `id`, which signed as `by`, said before the chat was
+    /// reopened.
+    pub(super) fn said_before(&mut self, id: &str, by: &str, text: &str) -> Result<()> {
+        if let Some(live) = self.live {
+            live.said_before(id, by, text);
+            return Ok(());
+        }
+        self.note(&format!("[{by}]"))?;
+        self.told(&lines(text))
+    }
+
+    /// Something said, on lines of its own.
+    fn told(&mut self, text: &str) -> Result<()> {
         self.end_line()?;
         self.above.clear();
         self.draw(&format!("{text}\n"))
@@ -611,17 +666,22 @@ impl<'a, 'b> Screen<'a, 'b> {
                 format!("asked by {named}an agent {by} started"),
             );
         }
+        let changed: HashSet<String> = request.call.changes().flat_map(whole).collect();
         let mut question = Vec::new();
         for line in asked {
+            let tone = match changed.contains(&line) {
+                true => Tone::Change,
+                false => Tone::Plain,
+            };
             question.push(if question.is_empty() {
                 (format!("? {line}"), Tone::Own)
             } else {
-                (format!("  {line}"), Tone::Plain)
+                (format!("  {line}"), tone)
             });
         }
         for path in &request.replaces {
             let line = format!("  ({path} is there already: this replaces all it holds)");
-            question.push((line, Tone::Own));
+            question.push((line, Tone::Warns));
         }
         // ⚠ Each on a line of its own: a name can hold what reads as another.
         for (number, option) in (1..).zip(&request.options) {
@@ -629,7 +689,7 @@ impl<'a, 'b> Screen<'a, 'b> {
             question.push((line, Tone::Own));
         }
         if let Some(line) = request.warns(by) {
-            question.push((format!("  {line}"), Tone::Own));
+            question.push((format!("  {line}"), Tone::Warns));
         }
         question
     }
@@ -749,35 +809,31 @@ impl<'a, 'b> Screen<'a, 'b> {
 
 /// In a live view every question stands alone, even if the diff was just
 /// shown in the transcript.
-pub(super) fn question(request: &Permission, by: &str) -> String {
+pub(super) fn question(request: &Permission, by: &str) -> Vec<(String, Tone)> {
     Screen::question(request, by, false)
-        .into_iter()
-        .map(|(line, _)| line)
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 /// A complete tool row, using the same command, file and output formatting
 /// as the incremental line renderer. A read tool's result stays private.
-pub(super) fn tool_row(call: &Call, by: &str, cwd: &Path) -> String {
+pub(super) fn tool_row(call: &Call, by: &str, cwd: &Path) -> Vec<(String, Tone)> {
     let mut tool = Tool::default();
     let done = call.is_done();
     let heading = tool.heading(call, done, true);
+    let heading = heading.as_deref().unwrap_or("· tool");
     let state = if call.output().running {
         "running"
     } else {
         call.status.name()
     };
-    let mut rows = vec![format!(
-        "{}  ({state})",
-        heading.as_deref().unwrap_or("· tool")
-    )];
-    rows.extend(tool.undrawn(call.tells()).0);
+    let mut rows = vec![(format!("{heading}  ({state})"), Tone::Own)];
+    let changes = tool.undrawn(call.tells()).0.into_iter();
+    rows.extend(changes.map(|line| (line, Tone::Change)));
     if done && !call.is_given_up() {
-        rows.extend(output_lines(call));
-        rows.extend(warning(call, by, cwd));
+        let output = output_lines(call).into_iter();
+        rows.extend(output.map(|line| (line, Tone::Plain)));
+        rows.extend(warning(call, by, cwd).map(|line| (line, Tone::Warns)));
     }
-    rows.join("\n")
+    rows
 }
 
 /// A command's output and the reason for a failure are public. What
