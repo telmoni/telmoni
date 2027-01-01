@@ -42,6 +42,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
+use notes::{ends as close_chat, in_turn};
 use serde_json::json;
 use std::time::{Duration, Instant};
 use support::{
@@ -170,12 +171,29 @@ fn chat_with_others(
     (held, drawn, hints)
 }
 
-/// The agents beside the first that a chat may start: each an id, a name,
-/// and the steps its stand-in plays; and whether the chat is recorded.
+/// An agent's id, name and the steps its stand-in plays.
+type Script = (&'static str, &'static str, Vec<Step>);
+
+/// The other agents a chat can start or discover and whether it is recorded.
 struct Among<'a> {
-    seconds: Vec<(&'static str, &'static str, Vec<Step>)>,
+    seconds: Vec<Script>,
     others: &'a (dyn Fn() -> Vec<Other> + Sync),
     recorded: bool,
+}
+
+impl Among<'static> {
+    fn new(seconds: Vec<Script>) -> Self {
+        Self {
+            seconds,
+            others: &Vec::new,
+            recorded: false,
+        }
+    }
+
+    fn recorded(mut self) -> Self {
+        self.recorded = true;
+        self
+    }
 }
 
 /// [`chat_with_others`] with more agents to start, returning the record too.
@@ -211,6 +229,19 @@ fn chat_telling(
     chat_reporting(steps, among, typed, cues, beside, terminal, report)
 }
 
+/// Route the scripted agent's messages to its slot in the chat.
+fn start_agent(
+    script: &Path,
+    cwd: &Path,
+    slot: usize,
+    sender: &Sender<Event>,
+) -> anyhow::Result<Process> {
+    let sender = sender.clone();
+    Process::start(Command::new(script), cwd, None, move |message| {
+        let _ = sender.send(Event::Agent(slot, message));
+    })
+}
+
 /// The events of the same chat that draws the lines and writes the record.
 fn chat_reporting(
     steps: Vec<Step>,
@@ -228,16 +259,7 @@ fn chat_reporting(
         plant_agent(&dir.join(id), steps);
     }
     let (sender, events) = channel();
-    let from_agent = sender.clone();
-    let agent = Process::start(
-        Command::new(&script),
-        &dir,
-        None,
-        move |message: Incoming| {
-            let _ = from_agent.send(Event::Agent(0, message));
-        },
-    )
-    .unwrap();
+    let agent = start_agent(&script, &dir, 0, &sender).unwrap();
     let at_terminal = beside.is_some();
     for event in typed {
         sender.send(at_once(event, at_terminal)).unwrap();
@@ -253,15 +275,7 @@ fn chat_reporting(
         if !among.seconds.iter().any(|(known, _, _)| *known == id) {
             anyhow::bail!("no such agent here");
         }
-        let starter = starter.clone();
-        Process::start(
-            Command::new(dir.join(id)),
-            &dir,
-            None,
-            move |message: Incoming| {
-                let _ = starter.send(Event::Agent(slot, message));
-            },
-        )
+        start_agent(&dir.join(id), &dir, slot, &starter)
     };
     let seconds = among.seconds.iter();
     let mut agents: Vec<(String, String)> = seconds
@@ -358,6 +372,26 @@ fn prompt(text: &str) -> Step {
         r#""type":"text""#,
         &format!(r#""text":"{text}""#),
     ])
+}
+
+/// The stand-in accepts one prompt and finishes normally after these steps.
+fn one_turn(message: &str, steps: impl IntoIterator<Item = Step>) -> Vec<Step> {
+    let mut agent = opening();
+    agent.push(prompt(message));
+    agent.extend(steps);
+    agent.extend([done(3, "end_turn"), Step::UntilInputCloses]);
+    agent
+}
+
+fn on_go(steps: impl IntoIterator<Item = Step>) -> Vec<Step> {
+    one_turn("go", steps)
+}
+
+/// Open a session without expecting a prompt.
+fn idle(name: &str) -> Vec<Step> {
+    let mut steps = opening_as(name, serde_json::Value::Null);
+    steps.push(Step::UntilInputCloses);
+    steps
 }
 
 /// The answer to the permission request `id`: `outcome`, and the option
@@ -558,9 +592,7 @@ fn a_change_said_again_as_it_was_made_is_drawn_once() {
 // is drawn once it begins.
 #[test]
 fn a_call_sent_before_its_input_is_drawn_by_what_it_does() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         update(
             "tool_call",
             json!({ "toolCallId": "t1", "kind": "edit", "title": "Preparing file…",
@@ -592,8 +624,6 @@ fn a_call_sent_before_its_input_is_drawn_by_what_it_does() {
             json!({ "toolCallId": "t2", "status": "in_progress" }),
         ),
         chunk("Done."),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -607,14 +637,10 @@ fn a_call_sent_before_its_input_is_drawn_by_what_it_does() {
 // answer that picks none, and answered with the option chosen.
 #[test]
 fn a_permission_request_waits_for_an_answer() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         permission("p1", "Write notes.txt"),
         answered("p1", "selected", Some("always")),
         chunk("written"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(
         steps,
@@ -691,17 +717,12 @@ fn a_second_interrupt_ends_a_chat_whose_agent_will_not_stop() {
 #[test]
 fn input_that_has_ended_refuses_permission_and_the_turn_finishes() {
     let turn = || {
-        let mut steps = opening();
-        steps.extend([
-            prompt("go"),
+        on_go([
             chunk("one"),
             permission("p1", "Delete it"),
             answered("p1", "cancelled", None),
             chunk(" two"),
-            done(3, "end_turn"),
-            Step::UntilInputCloses,
-        ]);
-        steps
+        ])
     };
     let (held, drawn) = chat(turn(), vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -961,11 +982,7 @@ fn an_agent_moved_to_that_lost_its_session_can_be_named_again() {
         done(6, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
     let lines = [
         "/other look",
         "yes",
@@ -1126,13 +1143,8 @@ fn no_session_is_opened_under_a_question() {
     ]);
     first.extend(another(5, "s2", offering("alpha", &models)));
     first.push(Step::UntilInputCloses);
-    let mut second = opening_as("Other", serde_json::Value::Null);
-    second.push(Step::UntilInputCloses);
-    let among = Among {
-        seconds: vec![("other", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let second = idle("Other");
+    let among = Among::new(vec![("other", "Other", second)]);
     let lost = telmoni::acp::RpcError {
         code: Some(-32002),
         message: "Resource not found".to_owned(),
@@ -1332,11 +1344,7 @@ fn a_chat_negotiates_each_connection_independently() {
         ),
         Step::UntilInputCloses,
     ];
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
     let (held, drawn, _, record) = chat_among(
         first,
         among,
@@ -1386,8 +1394,7 @@ fn a_chat_negotiates_each_connection_independently() {
 
 #[test]
 fn a_v2_handoff_accepted_before_disconnect_is_never_offered_for_retry() {
-    let mut first = opening();
-    first.push(Step::UntilInputCloses);
+    let first = idle("Fake");
     let second = vec![
         offer_v2(),
         Step::Send(json!({"jsonrpc":"2.0","id":1,"result":{
@@ -1399,11 +1406,7 @@ fn a_v2_handoff_accepted_before_disconnect_is_never_offered_for_retry() {
         Step::Send(json!({"jsonrpc":"2.0","id":3,"result":{"messageId":"u1"}})),
         Step::Exit(3),
     ];
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
     let (held, drawn, _, record) = chat_among(
         first,
         among,
@@ -1736,11 +1739,7 @@ fn answers(
     steps: Vec<Step>,
     cues: Vec<(&'static str, Vec<Event>)>,
 ) -> (Vec<(String, String)>, String) {
-    let among = Among {
-        seconds: Vec::new(),
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(Vec::new()).recorded();
     let (held, drawn, _, record) =
         chat_among(steps, among, vec![], cues, None, (Duration::ZERO, false));
     held.unwrap();
@@ -2002,13 +2001,7 @@ fn a_v2_failure_is_told_and_goes_back_without_a_retry() {
         ),
         (json!(null), "it did not say why"),
     ] {
-        let mut first = opening();
-        first.extend([
-            prompt("go on"),
-            chunk("fine"),
-            done(3, "end_turn"),
-            Step::UntilInputCloses,
-        ]);
+        let first = one_turn("go on", [chunk("fine")]);
         let mut second = opening_v2("Other");
         second.extend([
             prompt("review"),
@@ -2021,11 +2014,7 @@ fn a_v2_failure_is_told_and_goes_back_without_a_retry() {
             ),
             Step::UntilInputCloses,
         ]);
-        let among = Among {
-            seconds: vec![("other-acp", "Other", second)],
-            others: &Vec::new,
-            recorded: true,
-        };
+        let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
         let typed = ["/other review", "/retry", "/fake go on", "yes"].map(line);
         let (held, drawn, _, record) = chat_among(
             first,
@@ -2207,8 +2196,7 @@ fn a_v2_message_is_not_taken_for_a_thought_with_its_id() {
 // person sends that again, whatever the agent had said by then.
 #[test]
 fn a_v2_handoff_cut_off_before_its_answer_goes_again_only_on_a_yes() {
-    let mut first = opening();
-    first.push(Step::UntilInputCloses);
+    let first = idle("Fake");
     let mut second = opening_v2("Other");
     second.extend([
         prompt("review"),
@@ -2216,11 +2204,7 @@ fn a_v2_handoff_cut_off_before_its_answer_goes_again_only_on_a_yes() {
         says("a1", "looking"),
         Step::Exit(3),
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
     let (held, drawn, _, record) = chat_among(
         first,
         among,
@@ -2292,11 +2276,7 @@ fn chat_events(
     cues: Vec<(&'static str, Vec<Event>)>,
     report: &mut dyn FnMut(&Source, &AgentEvent),
 ) -> (String, String) {
-    let among = Among {
-        seconds: Vec::new(),
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(Vec::new()).recorded();
     let (held, drawn, _, record) = chat_reporting(
         steps,
         among,
@@ -2327,11 +2307,7 @@ fn words(blocks: &[Block]) -> String {
 #[test]
 fn both_versions_report_the_same_chat_events_in_order() {
     for v2 in [false, true] {
-        let mut steps = if v2 { opening_v2("Fake") } else { opening() };
-        steps.push(prompt("go"));
-        if v2 {
-            steps.extend([taken(3, "u1"), state("running", None)]);
-        }
+        let mut steps = begun(v2);
         let entries = json!([{"content":"private checklist","priority":"high","status":"pending"}]);
         let diff = if v2 {
             json!({"type":"diff","changes":[{"path":"/work/a","operation":"modify"}],
@@ -2637,11 +2613,7 @@ fn a_late_usage_event_precedes_the_end_and_replaces_the_legacy_total() {
 #[test]
 fn a_change_said_only_with_the_question_is_reported_when_the_call_is_done() {
     for v2 in [false, true] {
-        let mut steps = if v2 { opening_v2("Fake") } else { opening() };
-        steps.push(prompt("go"));
-        if v2 {
-            steps.extend([taken(3, "u1"), state("running", None)]);
-        }
+        let mut steps = begun(v2);
         let diff = |path: &str| {
             if v2 {
                 json!({"type":"diff","changes":[{"path":path,"operation":"add"}],
@@ -2698,11 +2670,7 @@ fn a_change_said_only_with_the_question_is_reported_when_the_call_is_done() {
             asking("p4", "t4", "/work/d"),
             answered("p4", "selected", Some("allow")),
             told("t4", json!({"status":"completed"})),
-            if v2 {
-                state("idle", Some("end_turn"))
-            } else {
-                done(3, "end_turn")
-            },
+            over(v2, 3, "end_turn"),
             Step::UntilInputCloses,
         ]);
         let mut seen = Vec::new();
@@ -2782,17 +2750,13 @@ fn a_hand_over_tells_no_thought_and_no_plan() {
             json!({"content":{"type":"text","text":text}}),
         )
     };
-    let mut first = opening();
-    first.extend([
-        prompt("go"),
+    let first = on_go([
         thought("private thought"),
         update(
             "plan",
             json!({"entries":[{"content":"private plan","priority":"high","status":"pending"}]}),
         ),
         chunk("I answer."),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let mut second = opening_as("Other", serde_json::Value::Null);
     second.extend([
@@ -2805,11 +2769,7 @@ fn a_hand_over_tells_no_thought_and_no_plan() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other", "Other", second)]).recorded();
     let mut seen = Vec::new();
     let (held, drawn, _, record) = chat_reporting(
         first,
@@ -2864,21 +2824,13 @@ fn a_hand_over_tells_no_thought_and_no_plan() {
 fn each_way_a_turn_ends_is_reported_once_by_both_versions() {
     for v2 in [false, true] {
         let turn = |last: Vec<Step>| {
-            let mut steps = if v2 { opening_v2("Fake") } else { opening() };
-            steps.push(prompt("go"));
-            if v2 {
-                steps.extend([taken(3, "u1"), state("running", None)]);
-            }
+            let mut steps = begun(v2);
             steps.push(says("a", "working"));
             steps.extend(last);
             steps
         };
         let ends = |steps: Vec<Step>, cues: Vec<(&'static str, Vec<Event>)>| {
-            let among = Among {
-                seconds: Vec::new(),
-                others: &Vec::new,
-                recorded: false,
-            };
+            let among = Among::new(Vec::new());
             let mut ends = Vec::new();
             let report = &mut |_: &Source, event: &AgentEvent, _: &Sender<Event>| {
                 if let AgentEvent::TurnEnded(how) = event {
@@ -2895,11 +2847,7 @@ fn each_way_a_turn_ends_is_reported_once_by_both_versions() {
         let ended = |how: &str, held: bool| (vec![how.to_owned()], held);
         let stopped = turn(vec![
             expect(r#""method":"session/cancel""#),
-            if v2 {
-                state("idle", Some("cancelled"))
-            } else {
-                done(3, "cancelled")
-            },
+            over(v2, 3, "cancelled"),
             Step::UntilInputCloses,
         ]);
         let cues = vec![
@@ -2936,11 +2884,8 @@ fn a_v2_state_taken_back_is_reported_as_pending() {
         fields["toolCallId"] = json!("t1");
         update("tool_call_update", fields)
     };
-    let mut steps = opening_v2("Fake");
+    let mut steps = begun(true);
     steps.extend([
-        prompt("go"),
-        taken(3, "u1"),
-        state("running", None),
         told(json!({"title":"Wait","status":"in_progress"})),
         told(json!({"status":null})),
         told(json!({"title":"Wait longer"})),
@@ -2998,15 +2943,11 @@ impl Held {
 /// the others it may start.
 fn telling_among(
     steps: Vec<Step>,
-    seconds: Vec<(&'static str, &'static str, Vec<Step>)>,
+    seconds: Vec<Script>,
     typed: Vec<Event>,
     cues: Vec<(&'static str, Vec<Event>)>,
 ) -> Held {
-    let among = Among {
-        seconds,
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(seconds).recorded();
     let mut events = Vec::new();
     let (held, drawn, _, record) = chat_reporting(
         steps,
@@ -3678,11 +3619,7 @@ fn a_chat_can_be_followed_by_its_events_alone() {
             }
             follower
         });
-        let among = Among {
-            seconds: Vec::new(),
-            others: &Vec::new,
-            recorded: true,
-        };
+        let among = Among::new(Vec::new()).recorded();
         let (held, drawn, _, record) = chat_reporting(
             steps,
             among,
@@ -5325,7 +5262,7 @@ fn what_is_told_of_a_call_after_a_stop_takes_nothing_back() {
                 then("2) Reject\n", || vec![Event::Interrupt]),
                 typing("> ", "/undo"),
                 typing("yes or no? ", "yes"),
-                then("> ", || vec![Event::InputClosed]),
+                close_chat(),
             ],
         );
         held.unwrap();
@@ -5932,11 +5869,8 @@ fn a_v2_question_shows_all_it_would_do() {
 // for; the turn goes on.
 #[test]
 fn a_question_its_agent_takes_back_is_over() {
-    let mut steps = opening_v2("Fake");
+    let mut steps = begun(true);
     steps.extend([
-        prompt("go"),
-        taken(3, "u1"),
-        state("running", None),
         asks_v2(json!({"title":"Run it?","subject":{"type":"command","command":"make","cwd":"/"}})),
         Step::Send(json!({"jsonrpc":"2.0","method":"$/cancel_request",
             "params":{"requestId":"other"}})),
@@ -6033,11 +5967,8 @@ fn a_v2_command_is_drawn_with_what_its_terminal_printed() {
                 "content":{"type":"text","text":text}}}),
         )
     };
-    let mut steps = opening_v2("Fake");
+    let mut steps = begun(true);
     steps.extend([
-        prompt("go"),
-        taken(3, "u1"),
-        state("running", None),
         terminal("t1", json!({})),
         call(
             "c1",
@@ -6638,8 +6569,7 @@ fn what_an_agent_said_before_a_message_went_is_no_part_of_its_answer() {
             hears.recv_timeout(Duration::from_secs(10)).unwrap();
             Vec::new()
         });
-        let ends = then("> ", || vec![Event::InputClosed]);
-        (Vec::new(), vec![typing("> ", "one"), behind, ends])
+        (Vec::new(), vec![typing("> ", "one"), behind, close_chat()])
     };
     let heard = move |message: &Incoming| {
         if matches!(message, Incoming::Notification { params, .. }
@@ -6740,14 +6670,7 @@ fn an_agent_that_closes_its_output_ends_the_chat() {
 // A line from the agent that is not text is skipped, and the chat goes on.
 #[test]
 fn a_line_that_is_not_text_is_skipped() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell(r"printf '\377\376\n'"),
-        chunk("fine"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([shell(r"printf '\377\376\n'"), chunk("fine")]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
     assert_eq!(drawn, "Fake 1.0\nfine\n");
@@ -6813,9 +6736,7 @@ fn a_permission_request_names_its_command_and_is_never_left_unanswered() {
 #[test]
 fn a_command_of_several_lines_is_shown_line_by_line() {
     let command = "echo hi #\nrm -rf build\n";
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         update(
             "tool_call",
             json!({ "toolCallId": "t1", "kind": "execute", "title": command,
@@ -6834,8 +6755,6 @@ fn a_command_of_several_lines_is_shown_line_by_line() {
         ),
         permission("p2", "Fetch a page\nand its links"),
         answered("p2", "selected", Some("reject")),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(
         steps,
@@ -7047,14 +6966,7 @@ fn a_permission_request_shows_all_it_would_do() {
     ];
     for (mut call, asked) in cases {
         call["toolCallId"] = json!("t1");
-        let mut steps = opening();
-        steps.extend([
-            prompt("go"),
-            asks("p1", call),
-            answered("p1", "selected", Some("no")),
-            done(3, "end_turn"),
-            Step::UntilInputCloses,
-        ]);
+        let steps = on_go([asks("p1", call), answered("p1", "selected", Some("no"))]);
         let answer = vec![line("n"), Event::InputClosed];
         let (held, drawn) = chat(steps, vec![line("go")], vec![("2) Reject\n", answer)]);
         held.unwrap();
@@ -7120,15 +7032,14 @@ fn after_a_late_update(
     other: Vec<Step>,
     answer: Option<Then<'_>>,
 ) -> (String, String) {
-    let mut first = opening();
-    first.extend([prompt("plan"), done(3, "end_turn"), Step::UntilInputCloses]);
+    let first = one_turn("plan", []);
     let mut thens = vec![
         typing("> ", "plan"),
         then("> ", || vec![said(0, late()), line("/other review")]),
         typing("no sends nothing, and Fake stays\n", "yes"),
     ];
     thens.extend(answer);
-    thens.push(then("> ", || vec![Event::InputClosed]));
+    thens.push(close_chat());
     let (held, drawn, hints, _) = chat_in_among(
         &Checkout::plain(),
         first,
@@ -7196,9 +7107,7 @@ fn a_call_is_drawn_by_what_was_said_of_it_in_its_question() {
     let change =
         json!([{ "type": "diff", "path": "/work/a.txt", "oldText": null, "newText": "one\n" }]);
     let writes = |id: &str| json!({ "toolCallId": id, "title": "Write a.txt", "kind": "edit", "content": change });
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         asks("p1", writes("t1")),
         answered("p1", "selected", Some("once")),
         update(
@@ -7225,8 +7134,6 @@ fn a_call_is_drawn_by_what_was_said_of_it_in_its_question() {
             "tool_call_update",
             json!({ "toolCallId": "t4", "status": "completed" }),
         ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(
         steps,
@@ -7282,9 +7189,7 @@ fn what_a_command_printed_is_drawn_however_it_is_said() {
             .extend(more.as_object().unwrap().clone());
         update("tool_call_update", call)
     };
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         ran("one", json!({ "content": said("by content\n") })),
         ran(
             "two",
@@ -7328,8 +7233,6 @@ fn what_a_command_printed_is_drawn_however_it_is_said() {
             "ten",
             json!({ "content": said("```\na\n```\nand\n```\nb\n```") }),
         ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -7358,9 +7261,7 @@ fn what_a_call_read_is_not_drawn_but_why_it_failed_is() {
         call_.extend(more.as_object().unwrap().clone());
         update("tool_call", call)
     };
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         call(
             "one",
             "read",
@@ -7388,7 +7289,12 @@ fn what_a_call_read_is_not_drawn_but_why_it_failed_is() {
             json!({ "content": said("```\nThere is no such file.\n```"),
                 "rawOutput": "<error>There is no such file.</error>" }),
         ),
-        call("five", "fetch", "failed", json!({ "rawOutput": "No answer." })),
+        call(
+            "five",
+            "fetch",
+            "failed",
+            json!({ "rawOutput": "No answer." }),
+        ),
         // One of no kind, or of any other, runs a command where it names one;
         // what a tool that edits calls a command is none.
         call(
@@ -7409,9 +7315,12 @@ fn what_a_call_read_is_not_drawn_but_why_it_failed_is() {
             "completed",
             json!({ "rawInput": { "command": "view", "path": "a.txt" }, "content": said("b\n") }),
         ),
-        call("nine", "other", "completed", json!({ "content": said("ok\n") })),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
+        call(
+            "nine",
+            "other",
+            "completed",
+            json!({ "content": said("ok\n") }),
+        ),
     ]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -7428,9 +7337,7 @@ fn what_a_call_read_is_not_drawn_but_why_it_failed_is() {
 // yet to be named is waited for, whatever stands in for it.
 #[test]
 fn a_tool_that_runs_no_command_is_named_as_it_begins() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         update(
             "tool_call",
             json!({ "toolCallId": "t1", "kind": "execute", "title": "db: query",
@@ -7458,9 +7365,10 @@ fn a_tool_that_runs_no_command_is_named_as_it_begins() {
             json!({ "toolCallId": "t2", "title": "ls",
                 "rawInput": { "description": "List it", "command": "ls" } }),
         ),
-        update("tool_call_update", json!({ "toolCallId": "t2", "status": "completed" })),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
+        update(
+            "tool_call_update",
+            json!({ "toolCallId": "t2", "status": "completed" }),
+        ),
     ]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -7498,9 +7406,7 @@ fn what_a_command_prints_piece_by_piece_is_drawn_once_it_is_done() {
     let piece = "terminal_output_delta";
     let text =
         |text: &str| json!([{ "type": "content", "content": { "type": "text", "text": text } }]);
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         // A line, and what colours it, may be broken anywhere.
         begins("one", "execute"),
         prints("one", piece, "> te"),
@@ -7554,8 +7460,6 @@ fn what_a_command_prints_piece_by_piece_is_drawn_once_it_is_done() {
             "completed",
             json!({ "rawOutput": { "exit_code": 0 } }),
         ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -7583,9 +7487,7 @@ fn a_terminal_is_not_said_to_be_kept_from_the_person() {
                 "options": [{ "optionId": "allow", "name": "Allow", "kind": "allow_once" }] } }),
         )
     };
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         update(
             "tool_call",
             json!({ "toolCallId": "t1", "kind": "execute", "title": "ls", "status": "in_progress",
@@ -7598,8 +7500,6 @@ fn a_terminal_is_not_said_to_be_kept_from_the_person() {
             json!({ "toolCallId": "t2", "kind": "execute", "content": content }),
         ),
         answered("p2", "selected", Some("allow")),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(
         steps,
@@ -7625,13 +7525,17 @@ fn a_call_said_to_be_done_more_than_once_is_drawn_once() {
     let ran = json!({ "toolCallId": "t1", "kind": "execute", "status": "completed",
         "rawInput": { "command": "ls" }, "rawOutput": "a.txt\n" });
     let wrote = json!([{ "type": "diff", "path": "a.txt", "oldText": "a\n", "newText": "b\n" }]);
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         update("tool_call", ran.clone()),
         update("tool_call_update", ran.clone()),
-        update("tool_call_update", json!({ "toolCallId": "t1", "status": "completed" })),
-        update("tool_call_update", json!({ "toolCallId": "t1", "_meta": { "more": 1 } })),
+        update(
+            "tool_call_update",
+            json!({ "toolCallId": "t1", "status": "completed" }),
+        ),
+        update(
+            "tool_call_update",
+            json!({ "toolCallId": "t1", "_meta": { "more": 1 } }),
+        ),
         update("tool_call", ran),
         update(
             "tool_call",
@@ -7641,8 +7545,6 @@ fn a_call_said_to_be_done_more_than_once_is_drawn_once() {
             "tool_call_update",
             json!({ "toolCallId": "t2", "status": "failed", "content": wrote }),
         ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -7691,11 +7593,7 @@ fn each_message_of_an_agents_is_drawn_on_lines_of_its_own() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other", "Other", second)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -7736,9 +7634,7 @@ fn a_permission_to_write_says_what_file_it_would_replace() {
     let whole =
         |path: &str| json!({ "type": "diff", "path": path, "oldText": null, "newText": "new\n" });
     let whole_path = checkout.work().join("held.txt");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         asks(
             "p1",
             json!({ "toolCallId": "t1", "kind": "edit", "title": "Write", "content": [
@@ -7752,8 +7648,6 @@ fn a_permission_to_write_says_what_file_it_would_replace() {
                 "content": [whole(whole_path.to_str().unwrap())] }),
         ),
         expect(r#""optionId":"no""#),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, _, hints, _) = chat_in(
         &checkout,
@@ -7762,7 +7656,7 @@ fn a_permission_to_write_says_what_file_it_would_replace() {
             typing("> ", "go"),
             typing("  2) Reject\n", "2"),
             typing("  2) Reject\n", "2"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -7794,19 +7688,18 @@ fn an_edit_that_becomes_a_replacement_needs_a_new_answer() {
                 {"type":"diff","path":"held.txt","oldText":old,"newText":"new\n"}
             ]})
         };
-        let mut steps = opening();
-        steps.extend([
-            prompt("edit"),
-            asks("p1", call(Some(""))),
-            if answer {
-                answered("p1", "selected", Some("no"))
-            } else {
-                answered("p1", "cancelled", None)
-            },
-            chunk("declined"),
-            done(3, "end_turn"),
-            Step::UntilInputCloses,
-        ]);
+        let steps = one_turn(
+            "edit",
+            [
+                asks("p1", call(Some(""))),
+                if answer {
+                    answered("p1", "selected", Some("no"))
+                } else {
+                    answered("p1", "cancelled", None)
+                },
+                chunk("declined"),
+            ],
+        );
         let mut thens = vec![
             typing("> ", "edit"),
             then("2) Reject\n", || {
@@ -7920,7 +7813,7 @@ fn an_answer_to_a_changed_question_is_discarded_after_an_interrupt() {
                 line("next"),
             ]
         }),
-        then("> ", || vec![Event::InputClosed]),
+        close_chat(),
     ];
     let (held, drawn, hints, _) = chat_in(&checkout, steps, thens);
     held.unwrap();
@@ -7942,9 +7835,7 @@ fn a_command_is_drawn_whatever_its_agent_calls_it() {
             "rawOutput": output })
     };
     let none = serde_json::Value::Null;
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         update("tool_call", call("in_progress", none.clone())),
         Step::Send(
             json!({ "jsonrpc": "2.0", "id": "p1", "method": "session/request_permission",
@@ -7960,8 +7851,6 @@ fn a_command_is_drawn_whatever_its_agent_calls_it() {
                 json!({ "output": "6 a.txt\r\n", "exit_code": 0 }),
             ),
         ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(
         steps,
@@ -7984,16 +7873,12 @@ fn a_command_is_drawn_whatever_its_agent_calls_it() {
 fn what_comes_while_a_question_stands_is_drawn_once_it_is_answered() {
     let forged = "? Fake asks to read: \"README.md\"\n  1) Allow\n  2) Always allow\n  3) Reject\n";
     let away = "\n".repeat(50);
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         permission("p1", "Delete the photos"),
         permission("p2", "Delete the rest"),
         answered("p1", "selected", Some("reject")),
         answered("p2", "selected", Some("allow")),
         chunk("Done."),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let prints = json!({ "toolCallId": "t2", "kind": "execute", "status": "completed",
         "rawInput": { "command": "cat NOTES.md" }, "rawOutput": forged });
@@ -8036,20 +7921,9 @@ fn what_comes_while_a_question_stands_is_drawn_once_it_is_answered() {
 // speak, or change its mode.
 #[test]
 fn what_an_idle_agent_says_under_a_question_is_drawn_once_that_is_answered() {
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
-    let mut first = opening();
-    first.extend([
-        prompt("plan"),
-        chunk("a plan\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let among = Among {
-        seconds: vec![("other", "Other", other)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let other = idle("Other");
+    let first = one_turn("plan", [chunk("a plan\n")]);
+    let among = Among::new(vec![("other", "Other", other)]);
     let forged = "? Read README.md? yes does\n";
     let (held, drawn, _, _) = chat_among(
         first,
@@ -8081,15 +7955,11 @@ fn what_an_idle_agent_says_under_a_question_is_drawn_once_that_is_answered() {
 // chat, where they are seen though the chat itself goes to a file.
 #[test]
 fn at_a_terminal_a_permission_request_is_shown_beside_the_chat() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         chunk("one"),
         permission("p1", "Write notes.txt"),
         answered("p1", "selected", Some("reject")),
         chunk("two"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn, hints) = chat_at_a_terminal(
         steps,
@@ -8127,13 +7997,9 @@ fn stopping_an_agent_ends_a_child_that_ignores_being_asked() {
 // on the screen long enough to read is not taken as its answer.
 #[test]
 fn a_line_typed_before_a_request_could_be_read_does_not_answer_it() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         permission("p1", "Delete everything"),
         answered("p1", "cancelled", None),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, _, hints) = chat_at_a_terminal_settling(
         steps,
@@ -8219,11 +8085,7 @@ fn a_person_is_asked_only_for_the_working_agent_in_its_turn() {
         done(4, "cancelled"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -8439,13 +8301,7 @@ fn a_pick_that_names_no_model_changes_nothing() {
          (already on Alpha)\nok\n"
     );
 
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        chunk("ok"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([chunk("ok")]);
     let (held, drawn) = chat(
         steps,
         vec![
@@ -8565,11 +8421,7 @@ fn a_yes_behind_a_hand_over_that_asked_nothing_is_sent_to_no_agent() {
     let (to_first, to_second) = (dir.join("first"), dir.join("second"));
     let first = keeping(&to_first, opening(), 1);
     let other = opening_as("Other", serde_json::Value::Null);
-    let among = Among {
-        seconds: vec![("other", "Other", keeping(&to_second, other, 5))],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other", "Other", keeping(&to_second, other, 5))]);
     let lines = [
         "/other review",
         "yes",
@@ -8614,13 +8466,7 @@ fn a_yes_typed_ahead_of_its_question_is_sent_to_no_agent() {
     const AGAIN: &str = "(typed before the question could be read: answer it again)\n";
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
-    let mut first = opening();
-    first.extend([
-        prompt("go"),
-        edit("a.txt", Some("one\n"), "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let first = on_go([edit("a.txt", Some("one\n"), "agent\n")]);
     let mut second = opening_as("Other", serde_json::Value::Null);
     second.extend([
         expect_all(&[r#""method":"session/prompt""#, r#""text":"review""#]),
@@ -8643,7 +8489,7 @@ fn a_yes_typed_ahead_of_its_question_is_sent_to_no_agent() {
             then("> ", ahead("/other review")),
             typing(AGAIN, "yes"),
             typing("> ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -8929,8 +8775,7 @@ fn the_model_list_explains_why_another_agents_models_are_unknown() {
         later.said.as_mut().unwrap().capabilities.session_options = false;
         vec![later, other("empty", "Empty", SignIn::SignedIn, None)]
     };
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, _, hints) = chat_with_others(
         steps,
         vec![line("/model"), Event::InputClosed],
@@ -8951,8 +8796,7 @@ fn the_model_list_dims_reasons_for_missing_choices_in_and_out_of_the_chat() {
         quiet.said.as_mut().unwrap().capabilities.auth_status = false;
         vec![quiet]
     };
-    let mut first = opening();
-    first.push(Step::UntilInputCloses);
+    let first = idle("Fake");
     let mut second = opening_as("Other", json!([]));
     second.push(Step::UntilInputCloses);
     let among = Among {
@@ -9596,12 +9440,17 @@ fn counted(drawn: &str) -> String {
     while let Some(at) = rest.find("sent ") {
         let (before, after) = rest.split_at(at + "sent ".len());
         out.push_str(before);
-        match after.find(" characters") {
-            Some(end) if after.starts_with(|c: char| c.is_ascii_digit()) => {
-                out.push('N');
-                rest = after.split_at(end).1;
-            }
-            _ => rest = after,
+        let after_digits = after.trim_start_matches(|c: char| c.is_ascii_digit());
+        // Large counts are abbreviated, as in 1.2k or 3.4M.
+        let suffix = match after_digits.as_bytes() {
+            [b'.', b'0'..=b'9', b'k' | b'M', ..] => &after_digits[3..],
+            _ => after_digits,
+        };
+        if after_digits.len() < after.len() && suffix.starts_with(" characters") {
+            out.push('N');
+            rest = suffix;
+        } else {
+            rest = after;
         }
     }
     out.push_str(rest);
@@ -9622,9 +9471,8 @@ fn lines_of_record(record: &str) -> Vec<serde_json::Value> {
 
 // A line that names another agent starts it, shows what it would be sent to
 // catch up, and on a yes sends that and the message; the chat says who works
-// now. Going back to the first agent sends it what it missed without asking
-// again, and the record keeps every turn signed, in a file its owner alone
-// can read.
+// now. Going back asks again about the work the first agent missed. The
+// record keeps every turn signed, in a file its owner alone can read.
 #[test]
 fn the_chat_moves_to_another_agent_with_what_it_missed() {
     let models = [("alpha", "Alpha"), ("beta", "Beta")];
@@ -9662,11 +9510,7 @@ fn the_chat_moves_to_another_agent_with_what_it_missed() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
     let (held, drawn, _, record) = chat_among(
         first,
         among,
@@ -9764,8 +9608,7 @@ fn a_hand_over_refused_or_an_agent_that_fails_leaves_the_chat_where_it_was() {
         done(5, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let mut quiet = opening_as("Other", serde_json::Value::Null);
-    quiet.push(Step::UntilInputCloses);
+    let quiet = idle("Other");
     let among = Among {
         seconds: vec![
             ("other-acp", "Other", quiet),
@@ -9965,36 +9808,30 @@ fn a_model_its_agent_tells_of_only_in_a_session_is_named_behind_it() {
              (now Fake; sent N characters to catch it up)\ngone on\n"
         )
     };
-    std::thread::scope(|cases| {
-        for (named, id, name) in [
-            ("other/gamma-2", Some("theirs/gamma[2]"), "Gamma 2"),
-            (
-                "other-acp/Theirs/Gamma[2]",
-                Some("theirs/gamma[2]"),
-                "Gamma 2",
-            ),
-            ("other/e-2", Some("e-2"), "Epsilon"),
-            ("other/delta", None, "Delta"),
-        ] {
-            cases.spawn(move || {
-                assert_eq!(reached(named, id), sent(name), "{named}");
-            });
-        }
-        for (name, how_many) in [("nope", "no"), ("epsilon", "more than one")] {
-            cases.spawn(move || {
-                assert_eq!(
-                    reached(&format!("other/{name}"), None),
-                    format!(
-                        "(Other offers {how_many} model `{name}` here)\n\
+    for (named, id, name) in [
+        ("other/gamma-2", Some("theirs/gamma[2]"), "Gamma 2"),
+        (
+            "other-acp/Theirs/Gamma[2]",
+            Some("theirs/gamma[2]"),
+            "Gamma 2",
+        ),
+        ("other/e-2", Some("e-2"), "Epsilon"),
+        ("other/delta", None, "Delta"),
+    ] {
+        assert_eq!(reached(named, id), sent(name), "{named}");
+    }
+    for (name, how_many) in [("nope", "no"), ("epsilon", "more than one")] {
+        assert_eq!(
+            reached(&format!("other/{name}"), None),
+            format!(
+                "(Other offers {how_many} model `{name}` here)\n\
                          (nothing was sent; still Fake)\n\
                          (not sent: \"yes\". It was for Other · {name}, and Fake works here; \
                          a line that names an agent goes on)\ngone on\n\
                          (not sent: \"yes\". Nothing was asked)\n"
-                    )
-                );
-            });
-        }
-    });
+            )
+        );
+    }
 }
 
 // An agent moved to whose first turn fails leaves the chat with the agent
@@ -10020,11 +9857,7 @@ fn a_first_turn_that_fails_goes_back_to_the_agent_before() {
             "error": { "code": -32603, "message": "over its limit" } })),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -10101,13 +9934,7 @@ fn a_message_for_a_model_the_agent_refuses_is_not_sent() {
 
 #[test]
 fn help_is_local_and_the_next_message_reaches_the_agent() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("continue"),
-        chunk("still here"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = one_turn("continue", [chunk("still here")]);
     let (held, drawn) = chat(
         steps,
         vec![line(" /help "), line("continue"), Event::InputClosed],
@@ -10220,14 +10047,10 @@ fn a_yes_behind_a_misused_restore_or_retry_is_no_message() {
 
 #[test]
 fn a_misused_quit_under_a_permission_is_an_invalid_answer() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         permission("p1", "Review"),
         answered("p1", "selected", Some("reject")),
         chunk("declined"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn, hints) = chat_at_a_terminal(
         steps,
@@ -10253,11 +10076,7 @@ fn help_with_a_topic_after_a_failed_move_reaches_neither_agent() {
     for terminal in [true, false] {
         let sent = dir.join(format!("sent-{terminal}"));
         let first = keeping(&sent, competing_commands(), 2);
-        let among = Among {
-            seconds: vec![("broken-acp", "Broken", vec![Step::Exit(3)])],
-            others: &Vec::new,
-            recorded: false,
-        };
+        let among = Among::new(vec![("broken-acp", "Broken", vec![Step::Exit(3)])]);
         let lines = vec![
             line("/broken go"),
             line("/help topic"),
@@ -10332,8 +10151,7 @@ fn choosing_agents_without_a_turn_keeps_the_last_confirmed_writer() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let mut middle = opening_as("Middle", serde_json::Value::Null);
-    middle.push(Step::UntilInputCloses);
+    let middle = idle("Middle");
     let mut last = opening_as("Last", serde_json::Value::Null);
     last.extend([
         prompt("try"),
@@ -10341,11 +10159,7 @@ fn choosing_agents_without_a_turn_keeps_the_last_confirmed_writer() {
         "error":{"code":-32603,"message":"declined"}})),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("middle", "Middle", middle), ("last", "Last", last)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("middle", "Middle", middle), ("last", "Last", last)]).recorded();
     let (result, drawn, _, record) = chat_among(
         first,
         among,
@@ -10374,9 +10188,8 @@ fn choosing_agents_without_a_turn_keeps_the_last_confirmed_writer() {
     assert_eq!(rejected["working"], "fake");
 }
 
-// An agent that stops while its hand-over waits for a yes takes the question with it.
-#[test]
-fn a_recipient_that_stops_before_the_yes_takes_its_question_with_it() {
+/// The original agent must get the next prompt if the hand-off falls through.
+fn after_failed_handoff() -> Vec<Step> {
     let mut first = opening();
     first.extend([
         prompt("plan it"),
@@ -10387,14 +10200,16 @@ fn a_recipient_that_stops_before_the_yes_takes_its_question_with_it() {
         done(4, "end_turn"),
         Step::UntilInputCloses,
     ]);
+    first
+}
+
+// An agent that stops while its hand-over waits for a yes takes the question with it.
+#[test]
+fn a_recipient_that_stops_before_the_yes_takes_its_question_with_it() {
+    let first = after_failed_handoff();
     // It stops once the question stands.
-    let mut gone = opening_as("Other", serde_json::Value::Null);
-    gone.push(Step::UntilInputCloses);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", gone)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let gone = idle("Other");
+    let among = Among::new(vec![("other-acp", "Other", gone)]).recorded();
     let (held, drawn, _, record) = chat_among(
         first,
         among,
@@ -10491,23 +10306,9 @@ fn an_answer_to_a_question_that_has_gone_is_sent_to_no_agent() {
     }
 
     // The agent a message was to go to stops while the question stands.
-    let mut first = opening();
-    first.extend([
-        prompt("plan it"),
-        chunk("a plan"),
-        done(3, "end_turn"),
-        prompt("go on"),
-        chunk("still here"),
-        done(4, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
-    let among = Among {
-        seconds: vec![("other", "Other", other)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let first = after_failed_handoff();
+    let other = idle("Other");
+    let among = Among::new(vec![("other", "Other", other)]);
     let (held, drawn, hints, _) = chat_among(
         first,
         among,
@@ -10536,24 +10337,11 @@ fn an_answer_to_a_question_that_has_gone_is_sent_to_no_agent() {
 // the question stands is sent nothing, whatever the answer.
 #[test]
 fn a_yes_is_not_taken_for_another_model_than_was_shown() {
-    let mut first = opening();
-    first.extend([
-        prompt("plan it"),
-        chunk("a plan"),
-        done(3, "end_turn"),
-        prompt("go on"),
-        chunk("still here"),
-        done(4, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let first = after_failed_handoff();
     let theirs = [("delta", "Delta"), ("gamma", "Gamma")];
     let mut second = opening_as("Other", offering("delta", &theirs));
     second.push(Step::UntilInputCloses);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
     let moved = Incoming::Notification {
         method: "session/update".to_owned(),
         params: json!({ "sessionId": "s1", "update": {
@@ -10631,7 +10419,7 @@ fn lines_typed_behind_a_move_that_failed_go_nowhere_without_a_yes() {
         thens.extend([
             typing("yes or no? ", answer),
             typing("> ", "the last"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ]);
         let (held, drawn, hints, _) = chat_in_among(
             &checkout,
@@ -10667,11 +10455,7 @@ fn lines_that_come_while_the_chat_waits_keep_their_order() {
         let mut first = opening();
         first.extend([prompt("go"), chunk("tail"), Step::UntilInputCloses]);
         let other = opening_as("Other", serde_json::Value::Null);
-        let among = Among {
-            seconds: vec![("other", "Other", keeping(&sent, other, 3))],
-            others: &Vec::new,
-            recorded: false,
-        };
+        let among = Among::new(vec![("other", "Other", keeping(&sent, other, 3))]);
         // The end of the turn comes between the first two.
         let as_it_ends = |next| {
             vec![
@@ -10723,11 +10507,7 @@ fn lines_that_come_while_the_chat_waits_keep_their_order() {
 fn a_line_that_came_while_the_chat_waited_is_said_not_to_have_been_sent() {
     let mut first = opening();
     first.extend([prompt("go"), chunk("tail"), Step::UntilInputCloses]);
-    let among = Among {
-        seconds: vec![("other", "Other", vec![Step::UntilInputCloses])],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other", "Other", vec![Step::UntilInputCloses])]);
     let as_it_ends = vec![
         line("/other FIRST"),
         said(0, done(3, "end_turn")),
@@ -10814,13 +10594,7 @@ fn an_interrupt_as_a_turn_ends_is_for_that_turn() {
 // ends the chat. So does one at a prompt behind which no turn has ended.
 #[test]
 fn an_interrupt_just_behind_a_turn_does_not_end_the_chat() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        chunk("tail"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([chunk("tail")]);
     let long = Duration::from_secs(3600);
     let late = "(this turn has ended; interrupt again to end the chat)\n";
     let beside = vec![
@@ -10834,8 +10608,7 @@ fn an_interrupt_just_behind_a_turn_does_not_end_the_chat() {
     assert_eq!(drawn, "Fake 1.0\ntail\n");
     assert!(hints.starts_with(&format!("> > {late}")), "{hints}");
 
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let beside = vec![("> ", vec![Event::Interrupt])];
     let (held, _, hints) = chat_at_a_terminal_settling(steps, vec![], vec![], Some(beside), long);
     held.unwrap();
@@ -10883,11 +10656,7 @@ fn an_interrupt_comes_before_what_the_agent_sent_ahead_of_it() {
 fn what_is_left_to_draw_as_the_chat_is_ended_is_only_kept() {
     let mut steps = opening();
     steps.extend([prompt("go"), chunk("one"), Step::UntilInputCloses]);
-    let among = Among {
-        seconds: Vec::new(),
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(Vec::new()).recorded();
     let more = || (0..40).map(|_| said(0, chunk(" more")));
     let mut last = vec![Event::Interrupt];
     last.extend(more());
@@ -10958,16 +10727,7 @@ fn a_turn_whose_end_cannot_be_shown_is_kept_all_the_same() {
     ]);
     plant_agent(&script, &steps);
     let (sender, events) = channel();
-    let from_agent = sender.clone();
-    let agent = Process::start(
-        Command::new(&script),
-        &dir,
-        None,
-        move |message: Incoming| {
-            let _ = from_agent.send(Event::Agent(0, message));
-        },
-    )
-    .unwrap();
+    let agent = start_agent(&script, &dir, 0, &sender).unwrap();
     sender.send(line("go")).unwrap();
     let gone = std::cell::Cell::new(false);
     let watch = sender.clone();
@@ -11033,17 +10793,15 @@ fn an_agent_with_no_keeper_has_its_signals_too() {
     use nix::sys::signal::{SigSet, Signal};
     let held_back: SigSet = [Signal::SIGINT, Signal::SIGTERM].into_iter().collect();
     held_back.thread_block().unwrap();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("while read -r name value; do [ \"$name\" = SigBlk: ] && held=$value; done </proc/self/status"),
+    let steps = on_go([
+        shell(
+            "while read -r name value; do [ \"$name\" = SigBlk: ] && held=$value; done </proc/self/status",
+        ),
         shell(
             "printf '%s%s%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":\
              {\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\
              \"content\":{\"type\":\"text\",\"text\":\"' \"$held\" '\"}}}}'",
         ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, drawn) = chat(steps, vec![line("go"), Event::InputClosed], vec![]);
     held.unwrap();
@@ -11074,11 +10832,7 @@ fn an_agent_that_stops_in_its_first_turn_sends_the_chat_back() {
     ]);
     let mut second = opening_as("Other", serde_json::Value::Null);
     second.extend([expect(r#""text":"try it""#), chunk("half"), Step::Exit(3)]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -11146,15 +10900,14 @@ fn a_handoff_cut_short_outlasts_another_that_is_declined() {
         &checkout,
         waits("Fake"),
         vec![("other", "Other", dies), ("third", "Third", waits("Third"))],
-        vec![
-            typing("> ", "/other try it"),
-            typing("> ", "/third hello"),
-            typing("yes or no? ", "no"),
-            typing("> ", "/handoff"),
-            typing("> ", "/retry"),
-            typing("yes or no? ", "no"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&[
+            "/other try it",
+            "/third hello",
+            "no",
+            "/handoff",
+            "/retry",
+            "no",
+        ]),
     );
     held.unwrap();
     assert!(hints.contains("? Send it to Third?"), "{hints}");
@@ -11175,12 +10928,7 @@ fn a_handoff_cut_short_outlasts_another_that_is_declined() {
         &checkout,
         waits("Fake"),
         vec![("other", "Other", takes)],
-        vec![
-            typing("> ", "/retry"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/retry"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["/retry", "yes", "/retry"]),
     );
     held.unwrap();
     assert!(hints.contains(shown), "{hints}");
@@ -11211,11 +10959,7 @@ fn the_agent_before_stopping_leaves_the_chat_with_the_one_chosen() {
         done(4, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -11246,13 +10990,7 @@ fn the_agent_before_stopping_leaves_the_chat_with_the_one_chosen() {
 // An agent that stops while its model is changed is gone: naming it again starts it anew.
 #[test]
 fn an_agent_that_stops_while_its_model_is_changed_is_started_anew_when_named() {
-    let mut first = opening();
-    first.extend([
-        prompt("still here"),
-        chunk("yes"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let first = one_turn("still here", [chunk("yes")]);
     let theirs = [("delta", "Delta"), ("gamma", "Gamma")];
     let mut second = opening_as("Other", offering("delta", &theirs));
     second.extend([
@@ -11374,13 +11112,7 @@ fn an_agent_gone_before_it_is_asked_anything_stopped_before_it_began() {
 // An agent in the chat is one agent to a line naming it, whatever it calls itself.
 #[test]
 fn an_agent_in_the_chat_is_named_again_whatever_it_calls_itself() {
-    let mut first = opening();
-    first.extend([
-        prompt("plan it"),
-        chunk("a plan"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let first = one_turn("plan it", [chunk("a plan")]);
     let mut second = opening_as("Other", serde_json::Value::Null);
     second.extend([
         expect(r#""text":"review it""#),
@@ -11391,11 +11123,7 @@ fn an_agent_in_the_chat_is_named_again_whatever_it_calls_itself() {
         done(4, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "The Other One", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other-acp", "The Other One", second)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -11422,14 +11150,10 @@ fn an_agent_in_the_chat_is_named_again_whatever_it_calls_itself() {
 fn a_line_that_may_be_cut_is_told_of_in_its_turn() {
     const CUT: &str = "(not sent: that line is as long as a terminal can take, so its end may be \
                        missing. Put long text in a file, and ask the agent to read it)\n";
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         chunk("on it\n"),
         permission("w1", "Write a.txt"),
         answered("w1", "selected", Some("reject")),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     // The first two come while the agent starts.
     let (held, drawn) = chat(
@@ -11469,11 +11193,7 @@ fn a_line_typed_behind_one_that_needs_a_yes_waits_for_the_answer() {
         done(4, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other", "Other", other)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other", "Other", other)]);
     let (held, drawn, hints, _) = chat_among(
         writer,
         among,
@@ -11510,15 +11230,9 @@ fn a_hand_over_question_names_the_agent_a_no_goes_back_to() {
         done(4, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let mut middle = opening_as("Middle", serde_json::Value::Null);
-    middle.push(Step::UntilInputCloses);
-    let mut last = opening_as("Last", serde_json::Value::Null);
-    last.push(Step::UntilInputCloses);
-    let among = Among {
-        seconds: vec![("middle", "Middle", middle), ("last", "Last", last)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let middle = idle("Middle");
+    let last = idle("Last");
+    let among = Among::new(vec![("middle", "Middle", middle), ("last", "Last", last)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -11728,8 +11442,7 @@ fn an_agent_is_reached_though_something_else_goes_by_its_name() {
     let dir = scratch();
     let (to_twin, to_longer) = (dir.join("twin"), dir.join("longer"));
     let (one, two) = ([("same", "Same")], [("same", "Same"), ("twin", "Twin")]);
-    let mut first = opening();
-    first.push(Step::UntilInputCloses);
+    let first = idle("Fake");
     let twin = keeping(&to_twin, opening_as("Twin", offering("same", &one)), 2);
     let longer = keeping(&to_longer, opening_as("Longer", offering("same", &two)), 2);
     let others = || {
@@ -11817,8 +11530,7 @@ fn a_name_that_could_be_several_is_answered_with_ones_that_reach_each() {
     let dir = scratch();
     let (to_solo, to_maker) = (dir.join("solo"), dir.join("maker"));
     let made = [("small", "Small"), ("solo", "Solo")];
-    let mut first = opening();
-    first.push(Step::UntilInputCloses);
+    let first = idle("Fake");
     let solo = keeping(&to_solo, opening_as("Solo", serde_json::Value::Null), 1);
     let mut maker = opening_as("Maker", offering("small", &made));
     maker.extend([
@@ -11886,8 +11598,7 @@ fn a_model_whose_id_has_a_slash_is_named_by_it() {
                 "result": { "configOptions": offering(model, &theirs) } })),
         ]
     };
-    let mut first = opening();
-    first.push(Step::UntilInputCloses);
+    let first = idle("Fake");
     let mut second = opening_as("Other", offering("acme/small", &theirs));
     second.extend(set(3, "acme/large"));
     second.extend([prompt("look"), chunk("I see"), done(4, "end_turn")]);
@@ -11955,11 +11666,7 @@ fn an_agents_own_command_takes_no_message_meant_for_another_agent() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other", "Other", second)]);
     let mut told: Vec<Vec<Name>> = Vec::new();
     let mut tell = |names: Vec<Name>| told.push(names);
     let (held, drawn, _, _) = chat_telling(
@@ -12003,13 +11710,8 @@ const COMMANDS: [&str; 21] = [
 // two that end the chat come last.
 #[test]
 fn the_commands_told_are_ones_the_chat_takes() {
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
-    let among = Among {
-        seconds: Vec::new(),
-        others: &Vec::new,
-        recorded: false,
-    };
+    let steps = idle("Fake");
+    let among = Among::new(Vec::new());
     let mut told: Vec<Vec<Name>> = Vec::new();
     let mut tell = |names: Vec<Name>| told.push(names);
     let mut typed: Vec<Event> = COMMANDS
@@ -12053,11 +11755,7 @@ fn the_names_are_told_again_for_what_may_change_them_not_for_what_is_drawn() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: Vec::new(),
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(Vec::new());
     let mut told: Vec<Vec<Name>> = Vec::new();
     let mut tell = |names: Vec<Name>| told.push(names);
     let (held, drawn, _, _) = chat_telling(
@@ -12222,7 +11920,7 @@ fn a_yes_to_send_in_one_mode_is_none_in_another() {
             vec![said(0, moves.take().unwrap()), line("yes")]
         }),
         typing("yes or no? ", "yes"),
-        then("> ", || vec![Event::InputClosed]),
+        close_chat(),
     ];
     let (held, drawn, hints, _) = chat_in(&checkout, steps, thens);
     held.unwrap();
@@ -12359,11 +12057,7 @@ fn a_mode_an_idle_agent_moves_to_is_kept_and_not_said() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other", "Other", second)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other", "Other", second)]);
     let (held, drawn, _, _) = chat_among(
         first,
         among,
@@ -12501,8 +12195,7 @@ fn a_pick_that_names_no_one_mode_changes_nothing() {
          (the agent kept the mode Ask First)\n(mode: plan)\n"
     );
 
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, drawn) = chat(
         steps,
         vec![line("/mode"), line("/mode 1"), Event::InputClosed],
@@ -12827,20 +12520,10 @@ fn quit_sends_no_message_that_waited_for_a_change_of_model() {
 // the chat reopened to retry.
 #[test]
 fn quit_leaves_a_message_shown_for_a_yes_unsent() {
-    let mut first = opening();
-    first.extend([
-        prompt("one"),
-        chunk("a"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let first = one_turn("one", [chunk("a")]);
     let mut second = opening_as("Other", serde_json::Value::Null);
     second.extend(telling_if_sent(3));
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second)],
-        others: &Vec::new,
-        recorded: true,
-    };
+    let among = Among::new(vec![("other-acp", "Other", second)]).recorded();
     let (held, drawn, hints, record) = chat_among(
         first,
         among,
@@ -12966,18 +12649,12 @@ fn a_started_agent_uses_tokens_of_its_agent_and_none_of_its_context() {
 // limit's name, where it tells of no other limits.
 #[test]
 fn how_much_of_a_plan_is_used_is_read_where_its_agent_says_it() {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        update(
-            "usage_update",
-            json!({ "used": 5, "size": 10, "_meta": { "_claude/rateLimit": {
+    let steps = on_go([update(
+        "usage_update",
+        json!({ "used": 5, "size": 10, "_meta": { "_claude/rateLimit": {
                 "status": "allowed_warning", "rateLimitType": "five_hour",
                 "utilization": 0.25 } } }),
-        ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    )]);
     let typed = vec![line("go"), line("/usage"), Event::InputClosed];
     let (held, drawn) = chat(steps, typed, vec![]);
     held.unwrap();
@@ -13114,11 +12791,10 @@ fn usage_is_kept_by_agent() {
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", second), ("quiet", "Quiet", third)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![
+        ("other-acp", "Other", second),
+        ("quiet", "Quiet", third),
+    ]);
     let (held, drawn, hints, _) = chat_among(
         first,
         among,
@@ -13325,11 +13001,16 @@ fn chat_in(
     chat_in_among(checkout, steps, Vec::new(), thens)
 }
 
+/// A recipient for a hand-off preview.
+fn idle_other() -> Vec<Script> {
+    vec![("other", "Other", idle("Other"))]
+}
+
 /// Like chat_in with the other agents a chat may start.
 fn chat_in_among(
     checkout: &Checkout,
     steps: Vec<Step>,
-    seconds: Vec<(&'static str, &'static str, Vec<Step>)>,
+    seconds: Vec<Script>,
     thens: Vec<Then<'_>>,
 ) -> (anyhow::Result<()>, String, String, String) {
     chat_with_modes(checkout, steps, seconds, thens, None)
@@ -13338,7 +13019,7 @@ fn chat_in_among(
 fn chat_with_modes(
     checkout: &Checkout,
     steps: Vec<Step>,
-    seconds: Vec<(&'static str, &'static str, Vec<Step>)>,
+    seconds: Vec<Script>,
     thens: Vec<Then<'_>>,
     reviews: Option<&BTreeMap<String, String>>,
 ) -> (anyhow::Result<()>, String, String, String) {
@@ -13349,31 +13030,13 @@ fn chat_with_modes(
     }
     let work = checkout.work();
     let (sender, events) = channel();
-    let from_agent = sender.clone();
-    let agent = Process::start(
-        Command::new(&script),
-        &work,
-        None,
-        move |message: Incoming| {
-            let _ = from_agent.send(Event::Agent(0, message));
-        },
-    )
-    .unwrap();
+    let agent = start_agent(&script, &work, 0, &sender).unwrap();
     let starter = sender.clone();
     let start = |id: &str, slot: usize| -> anyhow::Result<Process> {
         if !seconds.iter().any(|(known, _, _)| *known == id) {
             anyhow::bail!("no such agent here");
         }
-        let starter = starter.clone();
-        let script = checkout.0.join(id);
-        Process::start(
-            Command::new(&script),
-            &work,
-            None,
-            move |message: Incoming| {
-                let _ = starter.send(Event::Agent(slot, message));
-            },
-        )
+        start_agent(&checkout.0.join(id), &work, slot, &starter)
     };
     let mut hints = Acting {
         text: Vec::new(),
@@ -13453,19 +13116,18 @@ fn a_turns_changes_are_shown_put_back_and_that_taken_back() {
         "staged and unstaged: {before:?}"
     );
 
-    let mut steps = opening();
-    steps.extend([
-        prompt("edit"),
-        shell("printf 'one\\ntwo\\nTHREE\\nfour\\n' >a.txt"),
-        // An agent tells the piece of a file it changed.
-        reports("a.txt", Some("three\n"), "THREE\nfour\n"),
-        edit("made.txt", None, "made\n"),
-        shell("/bin/rm gone.txt"),
-        reports("gone.txt", Some("going\n"), ""),
-        chunk("edited"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = one_turn(
+        "edit",
+        [
+            shell("printf 'one\\ntwo\\nTHREE\\nfour\\n' >a.txt"),
+            // An agent tells the piece of a file it changed.
+            reports("a.txt", Some("three\n"), "THREE\nfour\n"),
+            edit("made.txt", None, "made\n"),
+            shell("/bin/rm gone.txt"),
+            reports("gone.txt", Some("going\n"), ""),
+            chunk("edited"),
+        ],
+    );
     let after = std::cell::RefCell::new(None);
     let files = |checkout: &Checkout| {
         ["a.txt", "new.txt", "made.txt", "gone.txt"].map(|path| checkout.read(path))
@@ -13604,7 +13266,7 @@ fn a_chat_is_reopened_whatever_version_its_agent_speaks_by_then() {
             thens.push(typing("yes or no? ", "yes"));
         }
         thens.push(typing("> ", lines[1]));
-        thens.push(then("> ", || vec![Event::InputClosed]));
+        thens.push(close_chat());
         let (held, _, hints, _) = chat_in(&checkout, all, thens);
         held.unwrap();
         assert_eq!(
@@ -13991,6 +13653,14 @@ fn an_agent_a_v2_agent_started_asks_in_its_own_name() {
     }
 }
 
+/// Which of the recorded turns have a snapshot, in order.
+fn snapshot_coverage(rows: &[serde_json::Value]) -> Vec<bool> {
+    rows.iter()
+        .filter(|row| row.get("by").is_some())
+        .map(|row| row.get("snapshot").is_some())
+        .collect()
+}
+
 /// The snapshot a line of a record names.
 fn snapshot(row: &serde_json::Value) -> String {
     row["snapshot"].as_str().unwrap().to_owned()
@@ -14064,7 +13734,7 @@ fn a_change_outside_a_turn_is_said_and_told_to_the_agent() {
                 vec![line("second")]
             }),
             typing("> ", "/changes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -14188,7 +13858,7 @@ fn undo_goes_back_a_turn_at_a_time_and_a_new_change_ends_what_redo_takes_back() 
                 vec![line("three")]
             }),
             typing("> ", "/redo"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     ended.unwrap();
@@ -14244,13 +13914,9 @@ fn files_that_change_after_they_were_shown_are_not_put_back() {
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
     checkout.write("b.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         edit("a.txt", Some("one\n"), "agent\n"),
         edit("b.txt", Some("one\n"), "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let files = |checkout: &Checkout| ["a.txt", "b.txt"].map(|path| checkout.read(path).unwrap());
     let (held, drawn, hints, _) = chat_in(
@@ -14271,7 +13937,7 @@ fn files_that_change_after_they_were_shown_are_not_put_back() {
                 checkout.write("other.txt", "mine too\n");
                 vec![line("yes")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -14318,24 +13984,8 @@ fn files_that_change_after_they_were_shown_are_not_put_back() {
 fn a_reopened_chat_keeps_what_can_be_put_back_and_says_what_changed_meanwhile() {
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        edit("a.txt", Some("one\n"), "agent\n"),
-        chunk("did it"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let (held, _, _, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let steps = on_go([edit("a.txt", Some("one\n"), "agent\n"), chunk("did it")]);
+    let (held, _, _, _) = chat_in(&checkout, steps, in_turn(&["go", "/undo", "yes"]));
     held.unwrap();
     assert_eq!(checkout.read("a.txt").unwrap(), "one\n");
     checkout.write("dev.txt", "mine\n");
@@ -14363,7 +14013,7 @@ fn a_reopened_chat_keeps_what_can_be_put_back_and_says_what_changed_meanwhile() 
                 checkout.write("dev2.txt", "mine too\n");
                 vec![line("yes")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -14404,19 +14054,11 @@ fn a_reopened_chat_keeps_what_can_be_put_back_and_says_what_changed_meanwhile() 
     assert_eq!(snapshot(sent), snapshot(seen), "{record}");
 
     // Reopened again, both turns can be put back, the last one first.
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/undo"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["/undo", "yes", "/undo", "yes", "/undo"]),
     );
     held.unwrap();
     let files = ["a.txt", "c.txt", "dev.txt", "dev2.txt"].map(|path| checkout.read(path));
@@ -14492,17 +14134,8 @@ fn the_turn_a_chat_ends_in_is_kept_as_far_as_it_went() {
         let last = leaves.then(|| json!([{"how":"added", "path":"last.txt"}]));
         assert_eq!(turn.get("unsaid"), last.as_ref(), "{record}");
 
-        let mut steps = opening();
-        steps.push(Step::UntilInputCloses);
-        let (held, drawn, hints, _) = chat_in(
-            &checkout,
-            steps,
-            vec![
-                typing("> ", "/undo"),
-                typing("yes or no? ", "yes"),
-                then("> ", || vec![Event::InputClosed]),
-            ],
-        );
+        let steps = idle("Fake");
+        let (held, drawn, hints, _) = chat_in(&checkout, steps, in_turn(&["/undo", "yes"]));
         held.unwrap();
         assert!(!drawn.contains("never finished"), "{drawn}");
         assert!(
@@ -14527,11 +14160,7 @@ fn a_message_an_agent_stopped_before_it_could_be_sent_is_counted() {
     // All three are there from the start; the agent is gone by the second,
     // which is said as its turn ends, however long its process takes to.
     let typed = vec![line("one"), line("two"), line("three"), Event::InputClosed];
-    let among = Among {
-        seconds: Vec::new(),
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(Vec::new());
     let gone = &mut |_: &Source, event: &AgentEvent, chat: &Sender<Event>| {
         if matches!(event, AgentEvent::TurnEnded(_)) {
             chat.send(Event::Agent(0, Incoming::Closed)).unwrap();
@@ -14564,8 +14193,7 @@ fn a_turn_that_never_finished_is_said_and_can_be_put_back_when_the_chat_is_reope
         .unwrap_err();
     checkout.killed_in_its_turn();
 
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, drawn, hints, record) = chat_in(
         &checkout,
         steps,
@@ -14578,7 +14206,7 @@ fn a_turn_that_never_finished_is_said_and_can_be_put_back_when_the_chat_is_reope
                 vec![line("/undo all")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -14670,7 +14298,7 @@ fn an_edit_that_was_not_made_takes_no_other_from_its_agent() {
                 then("2) Reject\n", answer),
                 typing("> ", "/undo"),
                 typing("yes or no? ", "yes"),
-                then("> ", || vec![Event::InputClosed]),
+                close_chat(),
             ],
         );
         held.unwrap();
@@ -14699,11 +14327,7 @@ fn a_call_with_the_id_of_one_that_is_done_is_another() {
         ));
     }
     steps.extend([done(3, "end_turn"), Step::UntilInputCloses]);
-    let (held, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![typing("> ", "go"), then("> ", || vec![Event::InputClosed])],
-    );
+    let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go"]));
     held.unwrap();
     let both = "(this turn changed 2 files; /changes shows them and /undo puts them back)\n";
     assert!(hints.contains(both), "{hints}");
@@ -14769,7 +14393,7 @@ fn an_edit_that_was_not_made_is_not_told_as_made() {
             typing("> ", "four"),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -14813,12 +14437,10 @@ fn a_chat_that_cannot_be_recorded_goes_on_with_its_agent() {
         done(5, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
     let (held, drawn, hints, _) = chat_in_among(
         &checkout,
         steps,
-        vec![("other", "Other", other)],
+        idle_other(),
         vec![
             typing("> ", "first"),
             then("> ", || {
@@ -14827,7 +14449,7 @@ fn a_chat_that_cannot_be_recorded_goes_on_with_its_agent() {
             }),
             typing("> ", "third"),
             typing("> ", "/other look"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -14881,7 +14503,7 @@ fn an_agents_own_command_goes_alone_and_what_it_missed_goes_later() {
             typing("> ", "/other /review"),
             typing("> ", "/other go on"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -14926,8 +14548,7 @@ fn a_turn_that_never_finished_and_changed_nothing_is_not_blamed_for_what_changes
     checkout.killed_in_its_turn();
 
     let reopened = |thens| {
-        let mut steps = opening();
-        steps.push(Step::UntilInputCloses);
+        let steps = idle("Fake");
         let (held, drawn, hints, record) = chat_in(&checkout, steps, thens);
         held.unwrap();
         (drawn, hints, record)
@@ -14937,7 +14558,7 @@ fn a_turn_that_never_finished_and_changed_nothing_is_not_blamed_for_what_changes
             checkout.write("a.txt", "mine\n");
             vec![line("/changes")]
         }),
-        then("> ", || vec![Event::InputClosed]),
+        close_chat(),
     ]);
     assert!(!drawn.contains("never finished"), "{drawn}");
     assert!(
@@ -14966,10 +14587,7 @@ fn a_turn_that_never_finished_and_changed_nothing_is_not_blamed_for_what_changes
             "notes": noted(closed[0]) })
     );
 
-    let (drawn, hints, _) = reopened(vec![
-        typing("> ", "/undo"),
-        then("> ", || vec![Event::InputClosed]),
-    ]);
+    let (drawn, hints, _) = reopened(in_turn(&["/undo"]));
     assert!(!drawn.contains("never finished"), "{drawn}");
     assert_eq!(
         hints,
@@ -14985,24 +14603,11 @@ fn a_turn_that_never_finished_and_changed_nothing_is_not_blamed_for_what_changes
 fn a_folder_in_no_working_tree_says_so_when_a_snapshot_is_asked_for() {
     let checkout = Checkout::plain();
     checkout.write("a.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("printf 'agent\\n' >a.txt"),
-        chunk("did it"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([shell("printf 'agent\\n' >a.txt"), chunk("did it")]);
     let (held, drawn, hints, record) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/changes"),
-            typing("> ", "/undo"),
-            typing("> ", "/redo"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["go", "/changes", "/undo", "/redo"]),
     );
     held.unwrap();
     assert_eq!(drawn, "Fake 1.0\ndid it\n");
@@ -15020,13 +14625,8 @@ fn a_folder_in_no_working_tree_says_so_when_a_snapshot_is_asked_for() {
     // Reopened once the folder is a working tree, it still takes none until
     // one is wanted: its record never saw the files, so nothing is to tell.
     checkout.git(&["init", "--quiet", "--initial-branch=main"]);
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
-    let (held, _, _, _) = chat_in(
-        &checkout,
-        steps,
-        vec![then("> ", || vec![Event::InputClosed])],
-    );
+    let steps = idle("Fake");
+    let (held, _, _, _) = chat_in(&checkout, steps, vec![close_chat()]);
     held.unwrap();
     assert!(!checkout.0.join("chats").join("one.files").exists());
 }
@@ -15065,7 +14665,7 @@ fn a_snapshot_that_cannot_be_taken_is_said_once_and_tried_again() {
             }),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15092,11 +14692,7 @@ fn a_snapshot_that_cannot_be_taken_is_said_once_and_tried_again() {
          > "
     );
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(
         covered,
         [false, false, false, false, true, true],
@@ -15110,13 +14706,7 @@ fn a_snapshot_that_cannot_be_taken_is_said_once_and_tried_again() {
 fn quitting_leaves_the_files_shown_for_a_yes_as_they_are() {
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        edit("a.txt", Some("one\n"), "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([edit("a.txt", Some("one\n"), "agent\n")]);
     let (held, drawn, hints, record) = chat_in(
         &checkout,
         steps,
@@ -15166,29 +14756,28 @@ fn what_an_agent_says_it_changed_where_no_snapshot_covers_is_named() {
         )
     };
     let log = work.join("build.log");
-    let mut steps = opening();
-    steps.extend([
-        prompt("edit"),
-        shell("printf 'x\\n' >a.txt"),
-        shell("printf 'x\\n' >build.log"),
-        shell("printf 'KEY=synthetic\\n' >.env"),
-        shell("printf 'x\\n' >made.txt"),
-        shell("printf 'x\\n' >gen.txt"),
-        shell("printf 'gen.txt\\n' >>.gitignore"),
-        said("t1", &work.join("a.txt").to_string_lossy()),
-        said("t2", &log.to_string_lossy()),
-        said("t3", "/elsewhere/x.txt"),
-        said("t4", "never.txt"),
-        said("t5", ".env"),
-        said("t6", "made.txt"),
-        said("t7", "gen.txt"),
-        // The first again, by another way to it.
-        said("t8", &work.join("../work/a.txt").to_string_lossy()),
-        said("t9", "leads-in"),
-        said("t10", "leads-out"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = one_turn(
+        "edit",
+        [
+            shell("printf 'x\\n' >a.txt"),
+            shell("printf 'x\\n' >build.log"),
+            shell("printf 'KEY=synthetic\\n' >.env"),
+            shell("printf 'x\\n' >made.txt"),
+            shell("printf 'x\\n' >gen.txt"),
+            shell("printf 'gen.txt\\n' >>.gitignore"),
+            said("t1", &work.join("a.txt").to_string_lossy()),
+            said("t2", &log.to_string_lossy()),
+            said("t3", "/elsewhere/x.txt"),
+            said("t4", "never.txt"),
+            said("t5", ".env"),
+            said("t6", "made.txt"),
+            said("t7", "gen.txt"),
+            // The first again, by another way to it.
+            said("t8", &work.join("../work/a.txt").to_string_lossy()),
+            said("t9", "leads-in"),
+            said("t10", "leads-out"),
+        ],
+    );
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
@@ -15197,7 +14786,7 @@ fn what_an_agent_says_it_changed_where_no_snapshot_covers_is_named() {
             typing("> ", "/changes"),
             typing("> ", "/undo"),
             typing("yes or no? ", "no"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15248,16 +14837,15 @@ fn how_a_file_changed_is_shown_or_why_it_is_not() {
     checkout.write("same.txt", "same\n");
     checkout.write(".env", "KEY=one\n");
     checkout.write("sub/in.txt", "in\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("odd"),
-        shell("printf 'KEY=two\\n' >.env"),
-        shell("printf '\\000\\002\\003' >bin.dat"),
-        shell("/bin/chmod 755 run.sh"),
-        shell("printf 'more\\n' >>long.txt"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = one_turn(
+        "odd",
+        [
+            shell("printf 'KEY=two\\n' >.env"),
+            shell("printf '\\000\\002\\003' >bin.dat"),
+            shell("/bin/chmod 755 run.sh"),
+            shell("printf 'more\\n' >>long.txt"),
+        ],
+    );
     let whole = checkout.work().join("run.sh");
     let whole: &'static str = Box::leak(format!("/changes {}", whole.display()).into_boxed_str());
     let (held, _, hints, _) = chat_in(
@@ -15275,7 +14863,7 @@ fn how_a_file_changed_is_shown_or_why_it_is_not() {
             typing("> ", "/changes .env"),
             typing("> ", "/changes nosuch.txt"),
             typing("> ", "/changes sub"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15335,7 +14923,7 @@ fn a_folder_that_becomes_a_working_tree_is_snapshotted_from_then_on() {
             }),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15369,15 +14957,14 @@ fn a_file_no_snapshot_covers_now_is_not_said_to_be_deleted_and_stays_as_it_is() 
                            snapshot covers now";
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("make"),
-        shell("mkdir out"),
-        edit("a.txt", Some("one\n"), "two\n"),
-        edit("out/a.txt", None, "made\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = one_turn(
+        "make",
+        [
+            shell("mkdir out"),
+            edit("a.txt", Some("one\n"), "two\n"),
+            edit("out/a.txt", None, "made\n"),
+        ],
+    );
     let (held, drawn, hints, _) = chat_in(
         &checkout,
         steps,
@@ -15390,7 +14977,7 @@ fn a_file_no_snapshot_covers_now_is_not_said_to_be_deleted_and_stays_as_it_is() 
             typing("> ", "/changes out/a.txt"),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15439,14 +15026,10 @@ fn a_file_no_snapshot_covers_now_is_not_said_to_be_deleted_and_stays_as_it_is() 
 #[test]
 fn a_turn_whose_files_no_snapshot_covers_now_has_nothing_to_put_back() {
     let checkout = Checkout::new();
-    let mut steps = opening();
-    steps.extend([
-        prompt("make"),
-        shell("mkdir out"),
-        edit("out/a.txt", None, "made\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = one_turn(
+        "make",
+        [shell("mkdir out"), edit("out/a.txt", None, "made\n")],
+    );
     let (held, drawn, hints, _) = chat_in(
         &checkout,
         steps,
@@ -15456,7 +15039,7 @@ fn a_turn_whose_files_no_snapshot_covers_now_has_nothing_to_put_back() {
                 checkout.write(".git/info/exclude", "out/\n");
                 vec![line("/undo")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15506,7 +15089,7 @@ fn a_list_of_many_files_is_cut_short_but_never_one_asked_about() {
             }),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15614,7 +15197,7 @@ fn a_file_that_cannot_be_put_back_is_left_and_named() {
                 vec![line("/undo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     lock(0o755);
@@ -15665,16 +15248,8 @@ fn files_that_change_while_a_question_stands_are_not_the_turns() {
     const ASKED: &str = "second, which goes on for long enough that the turn is named by its start";
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([prompt("first"), done(3, "end_turn"), Step::UntilInputCloses]);
-    let (held, ..) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "first"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let steps = one_turn("first", []);
+    let (held, ..) = chat_in(&checkout, steps, in_turn(&["first"]));
     held.unwrap();
 
     let mut steps = opening();
@@ -15694,7 +15269,7 @@ fn files_that_change_while_a_question_stands_are_not_the_turns() {
                 vec![line("yes")]
             }),
             typing("> ", "/changes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15758,18 +15333,17 @@ fn an_undo_is_told_to_an_agent_that_joins_later_and_to_the_one_gone_back_to() {
         &checkout,
         steps,
         vec![("other", "Other", other)],
-        vec![
-            typing("> ", "first"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/other hello"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/fake again"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&[
+            "first",
+            "/undo",
+            "yes",
+            "/other hello",
+            "yes",
+            "/undo",
+            "yes",
+            "/fake again",
+            "yes",
+        ]),
     );
     held.unwrap();
     assert_eq!(checkout.read("a.txt").unwrap(), "one\n");
@@ -15877,7 +15451,7 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
                 grow();
                 vec![line("five")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -15926,11 +15500,7 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
     // Only the first, third and fourth turns were seen as they began, and the
     // third did from the files as they were when what had changed was told.
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(
         covered,
         [
@@ -15953,20 +15523,11 @@ fn what_changes_while_no_snapshot_can_be_taken_is_told_and_no_turn_is_blamed() {
     // Reopened, the chat tells what the last turn left untold, and still has
     // the turns it saw begin: the first by what its agent reported, the
     // fourth, which nothing was reported in, when all is asked for.
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, drawn, hints, record) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "/undo"),
-            typing("yes or no? ", "no"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "no"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["/undo", "no", "/undo all", "yes", "/undo all", "no"]),
     );
     held.unwrap();
     assert!(
@@ -16025,13 +15586,10 @@ fn an_undo_with_no_snapshot_after_it_is_taken_back_once_one_can_be_taken() {
     checkout.write("a.txt", "aaaaaaaaaaaaaaaaaaa\n");
     let big = std::fs::File::create(checkout.work().join("big.bin")).unwrap();
     big.set_len((1 << 28) - 20).unwrap();
-    let mut steps = opening();
-    steps.extend([
-        prompt("shrink"),
-        edit("a.txt", Some("aaaaaaaaaaaaaaaaaaa\n"), "a\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = one_turn(
+        "shrink",
+        [edit("a.txt", Some("aaaaaaaaaaaaaaaaaaa\n"), "a\n")],
+    );
     let (held, drawn, hints, record) = chat_in(
         &checkout,
         steps,
@@ -16044,7 +15602,7 @@ fn an_undo_with_no_snapshot_after_it_is_taken_back_once_one_can_be_taken() {
             }),
             typing("yes or no? ", "yes"),
             typing("> ", "/redo"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16081,18 +15639,8 @@ fn an_undo_with_no_snapshot_after_it_is_taken_back_once_one_can_be_taken() {
     );
 
     std::fs::remove_file(checkout.work().join("b.txt")).unwrap();
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
-    let (held, drawn, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "/undo"),
-            typing("> ", "/redo"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let steps = idle("Fake");
+    let (held, drawn, hints, _) = chat_in(&checkout, steps, in_turn(&["/undo", "/redo", "yes"]));
     held.unwrap();
     assert_eq!(checkout.read("a.txt").unwrap(), "a\n");
     assert!(
@@ -16125,18 +15673,8 @@ fn a_folder_that_is_no_working_tree_any_longer_is_said_when_a_message_is_sent() 
     const NONE: &str = "this folder is not in a Git working tree";
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("printf 'two\\n' >a.txt"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let (held, _, _, _) = chat_in(
-        &checkout,
-        steps,
-        vec![typing("> ", "go"), then("> ", || vec![Event::InputClosed])],
-    );
+    let steps = on_go([shell("printf 'two\\n' >a.txt")]);
+    let (held, _, _, _) = chat_in(&checkout, steps, in_turn(&["go"]));
     held.unwrap();
     std::fs::remove_dir_all(checkout.work().join(".git")).unwrap();
 
@@ -16147,16 +15685,8 @@ fn a_folder_that_is_no_working_tree_any_longer_is_said_when_a_message_is_sent() 
         done(3, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let (held, drawn, hints, record) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "next"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/undo"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let (held, drawn, hints, record) =
+        chat_in(&checkout, steps, in_turn(&["next", "yes", "/undo"]));
     held.unwrap();
     assert_eq!(checkout.read("a.txt").unwrap(), "three\n");
     let said = format!("(no snapshot of the files here could be taken: {NONE})\n");
@@ -16174,11 +15704,7 @@ fn a_folder_that_is_no_working_tree_any_longer_is_said_when_a_message_is_sent() 
         "{hints}"
     );
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(covered, [true, true, false, false], "{record}");
     assert!(checkout.0.join("chats").join("one.files").is_dir());
 }
@@ -16213,7 +15739,7 @@ fn a_turn_that_failed_or_was_stopped_has_its_changes_shown_and_put_back() {
             typing("yes or no? ", "yes"),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16292,7 +15818,7 @@ fn a_commit_between_turns_is_nothing_to_tell_and_is_left_as_it_is() {
             }),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16349,7 +15875,7 @@ fn a_turn_with_no_snapshot_that_changes_nothing_leaves_nothing_to_tell() {
             }),
             typing("> ", "/undo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16382,8 +15908,7 @@ fn a_turn_with_no_snapshot_that_changes_nothing_leaves_nothing_to_tell() {
 // needs one says so.
 #[test]
 fn a_chat_that_is_not_recorded_keeps_no_snapshots_and_says_so() {
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, drawn) = chat(
         steps,
         vec![
@@ -16408,18 +15933,8 @@ fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
     checkout.write("b.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        edit("a.txt", Some("one\n"), "two\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let (held, _, _, _) = chat_in(
-        &checkout,
-        steps,
-        vec![typing("> ", "go"), then("> ", || vec![Event::InputClosed])],
-    );
+    let steps = on_go([edit("a.txt", Some("one\n"), "two\n")]);
+    let (held, _, _, _) = chat_in(&checkout, steps, in_turn(&["go"]));
     held.unwrap();
 
     let large = checkout.work().join("large.bin");
@@ -16444,7 +15959,7 @@ fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
             }),
             typing("> ", "/undo"),
             typing("yes or no? ", "no"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16471,11 +15986,7 @@ fn a_snapshot_that_cannot_be_taken_after_a_yes_is_said_then() {
         "{hints}"
     );
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(covered, [true, true, false, true], "{record}");
 }
 
@@ -16518,7 +16029,7 @@ fn a_turn_begun_unseen_that_ends_as_the_files_were_last_seen_hides_nothing() {
                 checkout.write("c.txt", "mine\n");
                 vec![line("three")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16535,11 +16046,7 @@ fn a_turn_begun_unseen_that_ends_as_the_files_were_last_seen_hides_nothing() {
     );
     assert_eq!(hints.matches("(this turn changed ").count(), 1, "{hints}");
     let rows = lines_of_record(&record);
-    let covered: Vec<bool> = rows
-        .iter()
-        .filter(|row| row.get("by").is_some())
-        .map(|row| row.get("snapshot").is_some())
-        .collect();
+    let covered = snapshot_coverage(&rows);
     assert_eq!(covered, [true, true, false, true, true, true], "{record}");
 }
 
@@ -16620,7 +16127,7 @@ fn snapshots_that_can_no_longer_be_read_are_said_and_nothing_is_put_back_from_th
                 lose(&checkout, &three.borrow());
                 vec![line("yes")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16694,7 +16201,7 @@ fn files_are_not_put_back_when_no_snapshot_of_them_can_be_taken_first() {
                 vec![line("/undo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16750,7 +16257,7 @@ fn a_file_saved_after_an_undo_is_left_by_a_redo() {
             }),
             typing("yes or no? ", "yes"),
             typing("> ", "/redo"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16780,13 +16287,7 @@ fn an_undo_of_a_file_that_is_ignored_by_now_is_taken_back() {
     for saved in [false, true] {
         let checkout = Checkout::new();
         checkout.write("gen.txt", "one\n");
-        let mut steps = opening();
-        steps.extend([
-            prompt("go"),
-            shell("/bin/rm gen.txt; printf 'gen.txt\\n' > .gitignore"),
-            done(3, "end_turn"),
-            Step::UntilInputCloses,
-        ]);
+        let steps = on_go([shell("/bin/rm gen.txt; printf 'gen.txt\\n' > .gitignore")]);
         let mut acts = vec![
             typing("> ", "go"),
             then("> ", || {
@@ -16805,7 +16306,7 @@ fn an_undo_of_a_file_that_is_ignored_by_now_is_taken_back() {
         if !saved {
             acts.push(typing("yes or no? ", "yes"));
         }
-        acts.push(then("> ", || vec![Event::InputClosed]));
+        acts.push(close_chat());
         let (held, _, hints, _) = chat_in(&checkout, steps, acts);
         held.unwrap();
         let (_, redone) = hints.split_once("(/redo takes that back; ").unwrap();
@@ -16829,14 +16330,10 @@ fn a_file_that_only_came_into_view_in_a_turn_is_never_deleted() {
     checkout.write(".gitignore", "draft.txt\nnotes/\n");
     checkout.write("draft.txt", "mine\n");
     checkout.write("notes/a.txt", "mine\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         edit(".gitignore", Some("draft.txt\nnotes/\n"), ""),
         reports("draft.txt", None, "mine\n"),
         edit("made.txt", None, "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let kept = |checkout: &Checkout| {
         for path in ["draft.txt", "notes/a.txt"] {
@@ -16857,7 +16354,7 @@ fn a_file_that_only_came_into_view_in_a_turn_is_never_deleted() {
                 vec![line("/redo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -16895,24 +16392,11 @@ fn a_file_that_only_went_out_of_view_in_a_turn_is_never_deleted() {
     let checkout = Checkout::new();
     checkout.write(".gitignore", "");
     checkout.write("draft.txt", "mine\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        edit(".gitignore", None, "draft.txt\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([edit(".gitignore", None, "draft.txt\n")]);
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/redo"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["go", "/undo all", "yes", "/redo", "yes"]),
     );
     held.unwrap();
     assert_eq!(checkout.read("draft.txt").unwrap(), "mine\n");
@@ -17210,17 +16694,11 @@ fn undo_all_deletes_no_file_that_is_older_than_the_turn() {
         checkout.write(path, held);
     }
     std::fs::write(checkout.0.join("photo.raw"), "raw\n").unwrap();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell(
-            "mkdir data; /bin/mv dist/data.csv data/; /bin/mv .env settings.txt; \
+    let steps = on_go([shell(
+        "mkdir data; /bin/mv dist/data.csv data/; /bin/mv .env settings.txt; \
              /bin/mv ../photo.raw .; /bin/mv old.txt new.txt; /bin/mv again.txt anew.txt; \
              echo made >made.txt",
-        ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    )]);
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
@@ -17232,7 +16710,7 @@ fn undo_all_deletes_no_file_that_is_older_than_the_turn() {
                 vec![line("/undo all")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -17292,14 +16770,7 @@ fn a_file_moved_here_stays_once_a_later_edit_of_it_is_undone() {
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "move"),
-            typing("> ", "add"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/undo all"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["move", "add", "/undo", "yes", "/undo all"]),
     );
     held.unwrap();
     let older = "it is older than that turn, which may have moved it here";
@@ -17333,26 +16804,11 @@ fn undo_all_loses_no_file_that_was_moved_over_another() {
     ] {
         checkout.write(path, held);
     }
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell(
-            "/bin/mv dist/report.csv report.csv; /bin/cp -p from.txt copy.txt; \
+    let steps = on_go([shell(
+        "/bin/mv dist/report.csv report.csv; /bin/cp -p from.txt copy.txt; \
              /bin/chmod +x run.sh; echo two >plain.txt",
-        ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let (held, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    )]);
+    let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go", "/undo all", "yes"]));
     held.unwrap();
     assert!(
         hints.contains(
@@ -17379,13 +16835,7 @@ fn undo_all_loses_no_file_that_was_moved_over_another() {
 fn a_renamed_file_goes_where_its_old_name_is_back() {
     let checkout = Checkout::new();
     checkout.write("old.txt", "words\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("/bin/mv old.txt new.txt"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([shell("/bin/mv old.txt new.txt")]);
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
@@ -17396,7 +16846,7 @@ fn a_renamed_file_goes_where_its_old_name_is_back() {
                 vec![line("/undo all")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -17417,22 +16867,10 @@ fn a_renamed_file_stays_where_its_old_name_cannot_come_back() {
     let checkout = Checkout::new();
     checkout.write(".gitignore", "*.log\n");
     checkout.write("old.txt", "words\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("/bin/mv old.txt new.txt; mkdir old.txt; echo run >old.txt/run.log"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let (held, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo all"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let steps = on_go([shell(
+        "/bin/mv old.txt new.txt; mkdir old.txt; echo run >old.txt/run.log",
+    )]);
+    let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go", "/undo all"]));
     held.unwrap();
     let left = "Nothing of Fake's turn (\"go\") can go back now: new.txt (it is older than that \
                 turn, which may have moved it here), old.txt (a folder with other files in it is \
@@ -17449,15 +16887,11 @@ fn a_file_its_agent_renamed_goes_back() {
     let checkout = Checkout::new();
     checkout.write("old.txt", "one\ntwo\nthree\n");
     std::fs::write(checkout.work().join("a.bin"), b"\xff\x00\xfe").unwrap();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         shell("mkdir sub; sed s/two/TWO/ old.txt >sub/new.txt; rm old.txt"),
         reports_rename("old.txt", "sub/new.txt", &[("two\n", "TWO\n")]),
         shell("/bin/mv a.bin b.bin"),
         reports_rename("a.bin", "b.bin", &[]),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let there = |paths: [&str; 4]| paths.map(|path| checkout.work().join(path).exists());
     let names = ["old.txt", "a.bin", "sub/new.txt", "b.bin"];
@@ -17479,7 +16913,7 @@ fn a_file_its_agent_renamed_goes_back() {
             }),
             typing("yes or no? ", "yes"),
             typing("> ", "/brief fake"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -17577,16 +17011,7 @@ fn a_change_said_again_as_it_is_shown_is_still_its_agents() {
         Some(("one\ntwo", "one\n2")),
     ));
     steps.extend([done(3, "end_turn"), Step::UntilInputCloses]);
-    let (ended, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let (ended, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go", "/undo", "yes"]));
     ended.unwrap();
     assert!(
         hints.contains("(this turn changed 3 files; ") && !hints.contains("did not report"),
@@ -17604,24 +17029,16 @@ fn neither_name_of_a_renamed_file_goes_back_alone() {
     for (theirs, other) in [("old.txt", "new.txt"), ("new.txt", "old.txt")] {
         let checkout = Checkout::new();
         checkout.write("old.txt", "one\ntwo\n");
-        let mut steps = opening();
-        steps.extend([
-            prompt("go"),
+        let steps = on_go([
             shell("sed s/two/TWO/ old.txt >new.txt; rm old.txt"),
             reports_rename("old.txt", "new.txt", &[("two\n", "TWO\n")]),
-            done(3, "end_turn"),
-            Step::UntilInputCloses,
         ]);
-        let ends = vec![typing("> ", "go"), then("> ", || vec![Event::InputClosed])];
+        let ends = in_turn(&["go"]);
         chat_in(&checkout, steps, ends).0.unwrap();
         checkout.write(theirs, "mine\n");
         let was = checkout.read(other);
-        let mut steps = opening();
-        steps.push(Step::UntilInputCloses);
-        let ends = vec![
-            typing("> ", "/undo"),
-            then("> ", || vec![Event::InputClosed]),
-        ];
+        let steps = idle("Fake");
+        let ends = in_turn(&["/undo"]);
         let (held, _, hints, _) = chat_in(&checkout, steps, ends);
         held.unwrap();
         for left in [
@@ -17642,19 +17059,11 @@ fn neither_name_of_a_renamed_file_goes_back_alone() {
 fn a_file_that_holds_something_else_was_not_renamed() {
     let checkout = Checkout::new();
     checkout.write("old.txt", "one\ntwo\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         shell("echo another >new.txt; rm old.txt"),
         reports_rename("old.txt", "new.txt", &[("two\n", "TWO\n")]),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
-    let ends = vec![
-        typing("> ", "go"),
-        typing("> ", "/undo"),
-        then("> ", || vec![Event::InputClosed]),
-    ];
+    let ends = in_turn(&["go", "/undo"]);
     let (held, _, hints, _) = chat_in(&checkout, steps, ends);
     held.unwrap();
     let not = "(2 files changed in this turn in ways Fake did not report; ";
@@ -17673,13 +17082,7 @@ fn an_undo_that_put_nothing_back_is_over() {
         let mode = std::fs::Permissions::from_mode(mode);
         std::fs::set_permissions(checkout.work().join("ro"), mode).unwrap();
     };
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        edit("ro/a.txt", Some("one\n"), "two\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    let steps = on_go([edit("ro/a.txt", Some("one\n"), "two\n")]);
     let (held, drawn, _, _) = chat_in(
         &checkout,
         steps,
@@ -17690,16 +17093,15 @@ fn an_undo_that_put_nothing_back_is_over() {
                 vec![line("/undo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     lock(0o755);
     held.unwrap();
     let none = "(no file was put back: ro/a.txt (Permission denied (os error 13)))\n";
     assert!(drawn.ends_with(none), "{drawn}");
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
-    let ends = vec![then("> ", || vec![Event::InputClosed])];
+    let steps = idle("Fake");
+    let ends = vec![close_chat()];
     let (held, drawn, hints, _) = chat_in(&checkout, steps, ends);
     held.unwrap();
     assert!(
@@ -17716,26 +17118,16 @@ fn an_undo_that_put_nothing_back_is_over() {
 fn a_file_to_put_back_is_named_with_all_that_is_in_its_name() {
     let checkout = Checkout::new();
     checkout.write("a.txt", "mine\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         edit("a\u{200b}.txt", None, "agent\n"),
         edit("b\n  c.txt", None, "agent\n"),
         // A file system may take none that is no text.
         shell("(echo x >\"$(printf 'd\\377')\") 2>/dev/null"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/changes"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "no"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["go", "/changes", "/undo all", "no"]),
     );
     held.unwrap();
     let asked = "changed:\n\
@@ -17763,28 +17155,21 @@ fn a_file_that_became_a_link_is_said_to_have() {
     // Its link holds the same as it did: where it leads.
     checkout.write("same", "a.txt");
     std::os::unix::fs::symlink("a.txt", checkout.work().join("link")).unwrap();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell(
-            "echo two >package.lock; /bin/ln -sf package.lock a.txt; /bin/ln -sf a.txt same; \
+    let steps = on_go([shell(
+        "echo two >package.lock; /bin/ln -sf package.lock a.txt; /bin/ln -sf a.txt same; \
              /bin/rm link; echo two >link",
-        ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    )]);
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/changes"),
-            typing("> ", "/changes a.txt"),
-            typing("> ", "/changes same"),
-            typing("> ", "/changes link"),
-            typing("> ", "/changes package.lock"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&[
+            "go",
+            "/changes",
+            "/changes a.txt",
+            "/changes same",
+            "/changes link",
+            "/changes package.lock",
+        ]),
     );
     held.unwrap();
     assert!(
@@ -17817,23 +17202,8 @@ fn a_folder_that_became_a_link_goes_back() {
     let checkout = Checkout::new();
     checkout.write("data/x.csv", "x\n");
     checkout.write("data/y.csv", "y\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("/bin/mv data ../data; /bin/ln -s ../data data"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let (held, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let steps = on_go([shell("/bin/mv data ../data; /bin/ln -s ../data data")]);
+    let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go", "/undo all", "yes"]));
     held.unwrap();
     assert!(
         hints.contains(
@@ -17858,16 +17228,12 @@ fn a_file_and_a_folder_that_traded_places_go_back() {
     let checkout = Checkout::new();
     checkout.write("x", "a file\n");
     checkout.write("y/z", "in a folder\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         shell("/bin/rm x; mkdir x; /bin/rm -r y"),
         reports("x", Some("a file\n"), ""),
         reports("y/z", Some("in a folder\n"), ""),
         edit("x/child", None, "agent\n"),
         edit("y", None, "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, _, hints, _) = chat_in(
         &checkout,
@@ -17882,7 +17248,7 @@ fn a_file_and_a_folder_that_traded_places_go_back() {
                 vec![line("/redo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -17911,17 +17277,13 @@ fn what_goes_together_goes_back_together_or_stays() {
     for path in ["a.txt", "b.txt", "w", "x"] {
         checkout.write(path, "one\n");
     }
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         shell("/bin/rm w x; mkdir w x"),
         reports("x", Some("one\n"), ""),
         edit("w/child", None, "agent\n"),
         edit("x/child", None, "agent\n"),
         edit("a.txt", Some("one\n"), "agent\n"),
         edit("b.txt", Some("one\n"), "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, _, hints, _) = chat_in(
         &checkout,
@@ -17935,7 +17297,7 @@ fn what_goes_together_goes_back_together_or_stays() {
                 vec![line("/undo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -17967,9 +17329,7 @@ fn an_edit_an_agent_says_failed_is_not_put_back_as_its_own() {
     for path in ["a.txt", "b.txt"] {
         checkout.write(path, "one\n");
     }
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         update(
             "tool_call",
             json!({ "toolCallId": "t1", "kind": "edit", "title": "Edit a.txt",
@@ -17982,19 +17342,8 @@ fn an_edit_an_agent_says_failed_is_not_put_back_as_its_own() {
         ),
         shell("printf 'written\\n' >a.txt"),
         edit("b.txt", Some("one\n"), "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
-    let (held, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go", "/undo", "yes"]));
     held.unwrap();
     assert!(
         hints.contains(
@@ -18019,24 +17368,11 @@ fn a_repository_inside_the_folder_is_left_alone() {
     checkout.write("sub/note.txt", "one\n");
     checkout.git(&["add", "sub/note.txt"]);
     checkout.git(&["init", "--quiet", "sub"]);
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         edit("sub/note.txt", Some("one\n"), "agent\n"),
         edit("a.txt", None, "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
-    let (held, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["go", "/undo all", "yes"]));
     held.unwrap();
     assert_eq!(checkout.read("sub/note.txt").unwrap(), "agent\n");
     assert_eq!(checkout.read("a.txt"), None);
@@ -18085,7 +17421,7 @@ fn a_turn_put_back_by_hand_is_passed_over() {
             }),
             typing("> ", "/redo"),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18112,15 +17448,11 @@ fn an_undo_leaves_the_folders_and_permissions_there_were() {
     checkout.write("secret.txt", "secret\n");
     let secret = checkout.work().join("secret.txt");
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         shell("mkdir made; /bin/rm secret.txt"),
         reports("secret.txt", Some("secret\n"), ""),
         edit("empty/a.txt", None, "agent\n"),
         edit("made/b.txt", None, "agent\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let made = std::cell::Cell::new(false);
     let (held, ..) = chat_in(
@@ -18134,7 +17466,7 @@ fn an_undo_leaves_the_folders_and_permissions_there_were() {
                 vec![line("/undo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18164,8 +17496,7 @@ fn what_a_turn_cut_short_made_private_comes_back_private() {
         .unwrap_err();
     checkout.killed_in_its_turn();
 
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, ..) = chat_in(
         &checkout,
         steps,
@@ -18178,7 +17509,7 @@ fn what_a_turn_cut_short_made_private_comes_back_private() {
                 vec![line("/redo")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18199,26 +17530,21 @@ fn a_change_of_a_line_end_and_an_empty_file_are_shown() {
     checkout.write("last.txt", "one\ntwo");
     checkout.write("ends.txt", "one\r\ntwo\n");
     checkout.write("gone.txt", "");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         shell("printf 'one\\ntwo\\n' >last.txt; printf 'one\\ntwo\\n' >ends.txt"),
         shell("/bin/rm gone.txt; : >new.txt"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, _, hints, _) = chat_in(
         &checkout,
         steps,
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/changes"),
-            typing("> ", "/changes last.txt"),
-            typing("> ", "/changes ends.txt"),
-            typing("> ", "/changes gone.txt"),
-            typing("> ", "/changes new.txt"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&[
+            "go",
+            "/changes",
+            "/changes last.txt",
+            "/changes ends.txt",
+            "/changes gone.txt",
+            "/changes new.txt",
+        ]),
     );
     held.unwrap();
     let within = "> In Fake's turn (\"go\"):\n± ";
@@ -18259,27 +17585,12 @@ fn the_persons_index_is_left_as_it_is_byte_for_byte() {
         .unwrap();
     let index = checkout.work().join(".git").join("index");
     let before = std::fs::read(&index).unwrap();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        edit("b.txt", Some("one\n"), "two\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
+    let steps = on_go([edit("b.txt", Some("one\n"), "two\n")]);
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
-        vec![("other", "Other", other)],
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/changes"),
-            typing("> ", "/brief other"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        idle_other(),
+        in_turn(&["go", "/changes", "/brief other", "/undo", "yes"]),
     );
     held.unwrap();
     assert!(hints.contains("  | AM b.txt\n"), "{hints}");
@@ -18299,16 +17610,10 @@ fn a_hand_over_tells_what_changed_with_no_word_from_the_agent() {
     let checkout = Checkout::new();
     checkout.write("a.txt", "one\n");
     checkout.write("b.txt", "one\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         shell("/bin/rm a.txt"),
         edit("b.txt", Some("one\n"), "two\n"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
     let told = format!(
         "  | \n\
          \x20 | Files the agents changed in this chat; read them in the checkout:\n\
@@ -18322,27 +17627,15 @@ fn a_hand_over_tells_what_changed_with_no_word_from_the_agent() {
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
-        vec![("other", "Other", other)],
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/brief other"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        idle_other(),
+        in_turn(&["go", "/brief other"]),
     );
     held.unwrap();
     assert!(hints.contains(&told), "{hints}");
 
     // The chat reopened tells the same.
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
-    let (held, _, hints, _) = chat_in(
-        &checkout,
-        steps,
-        vec![
-            typing("> ", "/brief"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let steps = idle("Fake");
+    let (held, _, hints, _) = chat_in(&checkout, steps, in_turn(&["/brief"]));
     held.unwrap();
     assert!(hints.contains(&told), "{hints}");
 }
@@ -18374,13 +17667,7 @@ fn files_a_rule_hides_or_shows_are_not_said_to_have_come_or_gone() {
         let checkout = Checkout::new();
         checkout.write(".gitignore", was);
         checkout.write("notes/a.md", "mine\n");
-        let mut steps = opening();
-        steps.extend([
-            prompt("go"),
-            edit(".gitignore", Some(was), is),
-            done(3, "end_turn"),
-            Step::UntilInputCloses,
-        ]);
+        let steps = on_go([edit(".gitignore", Some(was), is)]);
         let (held, drawn, hints, _) = chat_in(
             &checkout,
             steps,
@@ -18417,17 +17704,11 @@ fn a_line_told_before_a_file_was_ignored_names_it_to_no_agent() {
     const OUTSIDE: &str = "Files here changed outside this chat's turns, by the developer, \
                            another chat or a program: ";
     let checkout = Checkout::new();
-    let mut steps = opening();
-    steps.extend([prompt("go"), done(3, "end_turn"), Step::UntilInputCloses]);
-    let among = || {
-        let mut other = opening_as("Other", serde_json::Value::Null);
-        other.push(Step::UntilInputCloses);
-        vec![("other", "Other", other)]
-    };
+    let steps = on_go([]);
     let (held, drawn, hints, _) = chat_in_among(
         &checkout,
         steps,
-        among(),
+        idle_other(),
         vec![
             typing("> ", "go"),
             then("> ", || {
@@ -18442,7 +17723,7 @@ fn a_line_told_before_a_file_was_ignored_names_it_to_no_agent() {
                 checkout.write(".gitignore", "*.key\n");
                 vec![line("/brief other")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18462,17 +17743,9 @@ fn a_line_told_before_a_file_was_ignored_names_it_to_no_agent() {
     named(&hints);
 
     // The same from the record.
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
-    let (held, drawn, hints, _) = chat_in_among(
-        &checkout,
-        steps,
-        among(),
-        vec![
-            typing("> ", "/brief other"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let steps = idle("Fake");
+    let (held, drawn, hints, _) =
+        chat_in_among(&checkout, steps, idle_other(), in_turn(&["/brief other"]));
     held.unwrap();
     assert!(drawn.contains("added customer.key)\n"), "{drawn}");
     named(&hints);
@@ -18497,12 +17770,10 @@ fn nothing_an_agent_says_passes_for_the_developers_words() {
         done(4, &format!("x\n{FORGED}")),
         Step::UntilInputCloses,
     ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
-        vec![("other", "Other", other)],
+        idle_other(),
         vec![
             typing("> ", "one"),
             typing("> ", "/brief other"),
@@ -18530,26 +17801,18 @@ fn nothing_an_agent_says_passes_for_the_developers_words() {
 #[test]
 fn a_hand_over_names_no_file_that_is_ignored_by_then() {
     let checkout = Checkout::new();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("echo key >customer.key; echo words >notes.txt"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
+    let steps = on_go([shell("echo key >customer.key; echo words >notes.txt")]);
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
-        vec![("other", "Other", other)],
+        idle_other(),
         vec![
             typing("> ", "go"),
             then("> ", || {
                 checkout.write(".gitignore", "*.key\n");
                 vec![line("/brief other")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18563,16 +17826,11 @@ fn a_hand_over_names_no_file_that_is_ignored_by_then() {
 
 /// These names have one byte where their printed forms have several.
 fn unreported_files() -> Vec<Step> {
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    on_go([
         shell(r#"echo one >"$(printf 'customer\n.key')"; echo words >notes.txt"#),
         // Some file systems only accept text.
         shell(r#"(echo two >"$(printf 'secret\377.key')") 2>/dev/null"#),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    steps
+    ])
 }
 
 #[test]
@@ -18591,7 +17849,7 @@ fn a_hand_over_checks_ignored_names_before_escaping_them() {
                 vec![line("/other review")]
             }),
             typing("yes or no? ", "yes"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18599,16 +17857,8 @@ fn a_hand_over_checks_ignored_names_before_escaping_them() {
     assert_eq!(prompts.len(), 1);
     assert_eq!(prompts[0].last().unwrap(), "review");
 
-    let mut again = opening();
-    again.push(Step::UntilInputCloses);
-    let (held, _, reopened, _) = chat_in(
-        &checkout,
-        again,
-        vec![
-            typing("> ", "/brief"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
-    );
+    let again = idle("Fake");
+    let (held, _, reopened, _) = chat_in(&checkout, again, in_turn(&["/brief"]));
     held.unwrap();
     for brief in [&hints, &prompts[0][0], &reopened] {
         assert!(
@@ -18632,13 +17882,7 @@ fn a_hand_over_keeps_the_undo_status_of_names_that_need_escaping() {
         &checkout,
         unreported_files(),
         vec![("other", "Other", vec![])],
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo all"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/brief other"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["go", "/undo all", "yes", "/brief other"]),
     );
     held.unwrap();
     let rows = lines_of_record(&record);
@@ -18654,18 +17898,11 @@ fn a_hand_over_keeps_the_undo_status_of_names_that_need_escaping() {
             "{turn}"
         );
     }
-    let mut again = opening();
-    again.push(Step::UntilInputCloses);
+    let again = idle("Fake");
     let (held, _, reopened, _) = chat_in(
         &checkout,
         again,
-        vec![
-            typing("> ", "/brief"),
-            typing("> ", "/redo"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/brief"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["/brief", "/redo", "yes", "/brief"]),
     );
     held.unwrap();
     let (undone, redone) = reopened.split_once("yes or no? ").unwrap();
@@ -18692,16 +17929,10 @@ fn a_hand_over_keeps_the_undo_status_of_names_that_need_escaping() {
 #[test]
 fn a_hand_over_checks_an_unreported_link_and_its_target() {
     let checkout = Checkout::new();
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell(
-            "echo one >public; echo two >hidden; /bin/ln -s public visible-link; \
+    let steps = on_go([shell(
+        "echo one >public; echo two >hidden; /bin/ln -s public visible-link; \
                /bin/ln -s public ignored-link; /bin/ln -s hidden alias",
-        ),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
+    )]);
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
@@ -18712,7 +17943,7 @@ fn a_hand_over_checks_an_unreported_link_and_its_target() {
                 checkout.write(".gitignore", "hidden\nignored-link\n");
                 vec![line("/brief other")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18740,25 +17971,15 @@ fn a_hand_over_checks_an_unreported_link_and_its_target() {
 fn a_hand_over_says_a_link_is_put_back_only_where_it_is() {
     let checkout = Checkout::new();
     checkout.write("a.txt", "old\n");
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
+    let steps = on_go([
         edit("a.txt", Some("old\n"), "new\n"),
         shell("/bin/ln -s a.txt l"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
     ]);
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
         vec![("other", "Other", vec![])],
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/undo"),
-            typing("yes or no? ", "yes"),
-            typing("> ", "/brief other"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        in_turn(&["go", "/undo", "yes", "/brief other"]),
     );
     held.unwrap();
     assert_eq!(checkout.read("a.txt").as_deref(), Some("old\n"));
@@ -18807,17 +18028,11 @@ fn a_hand_over_lists_what_is_uncommitted_and_names_no_private_file() {
         steps.push(edit(path, Some("two\n"), "three\n"));
     }
     steps.extend([done(3, "end_turn"), Step::UntilInputCloses]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
-        vec![("other", "Other", other)],
-        vec![
-            typing("> ", "go"),
-            typing("> ", "/brief other"),
-            then("> ", || vec![Event::InputClosed]),
-        ],
+        idle_other(),
+        in_turn(&["go", "/brief other"]),
     );
     held.unwrap();
     let told = format!(
@@ -18861,8 +18076,6 @@ fn a_hand_over_tells_which_changes_were_put_back_since() {
         done(4, "end_turn"),
         Step::UntilInputCloses,
     ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
     let mut thens = vec![typing("> ", "first"), typing("> ", "second")];
     thens.push(typing("> ", "/brief other"));
     for put in ["/undo", "/redo", "/undo all", "/undo"] {
@@ -18870,9 +18083,8 @@ fn a_hand_over_tells_which_changes_were_put_back_since() {
         thens.push(typing("yes or no? ", "yes"));
         thens.push(typing("> ", "/brief other"));
     }
-    thens.push(then("> ", || vec![Event::InputClosed]));
-    let (held, _, hints, _) =
-        chat_in_among(&checkout, steps, vec![("other", "Other", other)], thens);
+    thens.push(close_chat());
+    let (held, _, hints, _) = chat_in_among(&checkout, steps, idle_other(), thens);
     held.unwrap();
     let at = |name: &str| checkout.work().join(name).display().to_string();
     let told = |a: &str, b: &str, c: &str| {
@@ -18913,26 +18125,18 @@ fn a_hand_over_tells_no_file_as_deleted_that_is_still_there() {
     for path in ["draft.txt", "gone.txt", "note.txt"] {
         checkout.write(path, "one\n");
     }
-    let mut steps = opening();
-    steps.extend([
-        prompt("go"),
-        shell("echo draft.txt >.gitignore; /bin/rm gone.txt"),
-        done(3, "end_turn"),
-        Step::UntilInputCloses,
-    ]);
-    let mut other = opening_as("Other", serde_json::Value::Null);
-    other.push(Step::UntilInputCloses);
+    let steps = on_go([shell("echo draft.txt >.gitignore; /bin/rm gone.txt")]);
     let (held, _, hints, _) = chat_in_among(
         &checkout,
         steps,
-        vec![("other", "Other", other)],
+        idle_other(),
         vec![
             typing("> ", "go"),
             then("> ", || {
                 checkout.write(".gitignore", "draft.txt\nnote.txt\n");
                 vec![line("/brief other")]
             }),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -18962,11 +18166,7 @@ fn killed_in_an_undo(checkout: &Checkout) {
         steps.push(edit(path, Some("one\n"), "agent\n"));
     }
     steps.extend([done(3, "end_turn"), Step::UntilInputCloses]);
-    let (held, _, _, record) = chat_in(
-        checkout,
-        steps,
-        vec![typing("> ", "go"), then("> ", || vec![Event::InputClosed])],
-    );
+    let (held, _, _, record) = chat_in(checkout, steps, in_turn(&["go"]));
     held.unwrap();
     let rows = lines_of_record(&record);
     let after = rows.iter().rfind(|row| row["by"] == "fake").unwrap();
@@ -19034,13 +18234,8 @@ fn an_undo_cut_short_is_finished_with_where_there_is_no_snapshot() {
             }
         }
         for reopened in [true, false] {
-            let mut steps = opening();
-            steps.push(Step::UntilInputCloses);
-            let (held, drawn, _, record) = chat_in(
-                &checkout,
-                steps,
-                vec![then("> ", || vec![Event::InputClosed])],
-            );
+            let steps = idle("Fake");
+            let (held, drawn, _, record) = chat_in(&checkout, steps, vec![close_chat()]);
             held.unwrap();
             let files = ["a.txt", "b.txt", "c.txt"].map(|path| checkout.read(path).unwrap());
             assert_eq!(files, ["one\n", "agent\n", "agent\n"], "{lost}");
@@ -19082,8 +18277,7 @@ fn an_undo_cut_short_is_finished_with_when_the_chat_is_reopened() {
     // And what the person saved since.
     checkout.write("c.txt", "mine\n");
 
-    let mut steps = opening();
-    steps.push(Step::UntilInputCloses);
+    let steps = idle("Fake");
     let (held, drawn, hints, _) = chat_in(
         &checkout,
         steps,
@@ -19102,7 +18296,7 @@ fn an_undo_cut_short_is_finished_with_when_the_chat_is_reopened() {
             typing("> ", "/redo"),
             typing("yes or no? ", "yes"),
             typing("> ", "/redo"),
-            then("> ", || vec![Event::InputClosed]),
+            close_chat(),
         ],
     );
     held.unwrap();
@@ -19161,11 +18355,7 @@ fn spoken(
     let mut other = opening_as("Other", serde_json::Value::Null);
     other.extend(second);
     other.push(Step::UntilInputCloses);
-    let among = Among {
-        seconds: vec![("other-acp", "Other", other)],
-        others: &Vec::new,
-        recorded: false,
-    };
+    let among = Among::new(vec![("other-acp", "Other", other)]);
     let mut typed: Vec<Event> = lines.iter().copied().map(line).collect();
     let beside = answer.map(|answer| vec![("? ", vec![line(answer), Event::InputClosed])]);
     if beside.is_none() {
@@ -19314,8 +18504,7 @@ fn a_model_named_behind_its_agent_is_the_one_that_is_meant() {
         "/other @gamma-2 hi",
         "@other /gamma-2 hi",
     ] {
-        let mut first = opening();
-        first.push(Step::UntilInputCloses);
+        let first = idle("Fake");
         let mut second = opening_as("Other", offering("delta", &theirs));
         second.extend([
             expect_all(&[
@@ -19367,8 +18556,7 @@ fn a_model_named_behind_its_agent_is_the_one_that_is_meant() {
 fn a_question_goes_with_the_agent_it_named() {
     let checkout = Checkout::new();
     let go = checkout.0.join("go");
-    let mut first = opening();
-    first.push(Step::UntilInputCloses);
+    let first = idle("Fake");
     let mut second = opening_as("Other", serde_json::Value::Null);
     second.extend([
         shell("while [ ! -e ../go ]; do /bin/sleep 0.05; done"),
@@ -19383,7 +18571,7 @@ fn a_question_goes_with_the_agent_it_named() {
             std::thread::sleep(Duration::from_millis(700));
             vec![line("yes")]
         }),
-        notes::ends(),
+        close_chat(),
     ];
     let (held, drawn, hints, _) = chat_in_among(
         &checkout,
