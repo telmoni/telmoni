@@ -110,6 +110,7 @@ The screen uses only your terminal's own text colours and leaves its background 
 | Shift+Tab | Picks the next mode of the agent marked `›`. If you cancel a retry to another agent, its pending mode change is discarded. |
 | Page Up, Page Down | Scroll through the chat or a long question |
 | Up, Down | Scroll the chat by a row. In most terminals the mouse wheel does this too |
+| Ctrl+End | Jump to the bottom of the chat and follow new replies. Your draft and cursor stay put |
 | Left, Right, Home, End | Move in what you're typing. Hold Ctrl or Alt with Left or Right to move by a word |
 | Backspace, Delete | Delete a character. Alt+Backspace or Ctrl-W deletes a word |
 | Ctrl-U, Ctrl-K | Delete the whole input, or what's behind the cursor |
@@ -119,7 +120,7 @@ The screen uses only your terminal's own text colours and leaves its background 
 
 When idle, Ctrl-C keeps your draft. The exit hint lasts two seconds on screen, including in the reply reader and details. Another key or a new turn clears it. If the turn you stopped is still stopping, another Ctrl-C closes the chat even after the hint disappears. While the first agent starts, the first press shows the hint and the second exits.
 
-While you read back, the chat keeps your place as agents go on or you resize the terminal. A taller window may show more below your passage. Shrink it again to see the same passage. `PgDn · newer` means there is more below. If an agent shortens or withdraws a reply and you find yourself at the end, `PgDn · follow` means the screen is still holding your place. Scroll down to the end or send a message to follow new output again.
+While you read back, the chat keeps your place as agents go on or you resize the terminal. A taller window may show more below your passage. Shrink it again to see the same passage. When there is more below, `Jump to bottom (ctrl+end) ↓` appears above the message box or in the footer on short screens. If an agent shortens or withdraws a reply and you find yourself at the end, `PgDn · follow` means the screen is still holding your place. Press Ctrl+End, scroll down to the end or send a message to follow new output again.
 
 **Inspect work.** Press Ctrl-O to select the last message, tool call, file diff or hand-off in view. Left and Right move between items. Up, Down, Page Up and Page Down scroll within one. Space opens a `▸` row or closes a `▾` row. Ctrl-O returns to your draft and your place in chat. Rows you opened stay open. A question interrupts browsing.
 

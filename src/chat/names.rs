@@ -185,6 +185,7 @@ Ctrl-C              Stop the turn or cancel a wait. Press again to exit
                     On screen, press again within two seconds or while still stopping
                     With --lines, the warning lasts until you enter a line or a turn starts
 Ctrl-D              Close input on an empty line; an active turn can finish
+Ctrl+End            On the interactive screen, jump to the bottom and follow new replies
 Shift+Tab           On the interactive screen, pick the working agent's next mode";
 
 /// What a line that names an agent or a model asks for.

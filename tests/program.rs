@@ -1968,9 +1968,11 @@ fn the_screen_styles_a_reply_while_it_streams_and_keeps_the_page_being_read() {
         let bottom = |n| format!("\x1b[16;1H\x1b[36m│ \x1b[0mline {n}\x1b[K");
         assert!(chat.frame().contains(&bottom(21)));
         chat.press("draft\x1b[5~", &["PgDn · newer"]);
+        let jump = "Jump to bottom (ctrl+end) ↓";
         let held = |frame: String| {
             assert!(frame.contains("\x1b[1m**Run tests**\x1b[0m"));
             assert!(frame.contains(&bottom(8)), "{frame:?}");
+            assert!(frame.contains(jump));
             assert!(!frame.contains("line 51"));
             assert!(frame.contains("\x1b[18;1H\x1b[1;36m› \x1b[0mdraft\x1b7"));
         };
@@ -1987,6 +1989,11 @@ fn the_screen_styles_a_reply_while_it_streams_and_keeps_the_page_being_read() {
         held(chat.frame());
         chat.press(&"\x1b[6~".repeat(4), &["line 51"]);
         assert!(chat.frame().contains(&bottom(51)));
+        chat.press("\x1b[D\x1b[5~\x1b[5~", &[jump]);
+        chat.press("\x1b[1;5F", &["line 51"]);
+        let frame = chat.frame();
+        assert!(frame.contains(&bottom(51)) && !frame.contains(jump));
+        assert!(frame.contains("draf\x1b7t"));
         chat.press("\x15", &[]);
         chat.quits();
         assert_eq!(prompts(&log), [["go"]]);

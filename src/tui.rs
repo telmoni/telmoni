@@ -59,6 +59,8 @@ fn body_height(height: usize) -> usize {
 /// scrolling back takes the room of the question for a while.
 const SEEN: usize = 3;
 
+const JUMP: &str = "Jump to bottom (ctrl+end) ↓";
+
 /// What the last row says once Ctrl-C has been pressed, and for how long. It
 /// has to go again: one pressed much later is meant for something else.
 const AGAIN: &str = "Ctrl-C again to exit";
@@ -690,8 +692,12 @@ impl View {
             height
         };
         if self.moved == 0
-            && let Some(page) = self.visible.filter(|page| page.width >= 32)
+            && let Some(mut page) = self.visible.filter(|page| page.width >= 32)
         {
+            // A jump to the bottom that is still to be drawn has moved already.
+            if page.newer && self.place.is_none() {
+                page = self.transcript(page.width, page.height, page.roomy).1;
+            }
             if up && !page.older {
                 return;
             }
@@ -736,8 +742,10 @@ impl View {
         }
         let open = !self.questions.is_empty();
         let answering = open || self.displayed.is_some() || self.answering.is_some();
-        if matches!(key, Key::Up | Key::Down | Key::PageUp | Key::PageDown)
-            && !answering
+        if matches!(
+            key,
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown | Key::Bottom
+        ) && !answering
             && self.confirmation.is_none()
         {
             self.replies.moved();
@@ -782,6 +790,10 @@ impl View {
                 self.picks += 1;
                 self.hint.clear();
                 return Some(Event::Typed(line, at));
+            }
+            Key::Bottom => {
+                self.follow();
+                self.above = false;
             }
             Key::PageUp if !open && self.cramped && self.page == 0 && !self.above => {
                 self.above = true;
@@ -867,12 +879,8 @@ impl View {
         let wide = width - 1;
         let roomy = height >= ROOMY;
         let room = body_height(height);
-        let line = roomy.then(|| {
-            Row::of(
-                Paint::DIM,
-                "─".repeat(wide / (1 + usize::from(is_drawn_wide()))),
-            )
-        });
+        let stroke = 1 + usize::from(is_drawn_wide());
+        let line = roomy.then(|| Row::of(Paint::DIM, "─".repeat(wide / stroke)));
         let mut body = Vec::new();
         let mut hint = self.hint.clone();
         let mut answers = false;
@@ -967,7 +975,19 @@ impl View {
         rows.extend(transcript);
         rows.resize(end, Row::default());
         rows.extend(body);
-        rows.extend(line.clone());
+        // Keep the same number of transcript rows when the shortcut appears.
+        let jump = chat.newer && !answers && self.confirmation.is_none();
+        if jump && roomy {
+            let label = format!(" {JUMP} ");
+            let side = "─".repeat((wide - widest(&label)) / (2 * stroke));
+            rows.push(
+                Row::of(Paint::DIM, &side)
+                    .with(Paint::BOLD, label)
+                    .with(Paint::DIM, side),
+            );
+        } else {
+            rows.extend(line.clone());
+        }
         // What was typed last is what is seen of a long line.
         let input = if answers { &self.response } else { &self.draft };
         let [before, after] = [&input.before, &input.after].map(|text| printable(text));
@@ -982,6 +1002,9 @@ impl View {
         let replies = self.replies.shortcut();
         if !answers && self.confirmation.is_none() && hint.is_empty() && self.replies.paused() {
             hint.clone_from(&replies);
+        }
+        if jump && !roomy && hint.is_empty() {
+            hint = JUMP.into();
         }
         let keys = match self.place {
             Some(_) => [
@@ -1446,6 +1469,30 @@ mod tests {
         press(&d, [PageUp]);
         bottom(32, 20);
         assert!(bottom(60, 20).starts_with("│ line 46 "));
+        let small = d.frame(32, 8).unwrap();
+        assert!(small.last().unwrap().to_string().contains(JUMP));
+        press(&d, [PageUp, Key::Bottom]);
+        assert!(bottom(60, 20).starts_with("│ line 59 "));
+        d.say(&source(), Some("a"), "Ada", &numbered(60, 90), false);
+        assert_eq!(bottom(60, 20), "│ line 89");
+
+        // Keys typed ahead of the next frame start from the bottom too, also
+        // where the page on screen has nothing above it.
+        for pages in [2, 9] {
+            for jumps in [true, false] {
+                press(&d, (0..pages).map(|_| PageUp));
+                bottom(60, 20);
+                if jumps {
+                    press(&d, [Key::Bottom]);
+                } else {
+                    enter(&d, "go");
+                }
+                press(&d, [PageUp]);
+                assert_eq!(bottom(60, 20), "│ line 76");
+                press(&d, [PageUp, Key::Bottom, PageUp, PageDown]);
+                assert_eq!(bottom(60, 20), "│ line 89");
+            }
+        }
 
         // Below 14 rows there is no blank row above a message.
         let d = Interactive::new(Duration::ZERO);

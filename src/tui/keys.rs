@@ -32,6 +32,8 @@ pub enum Key {
     Down,
     PageUp,
     PageDown,
+    /// Ctrl+End follows the chat. End alone moves in the draft.
+    Bottom,
     Enter,
 }
 
@@ -154,6 +156,7 @@ fn ended(begun: &[u8], last: u8) -> Option<Key> {
     // One more than the sum of Shift 1, Alt 2, Ctrl 4 and others.
     let held = read.get(1).map_or(0, |held| held.saturating_sub(1));
     let word = held & (2 | 4) != 0;
+    let end = if held & 4 != 0 { Key::Bottom } else { Key::End };
     match (kind, last) {
         (_, b'A') => Some(Key::Up),
         (_, b'B') => Some(Key::Down),
@@ -164,13 +167,14 @@ fn ended(begun: &[u8], last: u8) -> Option<Key> {
         // As rxvt has them with Ctrl.
         (b'O', b'c') => Some(Key::WordRight),
         (b'O', b'd') => Some(Key::WordLeft),
+        (b'[', b'^') if numbers == "8" => Some(Key::Bottom),
         (_, b'H') => Some(Key::Home),
-        (_, b'F') => Some(Key::End),
+        (_, b'F') => Some(end),
         (b'O', b'M') => Some(Key::Enter),
         (b'[', b'Z') => Some(Key::Mode),
         (b'[', b'~') => match read.first()? {
             1 | 7 => Some(Key::Home),
-            4 | 8 => Some(Key::End),
+            4 | 8 => Some(end),
             3 => Some(Key::Delete),
             5 => Some(Key::PageUp),
             6 => Some(Key::PageDown),
@@ -196,5 +200,12 @@ mod tests {
         assert!(!keys.quiet());
         assert!(matches!(keys.take(b'D'), Some(Key::Left)));
         assert!(matches!(keys.take(12), Some(Key::Other)));
+        let mut key = |bytes: &str| bytes.bytes().find_map(|byte| keys.take(byte));
+        for sequence in ["\x1b[1;5F", "\x1b[4;5~", "\x1b[8;5~", "\x1b[8^"] {
+            assert!(matches!(key(sequence), Some(Key::Bottom)));
+        }
+        for sequence in ["\x1b[F", "\x1bOF", "\x1b[4~", "\x1b[8~", "\x05"] {
+            assert!(matches!(key(sequence), Some(Key::End)));
+        }
     }
 }
