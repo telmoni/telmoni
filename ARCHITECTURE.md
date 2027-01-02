@@ -30,12 +30,13 @@ The [line-by-line interface](src/chat/output.rs) writes results to stdout and pr
 | Screen component | Responsibility |
 | --- | --- |
 | [Transcript](src/tui/transcript.rs) | Messages, tool calls and the reader's position as output arrives |
+| [Details](src/tui/details.rs) | Selecting messages, opening tool calls and hand-offs, and choosing what to copy |
 | [Reply reader](src/tui/replies.rs) | Browsing numbered replies by author and comparing two answers while keeping each reading position |
 | [Keys](src/tui/keys.rs) and [input](src/tui/input.rs) | Terminal key sequences, draft text and cursor movement |
 | [Questions](src/tui/question.rs) | Approval focus, request revisions and answers |
 | [Bars](src/tui/bars.rs) | Header, agents, next recipient and footer |
 | [Rows and colours](src/tui/look.rs) and [text](src/text.rs) | Cleaning, measuring and wrapping text, keeping agent output distinct from Telmoni's own words |
-| [Terminal](src/tui/terminal.rs) | Reading keys, drawing changed rows, resizing and restoring the terminal |
+| [Terminal](src/tui/terminal.rs) | Reading keys, drawing changed rows, clipboard requests, resizing and restoring the terminal |
 
 ## Agents and server commands
 

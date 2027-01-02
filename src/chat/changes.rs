@@ -355,7 +355,7 @@ impl Chat<'_> {
                 ));
             };
             let trees = [before.as_str(), after.as_str(), now.as_str()];
-            let lines = match self.drawn_in(store, &path, &step, trees) {
+            let lines = match self.drawn_in(store, &path, &step, trees, screen.live.is_some()) {
                 Ok(lines) => lines,
                 Err(why) => return unread(screen, &why),
             };
@@ -365,7 +365,16 @@ impl Chat<'_> {
                     Err(why) => unread(screen, &why),
                 };
             }
-            return screen.listed(&lines);
+            for (heading, change) in lines {
+                if let Some(live) = screen.live {
+                    live.change(heading, change);
+                } else {
+                    let mut list = vec![(heading, false)];
+                    list.extend(change.into_iter().map(|line| (line, false)));
+                    screen.listed(&list)?;
+                }
+            }
+            return Ok(());
         }
         let read = store.changes(before, after).and_then(|turn| {
             let since = store.changes(after, &now)?;
@@ -470,7 +479,8 @@ impl Chat<'_> {
         path: &Path,
         step: &Step,
         [before, after, now]: [&str; 3],
-    ) -> Result<Vec<(String, bool)>> {
+        whole: bool,
+    ) -> Result<Vec<(String, Vec<String>)>> {
         let notes = |name: &Option<String>| self.files.notes(name.as_ref());
         let known = step.edited.contains(path);
         let mut lines = Vec::new();
@@ -497,9 +507,8 @@ impl Chat<'_> {
                 continue;
             };
             let unsure = self.unsure(noted.0, noted.1, now, &changes);
-            let drawn = drawn(store, change, &unsure.unwrap_or_default());
-            lines.push((heading, false));
-            lines.extend(drawn.into_iter().map(|line| (line, false)));
+            let drawn = drawn(store, change, &unsure.unwrap_or_default(), whole);
+            lines.push((heading, drawn));
         }
         Ok(lines)
     }
@@ -718,7 +727,7 @@ fn unchanged(
 
 /// How the file of `change` differs between the two snapshots that is of, as
 /// lines; or why nothing says that it does, where that is `unsure`.
-fn drawn(store: &Store, change: &Change, unsure: &Unsure) -> Vec<String> {
+fn drawn(store: &Store, change: &Change, unsure: &Unsure, whole: bool) -> Vec<String> {
     let name = shown(&change.path);
     let mut blobs = store.blobs();
     let mut side = |held: &Option<Held>| -> Result<String> {
@@ -744,7 +753,7 @@ fn drawn(store: &Store, change: &Change, unsure: &Unsure) -> Vec<String> {
                 new_text: Some(new),
                 ..FileChange::default()
             },
-            false,
+            whole,
         ),
         Err(why) => vec![
             format!("± {name}"),

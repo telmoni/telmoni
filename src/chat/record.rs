@@ -23,7 +23,7 @@ use crate::acp::text;
 use crate::snapshots::How;
 use crate::text::cut_to;
 use crate::text::printable;
-use crate::tui::Reply;
+use crate::tui::{Handoff, Reply};
 
 /// What is said of a record whose last line has no end.
 const CUT_SHORT: &str = "(⚠ the last line of this chat's record was cut short as the chat ended: \
@@ -183,6 +183,8 @@ pub(super) struct Record {
     /// What is wrong with the record, until the person is told, a line each.
     pub(super) wrong: Vec<String>,
     pub(super) change: Option<Change>,
+    /// Only attempts in the redrawn tail. Never a source for a retry.
+    submitted: HashMap<usize, Option<Handoff>>,
     recording: bool,
     file: Option<std::fs::File>,
     pub(super) path: Option<PathBuf>,
@@ -273,8 +275,7 @@ impl Record {
             Ok(mut file) => {
                 let mut damaged = Vec::new();
                 if let Some(earlier) = &earlier {
-                    let earlier = record_rows(earlier);
-                    record.recall(&earlier.rows);
+                    let earlier = record.reopen(earlier);
                     damaged = newly_damaged(&earlier);
                     record.change = Change::last(&earlier.rows);
                     record.files = Files::replay(&earlier.rows);
@@ -303,7 +304,7 @@ impl Record {
             Err(why) => {
                 // A read-only record still says which agents must review.
                 if let Some(earlier) = earlier {
-                    record.recall(&record_rows(&earlier).rows);
+                    record.reopen(&earlier);
                 }
                 (record, Some(format!("{why}")))
             }
@@ -504,11 +505,33 @@ impl Record {
         }
     }
 
+    /// Keep recovery advice unless the screen already shows this success.
+    pub(super) fn recovery_notice(&self, screen: &Output<'_, '_>) -> Option<String> {
+        let change = self.change.clone()?.standing();
+        if screen.live.is_some()
+            && let Some(index) = change.received_at()
+            && matches!(self.submitted.get(&index), Some(Some(_)))
+        {
+            return None;
+        }
+        Some(change.summary())
+    }
+
+    fn reopen(&mut self, bytes: &[u8]) -> Rows {
+        let mut gaps = BTreeSet::new();
+        let read = read_rows(bytes, |i| {
+            gaps.insert(i);
+        });
+        self.recall(&read.rows, &gaps);
+        read
+    }
+
     /// Takes in the `rows` of a record, as when they were written.
-    fn recall(&mut self, rows: &[Value]) {
+    fn recall(&mut self, rows: &[Value], gaps: &BTreeSet<usize>) {
         let mut said = entries(rows).into_iter();
+        let from = said.len().saturating_sub(REDRAWN);
         let mut handoff = None;
-        for row in rows {
+        for (at, row) in rows.iter().enumerate() {
             self.heed(row);
             if let Some(sent) = row.get("handoff") {
                 handoff = Some(sent);
@@ -516,6 +539,14 @@ impl Record {
             if speaks(row)
                 && let Some(entry) = said.next()
             {
+                let index = self.entries.len();
+                if index >= from
+                    && row.get("attempt").is_some()
+                    && let Entry::Developer { to, text } = &entry
+                {
+                    self.submitted
+                        .insert(index, submitted(rows, gaps, at, to, text));
+                }
                 self.add(entry, row, handoff);
             }
         }
@@ -580,7 +611,7 @@ impl Chat<'_> {
 
     /// Draws the end of a reopened chat, from its record, and whether its agent,
     /// whose session `began` so, has seen that.
-    pub(super) fn redraw(&self, screen: &mut Output<'_, '_>, began: &Began) -> Result<()> {
+    pub(super) fn redraw(&mut self, screen: &mut Output<'_, '_>, began: &Began) -> Result<()> {
         let all = &self.record.entries;
         if all.is_empty() {
             return Ok(());
@@ -602,12 +633,24 @@ impl Chat<'_> {
             let id = from.agent.as_deref().unwrap_or_default();
             match entry {
                 Entry::Developer { to, text } => {
-                    screen.asked_before(id, to, &cut_to(text, 300, &more))?;
+                    screen.asked_before(id, to, &cut_to(text, 300, &more), text)?;
+                    if let (Some(live), Some(sent)) =
+                        (screen.live, self.record.submitted.remove(&index))
+                    {
+                        match sent {
+                            Some(sent) => {
+                                live.sent(sent);
+                            }
+                            None => {
+                                screen.note(&format!("({} · context not kept)", printable(to)))?
+                            }
+                        }
+                    }
                 }
                 Entry::Agent { by, text, .. } => {
                     // ⚠ Its last line can be none of the agent's.
                     let said = from.words(text);
-                    screen.said_before(id, by, &cut_to(said.trim_end(), 1_000, &more))?;
+                    screen.said_before(id, by, &cut_to(said.trim_end(), 1_000, &more), said)?;
                     if !from.own.is_empty() {
                         screen.note(&from.own)?;
                     }
@@ -615,7 +658,7 @@ impl Chat<'_> {
                 Entry::Told(told) if let Some(by) = &from.late => {
                     let (how, said) = told.line.split_once('\n').unwrap_or_default();
                     screen.note(&format!("({})", how.trim_end_matches(':')))?;
-                    screen.said_before(id, by, &cut_to(said, 1_000, &more))?;
+                    screen.said_before(id, by, &cut_to(said, 1_000, &more), said)?;
                 }
                 Entry::Told(told) => {
                     screen.note(&format!("({})", cut_to(&told.line, 1_000, &more)))?;
@@ -642,6 +685,70 @@ impl Chat<'_> {
         }
         screen.note("(the agent has not seen these: they go with your next message, shown first)")
     }
+}
+
+/// Match one attempt within its own journal entries. A retry starts a new
+/// hand-off with its own edited context, even if the message is unchanged.
+fn submitted(
+    rows: &[Value],
+    gaps: &BTreeSet<usize>,
+    at: usize,
+    to: &str,
+    message: &str,
+) -> Option<Handoff> {
+    let line = &rows[at];
+    let id = line.get("attempt")?.as_u64()?;
+    let first = gaps.range(..=at).next_back().copied().unwrap_or(0);
+    let last = gaps.range(at + 1..).next().copied().unwrap_or(rows.len());
+    let before = &rows[first..at];
+    let boundary =
+        |v: &Value| v.get("handoff").is_some() || from_person(v) || v.get("reopened").is_some();
+    let start = before.iter().rposition(boundary)?;
+    let saved = before[start].get("handoff")?;
+    if saved.get("id")?.as_u64()? != id
+        || text(saved, "recipient")? != text(line, "to")?
+        || text(saved, "message")? != message
+    {
+        return None;
+    }
+    let mut context = saved.get("context")?;
+    let mut edited = saved
+        .get("edited")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let matches = |v: &&Value| v.get("change").and_then(Value::as_u64) == Some(id);
+    let mut sending = false;
+    for row in before[start + 1..].iter().filter(matches) {
+        if let Some(value) = row.get("context") {
+            context = value;
+            edited = true;
+        }
+        if let Some(stage) = text(row, "stage") {
+            sending = stage == "sending";
+        }
+    }
+    if !sending || !(context.is_null() || context.is_string()) {
+        return None;
+    }
+    let mut sent = Handoff::new(
+        text(line, "to")?,
+        to,
+        context.as_str(),
+        message,
+        edited,
+        String::new(),
+    );
+    let mut after = rows[at + 1..last]
+        .iter()
+        .take_while(|row| !boundary(row))
+        .filter(matches);
+    let received = after.find_map(|row| match text(row, "stage")? {
+        "received" => Some(true),
+        "rejected" => Some(false),
+        _ => None,
+    });
+    sent.finish(received);
+    Some(sent)
 }
 
 /// The turns a record's rows hold, each signed as it was: the person's
@@ -747,6 +854,12 @@ pub struct Rows {
 /// short, is passed over: it is neither a row nor damage.
 #[must_use]
 pub fn record_rows(holds: &[u8]) -> Rows {
+    read_rows(holds, |_| {})
+}
+
+/// A lost row might have replaced or cleared a proposed context. Remember
+/// the boundary in parsed entries, independently of physical line numbers.
+fn read_rows(holds: &[u8], mut gap: impl FnMut(usize)) -> Rows {
     let mut read = Rows {
         rows: Vec::new(),
         damaged: Vec::new(),
@@ -758,6 +871,7 @@ pub fn record_rows(holds: &[u8]) -> Rows {
             break;
         };
         if row.ends_with(b"!") {
+            gap(read.rows.len());
             continue;
         }
         let whole = serde_json::from_slice::<Value>(row)
@@ -765,10 +879,16 @@ pub fn record_rows(holds: &[u8]) -> Rows {
             .filter(|row| row.as_object().is_some_and(|fields| !fields.is_empty()));
         if whole.is_none() {
             read.damaged.push(index + 1);
+            gap(read.rows.len());
         }
         // What is left of a damaged one, with a sign for each byte that is no text.
         let left = || serde_json::from_str(&String::from_utf8_lossy(row)).ok();
-        read.rows.extend(whole.or_else(left));
+        if let Some(row) = whole {
+            read.rows.push(row);
+        } else if let Some(row) = left() {
+            read.rows.push(row);
+            gap(read.rows.len());
+        }
     }
     read
 }
@@ -883,6 +1003,59 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_uses_its_final_context_and_never_crosses_a_damaged_row() {
+        use crate::tui::{Interactive, Key};
+        let saved = json!({"handoff":{"id":2,"recipient":"a","context":"private","message":"go"}});
+        let edit = json!({"change":2,"context":"replacement"});
+        let sending = json!({"change":2,"stage":"sending"});
+        let attempt = json!({"by":"developer","to":"a","text":"go","attempt":2});
+        let rejected = json!({"change":2,"stage":"rejected"});
+        let reopened = |rows: &str| {
+            let mut record = Record::default();
+            record.reopen(rows.as_bytes());
+            record.submitted.remove(&0).unwrap()
+        };
+        let record = |before: &str, after: &str| {
+            reopened(&format!("{saved}\n{before}\n{sending}\n{attempt}\n{after}"))
+        };
+        let approved = json!({"change":2,"stage":"approved"});
+        assert!(reopened(&format!("{saved}\n{approved}\n{attempt}\n")).is_none());
+        for (field, value) in [
+            ("id", json!(1)),
+            ("recipient", json!("b")),
+            ("message", json!("no")),
+        ] {
+            let mut other = saved.clone();
+            other["handoff"][field] = value;
+            let rows = format!("{other}\n{sending}\n{attempt}\n");
+            assert!(reopened(&rows).is_none(), "different {field}");
+        }
+        assert!(record("damaged", "").is_none());
+        assert!(record("cut!", "").is_none());
+        for (context, result, status, shown) in [
+            (edit.clone(), rejected.to_string(), "unknown", "replacement"),
+            (edit, format!("{rejected}\n"), "rejected", "replacement"),
+            (
+                json!({"change":2,"context":null}),
+                String::new(),
+                "unknown",
+                "message only",
+            ),
+        ] {
+            let d = Interactive::new(std::time::Duration::ZERO);
+            d.sent(record(&context.to_string(), &result).unwrap());
+            d.frame(80, 20);
+            d.key(Key::Details, std::time::Instant::now());
+            d.frame(80, 20);
+            d.key(Key::Text(' '), std::time::Instant::now());
+            let rows = d.frame(80, 20).unwrap();
+            let drawn = rows.iter().map(ToString::to_string).collect::<String>();
+            assert!(drawn.contains(status) && !drawn.contains("private"));
+            assert!(drawn.contains("▾ a") && drawn.contains(shown) && drawn.contains("  | go"));
+        }
+    }
+
+    #[test]
     fn only_public_words_get_a_place_in_replies() {
         use crate::tui::{Interactive, Key};
         let mut record = Record::default();
@@ -893,7 +1066,7 @@ mod tests {
             json!({"told":"notice\nnot an answer"}),
             json!({"by":"a","signed":"A\u{1b}da","text":"ok\u{200b}","stopped":"error: private"}),
             json!({"told":"late\nunsigned","late":"a"}),
-        ]);
+        ], &BTreeSet::new());
         let screen = Interactive::new(std::time::Duration::ZERO);
         screen.replies(6, |i| record.from[i].reply(i + 1, &record.entries[i]));
         screen.replies(6, |_| panic!("read twice"));

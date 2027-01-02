@@ -406,7 +406,36 @@ fn show(path: &Path, interactive: bool) -> Held {
         }
     });
     let drawn = match display {
-        Some(screen) => plain(&screen.frame(240, 80).unwrap()),
+        Some(screen) => {
+            let folded = plain(&screen.frame(240, 80).unwrap());
+            if name.starts_with("fix.") {
+                assert_eq!(folded.matches("│ ▸ ").count(), 5, "{folded}");
+                assert!(!folded.contains("test adds ... ok"));
+                assert!(!folded.contains("│ ± "));
+            }
+            let mut calls = folded.matches("│ ▸ ").count();
+            if calls == 0 {
+                folded
+            } else {
+                let press = |key| {
+                    assert!(screen.key(key, std::time::Instant::now()).is_none());
+                    plain(&screen.frame(240, 80).unwrap())
+                };
+                let mut selected = press(Key::Details);
+                for _ in 0..80 {
+                    if selected.contains("│ ▸ ") {
+                        assert!(press(Key::Text(' ')).contains("│ ▾ "));
+                        calls -= 1;
+                        if calls == 0 {
+                            break;
+                        }
+                    }
+                    selected = press(Key::Left);
+                }
+                assert_eq!(calls, 0, "{name}");
+                press(Key::Details)
+            }
+        }
         None => String::from_utf8(drawn.into_inner().text).unwrap(),
     };
     let drawn = drawn.replace(&folder, FOLDER);

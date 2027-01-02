@@ -123,7 +123,8 @@ pub fn hold(
     // answers of the first is what some keys send.
     io::stderr().write_all("\x1b[?1049h\x1b[2;1H·\x1b[6n".as_bytes())?;
     let mut drawn = Vec::new();
-    let display = Interactive::new(settle);
+    let mut display = Interactive::new(settle);
+    display.clipboard = Some(copy);
     let display = display.with_painter(move |rows| draw(&mut drawn, rows, colour));
     WHOLE.store(true, Ordering::Relaxed);
     let (width, height) = size().context("terminal disconnected")?;
@@ -270,6 +271,46 @@ fn read_keys(display: &Interactive, sender: &Sender<Event>, over: &AtomicBool) -
         }
     }
     Ok(())
+}
+
+/// OSC 52 uses standard padded Base64. Never ask for clipboard contents.
+fn clipboard_request(text: &str) -> String {
+    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut request = String::from("\x1b]52;c;");
+    for chunk in text.as_bytes().chunks(3) {
+        let mut bytes = [0; 4];
+        bytes[1..=chunk.len()].copy_from_slice(chunk);
+        let bits = u32::from_be_bytes(bytes);
+        for i in 0..4 {
+            let index = (bits >> (18 - 6 * i)) & 63;
+            request.push(if i <= chunk.len() {
+                char::from(LETTERS[index as usize])
+            } else {
+                '='
+            });
+        }
+    }
+    request.push_str("\x1b\\");
+    request
+}
+
+fn copy(text: &str) -> io::Result<()> {
+    let request = clipboard_request(text);
+    let before = before();
+    if before.is_none() {
+        return Err(io::Error::other("terminal returned"));
+    }
+    io::stderr().write_all(request.as_bytes())
+}
+
+#[test]
+fn the_clipboard_uses_standard_padded_base64() {
+    for (text, encoded) in [("😀", "8J+YgA=="), ("ab", "YWI="), ("ab~ab?", "YWJ+YWI/")] {
+        assert_eq!(
+            clipboard_request(text),
+            format!("\x1b]52;c;{encoded}\x1b\\")
+        );
+    }
 }
 
 /// Draws those of `rows` that are not as `drawn` has them from the last time, in

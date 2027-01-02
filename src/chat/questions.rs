@@ -454,6 +454,7 @@ impl Chat<'_> {
             screen.settle()?;
         }
         if let Some(Asked::Send(_, delivery)) = &asked {
+            screen.retire_proposal();
             delivery.dropped();
         }
         match asked {

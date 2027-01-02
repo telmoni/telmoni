@@ -41,7 +41,7 @@ pub use seats::Other;
 pub use undo::finish;
 // For the screen.
 pub(crate) use names::{command, stops};
-pub(crate) use output::{lines, question, tool_row};
+pub(crate) use output::{ToolRow, lines, question, tool_row};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write;
@@ -302,6 +302,7 @@ fn run_chat(
     if let Some(why) = unrecorded {
         screen.note(&format!("(this chat is not recorded: {why})"))?;
     }
+    let recovery = chat.record.recovery_notice(&screen);
     chat.redraw(&mut screen, &began)?;
     let seat = chat.seat(chat.current)?;
     if chat.reviews(&seat.id) {
@@ -318,8 +319,8 @@ fn run_chat(
         chat.recover(&mut screen)?;
         chat.look(&mut screen)?;
     }
-    if let Some(change) = chat.record.change.clone() {
-        screen.aside(&change.standing().summary())?;
+    if let Some(line) = recovery {
+        screen.aside(&line)?;
     }
     let mut turn = None;
     let held = hold(&mut chat, &mut screen, &mut turn);
@@ -831,6 +832,9 @@ impl Chat<'_> {
         });
         if let Some(pending) = &awaited {
             self.gone = Some(pending.shown);
+            if matches!(pending.asked, Asked::Send(..)) {
+                screen.retire_proposal();
+            }
             screen.settle()?;
         }
         Ok(self.bound == Some(slot) || awaited.is_some())

@@ -95,6 +95,8 @@ Type a message and press Enter. The agents work in the folder you started in. A 
 
 On a Unix terminal, `--screen` shows streaming replies and updates messages and tool calls in place. The screen needs at least 32 columns and 8 rows. Below 14 rows it leaves out its blank rows and lines. Pipes, redirected output and simple terminals keep the line-by-line chat.
 
+In replies, the screen shows Markdown headings (`#` through `######`) and `**bold phrases**` in bold. It uses the agent's colour for inline code between single backticks and code blocks fenced with three backticks. You can read incomplete lines immediately. The markers stay visible, including in the Ctrl-G reader and with `NO_COLOR`.
+
 The top of the screen shows the version, the folder and what is happening. Below that is every agent in the chat with its model. `›` marks the next recipient, `●` an agent that has joined, `○` one that hasn't started, and `✎ can edit` the agent that may change files. An approved `/retry` points to its recipient even while another agent finishes work. When the chat is idle, the next recipient gets the edit sign only if it can write in the folder. The sign disappears while another chat holds the folder and returns when it is free, even if you stopped waiting. A narrow window leaves out models and idle agents first. An empty chat lists commands to start with.
 
 Each agent has a colour for its name, the bar beside its words and the `›` in the message box. An agent's words and tool calls always have that bar, so they can't pass for yours or Telmoni's. Telmoni's own warnings don't. While a question is open, the box says `Answer ›` instead. Under the box are the mode on the left, and the agent, model and effort on the right. `Ask → Plan` means the agent still has to take the mode you picked, and `(not confirmed)` that it never said it did.
@@ -104,6 +106,8 @@ The screen uses only your terminal's own text colours and leaves its background 
 | Key | What it does |
 | --- | --- |
 | Ctrl-G | Opens the reply reader, returns to chat or resumes a paused comparison |
+| Ctrl-O | Inspect a message, tool call, file diff or hand-off. Press again to return to chat |
+| Ctrl-Y | Request a copy of the selected text in Ctrl-O or the focused answer in Ctrl-G |
 | Shift+Tab | Picks the next mode of the agent marked `›`. If you cancel a retry to another agent, its pending mode change is discarded. |
 | Page Up, Page Down | Scroll through the chat or a long question |
 | Up, Down | Scroll the chat by a row. In most terminals the mouse wheel does this too |
@@ -114,7 +118,17 @@ The screen uses only your terminal's own text colours and leaves its background 
 | Ctrl-C | Stops a turn |
 | Ctrl-\ | Ends the chat, also during a turn. Press it again if the chat doesn't end |
 
-While you read back, the chat stays where you are as agents go on, and `PgDn · newer` shows that there is more below. Sending a message takes you to the end.
+While you read back, the chat keeps your place as agents go on or you resize the terminal. A taller window may show more below your passage. Shrink it again to see the same passage. `PgDn · newer` means there is more below. If an agent shortens or withdraws a reply and you find yourself at the end, `PgDn · follow` means the screen is still holding your place. Scroll down to the end or send a message to follow new output again.
+
+**Inspect work.** Press Ctrl-O to select the last message, tool call, file diff or hand-off in view. Left and Right move between items. Up, Down, Page Up and Page Down scroll within one. Space opens a `▸` row or closes a `▾` row. Ctrl-O returns to your draft and your place in chat. Rows you opened stay open. A question interrupts browsing.
+
+Open a tool call to see its command, reported edits and public output. Warnings stay visible when you close it. In an open call, Tab cycles through the command and each file diff. Additions have a green `+` and removals a red `-`. For `/changes FILE` you can select the turn's changes and the changes since then separately.
+
+**Copy.** Ctrl-Y copies the labelled message, command or file diff. A message keeps its Markdown and line breaks. If tools split an answer, use Ctrl-G to copy the whole numbered reply. A command keeps its arguments and shows hidden controls as escapes. A copied diff is for reading, with its path and change signs. It may not apply as a Git patch.
+
+`Copy requested` means Telmoni sent an OSC 52 clipboard request. Some terminals and multiplexers ignore it. Telmoni never reads your clipboard. If the text exceeds 64 KiB, Telmoni leaves it on screen and sends nothing.
+
+**Check a hand-off.** When approval is needed you can scroll through the proposed context and message before answering. After dispatch a single row names the recipient, summarises the context and shows whether delivery is pending, received, rejected or unknown. Open it to see the submitted blocks, including any edits, in order. Later exclusions affect future sharing. Your local history still shows what went out. Reopening a chat restores recorded hand-offs alongside the last six entries. Tool output is available only in the live chat.
 
 **Read and compare replies.** Press Ctrl-G to open the newest numbered reply. Tab cycles between All and the authors in order of their first reply. Left and Right jump between matching replies. You can read full answers even when reopening a chat shows only a short extract. A reply becomes available when it gets a `/thread` number. Words recorded after the turn get a separate number and the label `after turn`. An interrupted answer with text is marked `partial`.
 

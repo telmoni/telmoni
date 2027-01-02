@@ -19,6 +19,8 @@ pub enum Key {
     End,
     Next,
     Replies,
+    Details,
+    Copy,
     /// Another mode of the agent that the next message goes to.
     Mode,
     /// The terminal draws signs twice as wide that most draw as wide as any.
@@ -100,8 +102,10 @@ impl Keys {
             6 => Some(Key::Right),
             7 => Some(Key::Replies),
             11 => Some(Key::Rest),
+            15 => Some(Key::Details),
             21 => Some(Key::Clear),
             23 => Some(Key::Word),
+            25 => Some(Key::Copy),
             0..=31 => None,
             _ => {
                 self.character.push(byte);

@@ -1608,6 +1608,28 @@ impl Shown {
         read_until(&self.screen, "\x1b[?2026l")
     }
 
+    fn copies(&mut self, payload: &str) {
+        assert!(!self.frame().contains("\x1b]52;"));
+        self.press("\x19", &["Copy requested"]);
+        assert_eq!(self.drawn.matches("\x1b]52;").count(), 1);
+        assert!(
+            self.drawn.contains(&format!("\x1b]52;c;{payload}\x1b\\")),
+            "{:?}",
+            self.drawn
+        );
+        assert!(!self.frame().contains("\x1b]52;"));
+    }
+
+    fn resize(&mut self, tty: &Path, height: &str, width: &str) {
+        let name = std::fs::read_to_string(tty).unwrap();
+        let resized = Command::new("/bin/stty")
+            .args(["-F", name.trim(), "rows", height, "cols", width])
+            .status()
+            .unwrap();
+        assert!(resized.success());
+        self.press("", &[&format!("\x1b[{height};1H")]);
+    }
+
     fn until(&mut self, parts: &[&str]) {
         self.wait_for(|drawn| parts.iter().all(|part| drawn.contains(part)));
     }
@@ -1724,19 +1746,26 @@ fn the_screen_compares_replies_without_sending_them() {
         &["Send it to Other?", "Answer ›"],
     );
     chat.types("yes\n", &["2 replies"]);
+    let folded = chat.frame();
+    assert!(folded.contains("▸ Other · history"), "{folded:?}");
+    assert!(!folded.contains("would be sent") && !folded.contains("  | review"));
+    chat.press("\x0f\x1b[D", &["Hand-off"]);
+    chat.frame();
+    chat.press(" ", &["▾ Other"]);
+    let start = chat.frame();
+    chat.press("\x1b[6~", &["  | review"]);
+    let detail = start + &chat.frame();
+    assert!(detail.contains("hello") && !detail.contains("private answer"));
+    chat.press("\x0f", &["2 replies"]);
+    chat.frame();
     chat.press(
         "my daft\x1b[D\x1b[D\x1b[D\x07\x1b[D \x1b[C ",
         &["Compare A and B"],
     );
     for small in [false, true] {
         if small {
-            let name = std::fs::read_to_string(&tty).unwrap();
-            let resized = Command::new("/bin/stty")
-                .args(["-F", name.trim(), "rows", "8", "cols", "32"])
-                .status()
-                .unwrap();
-            assert!(resized.success());
-            chat.press("", &["\x1b[8;1HCompare A and B"]);
+            chat.resize(&tty, "8", "32");
+            assert!(chat.drawn.contains("\x1b[8;1HCompare A and B"));
         }
         let both = chat.frame();
         assert_eq!(both.contains("│ final word"), !small);
@@ -1751,6 +1780,12 @@ fn the_screen_compares_replies_without_sending_them() {
             "Ctrl-G back",
         ] {
             assert!(both.contains(part), "{both:?}");
+        }
+        if !small {
+            chat.copies("c2Vjb25kIGFuc3dlcg==");
+            chat.press("\x1b[D", &["* A  #2"]);
+            chat.copies("cHJpdmF0ZSBhbnN3ZXIKZmluYWwgd29yZA==");
+            chat.press("\x1b[C", &["* B  #4", "Compare A and B"]);
         }
     }
     chat.press("\x07", &["› my d\x1b7aft"]);
@@ -1778,8 +1813,154 @@ fn the_screen_compares_replies_without_sending_them() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn the_screen_copies_the_selected_command_and_each_snapshot_diff() {
+    use support::{Step, done, edit, expect, opening, prompts, update};
+    let sandbox = Sandbox::new();
+    sandbox.checkout();
+    let file = sandbox.work().join("a.txt");
+    let log = sandbox.root.join("sent");
+    std::fs::write(&file, "old\n").unwrap();
+    let mut steps = opening();
+    steps.extend([
+        Step::Keep(log.clone()),
+        expect("hello"),
+        update(
+            "tool_call",
+            serde_json::json!({"toolCallId":"cmd","kind":"execute","title":"check",
+            "rawInput":{"command":"printf 'hi'  \nexit\t0"},"status":"completed"}),
+        ),
+        edit("long", None, &("n\n".repeat(400) + "END\n")),
+        edit("a.txt", Some("old\n"), "new\n"),
+        done(3, "end_turn"),
+        Step::UntilInputCloses,
+    ]);
+    let path = added_agent(&sandbox, &steps);
+    let mut chat = Shown::new(&sandbox, &path, "chat --screen");
+    chat.until(&["› Fake"]);
+    chat.press("hello\n", &["Finished"]);
+    let folded = chat.frame();
+    assert!(
+        folded.contains("▸ $ printf") && !folded.contains("+ new"),
+        "{folded:?}"
+    );
+    chat.press("draft\x0f", &["Tool · Space opens"]);
+    chat.frame();
+    chat.press(" ", &["Diff 1/1"]);
+    let edit = chat.frame();
+    assert!(
+        edit.contains("\x1b[31m  - old") && edit.contains("\x1b[32m  + new"),
+        "{edit:?}"
+    );
+    chat.press("\x1b[D", &["Tool · Space opens"]);
+    chat.frame();
+    chat.press(" ", &["Diff 1/1"]);
+    chat.press(&"\x1b[6~".repeat(20), &["+ END"]);
+    chat.press("\x1b[D", &["Tool · Space opens"]);
+    chat.frame();
+    chat.press(" ", &["* Command"]);
+    chat.copies("cHJpbnRmICdoaScgIApleGl0CTA=");
+    chat.press("\x1b[D", &["Message · You"]);
+    chat.copies("aGVsbG8=");
+    chat.press("\x0f", &["draft"]);
+    chat.frame();
+    std::fs::write(file, "hand\n").unwrap();
+    chat.press("\x15/changes a.txt\n", &["Since then:", "+ hand"]);
+    // Let the screen publish the new page before Ctrl-O selects from it.
+    chat.frame();
+    chat.press("\x0f", &["* Diff"]);
+    chat.copies("wrEgYS50eHQKICAtIG5ldwogICsgaGFuZA==");
+    chat.press("\x1b[D", &["* Diff"]);
+    chat.copies("wrEgYS50eHQKICAtIG9sZAogICsgbmV3");
+    chat.press("\x0f", &["Since then:"]);
+    chat.frame();
+    let long = sandbox.work().join("long");
+    std::fs::write(long, "m\n".repeat(400) + "LAST\n").unwrap();
+    chat.press("/changes long\n", &["+ LAST"]);
+    chat.quits();
+    assert_eq!(prompts(&log), [["hello"]]);
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_file(file: &Path) -> support::Step {
+    let path = support::quoted(&file.to_string_lossy());
+    support::shell(&format!("until [ -e {path} ]; do /bin/sleep 0.05; done"))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_styles_a_reply_while_it_streams_and_keeps_the_page_being_read() {
+    use support::{Step, begun, over, prompts, says};
+    for v2 in [false, true] {
+        let sandbox = Sandbox::new();
+        let log = sandbox.root.join("prompts");
+        let wait = |name| wait_for_file(&sandbox.root.join(name));
+        let release = |name| std::fs::write(sandbox.root.join(name), "").unwrap();
+        let lines = |a, b| (a..b).map(|n| format!("line {n}\n")).collect::<String>();
+        let mut steps = vec![Step::Keep(log.clone())];
+        steps.extend(begun(v2));
+        steps.extend([
+            says("head", "**Run"),
+            wait("close"),
+            says("head", " tests**"),
+            wait("more"),
+            says("tail", &lines(0, 22)),
+            wait("grow"),
+            says("tail", &lines(22, 52)),
+            says("head", " checked"),
+            wait("end"),
+            over(v2, 3, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        let path = added_agent(&sandbox, &steps);
+        let tty = sandbox.root.join("tty");
+        let begin = format!(
+            "/usr/bin/tty >'{}'; unset NO_COLOR; export TERM=xterm TELMONI_ACP_V2={}; /bin/stty rows 20 cols 120",
+            tty.display(),
+            u8::from(v2)
+        );
+        let mut chat = Shown::start(&sandbox, &path, &begin, "chat --screen");
+        chat.until(&["› Fake"]);
+        chat.press("go\n", &["**Run"]);
+        assert!(chat.frame().contains("\x1b[0m**Run\x1b[K"));
+        release("close");
+        chat.until(&["tests**"]);
+        let frame = chat.frame();
+        assert!(frame.contains("Working"));
+        assert!(frame.contains("\x1b[1m**Run tests**\x1b[0m"), "{frame:?}");
+        release("more");
+        chat.until(&["line 21"]);
+        let bottom = |n| format!("\x1b[16;1H\x1b[36m│ \x1b[0mline {n}\x1b[K");
+        assert!(chat.frame().contains(&bottom(21)));
+        chat.press("draft\x1b[5~", &["PgDn · newer"]);
+        let held = |frame: String| {
+            assert!(frame.contains("\x1b[1m**Run tests**\x1b[0m"));
+            assert!(frame.contains(&bottom(8)), "{frame:?}");
+            assert!(!frame.contains("line 51"));
+            assert!(frame.contains("\x1b[18;1H\x1b[1;36m› \x1b[0mdraft\x1b7"));
+        };
+        held(chat.frame());
+        chat.resize(&tty, "40", "60");
+        assert!(chat.frame().contains("line 21"));
+        chat.resize(&tty, "20", "120");
+        held(chat.frame());
+        release("grow");
+        chat.until(&["checked"]);
+        held(chat.frame());
+        release("end");
+        chat.until(&["Finished"]);
+        held(chat.frame());
+        chat.press(&"\x1b[6~".repeat(4), &["line 51"]);
+        assert!(chat.frame().contains(&bottom(51)));
+        chat.press("\x15", &[]);
+        chat.quits();
+        assert_eq!(prompts(&log), [["go"]]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn the_screen_keeps_what_an_agent_says_once_its_turn_is_over() {
-    use support::{Step, begun, over, says, shell, update, within};
+    use support::{Step, begun, over, says, update, within};
     for v2 in [false, true] {
         let sandbox = Sandbox::new();
         let late = sandbox.root.join("continue");
@@ -1792,10 +1973,7 @@ fn the_screen_keeps_what_an_agent_says_once_its_turn_is_over() {
             ),
             says("m", "On it.\n"),
             over(v2, 3, "end_turn"),
-            shell(&format!(
-                "until [ -e '{}' ]; do /bin/sleep 0.05; done",
-                late.display()
-            )),
+            wait_for_file(&late),
             says("late", "The answer is 42.\n"),
             Step::UntilInputCloses,
         ]);
@@ -1848,40 +2026,56 @@ fn a_reopened_screen_can_compare_an_old_full_reply_with_a_partial_one() {
     let mut steps = answering(
         &sandbox.root.join("kept"),
         named("Former"),
-        &[&long, "two", "three"],
+        &[&long, &long.replace("ORIGINAL", "SECOND"), "three"],
     );
     steps.pop();
     steps.extend([
         expect("four"),
-        chunk("partial words"),
+        chunk("**partial words**"),
         done(6, "cancelled"),
         Step::UntilInputCloses,
     ]);
     let path = added_agent(&sandbox, &steps);
-    let out = typed(&sandbox, &["chat"], &path, b"one\ntwo\nthree\nfour\n");
+    let asked = format!("one\n{}LASTWORD\nthree\nfour\n", "y ".repeat(200));
+    let out = typed(&sandbox, &["chat"], &path, asked.as_bytes());
     assert!(out.status.success(), "{out:?}");
     let mut again = named("Renamed");
     again.push(Step::UntilInputCloses);
     plant_agent(&sandbox.root.join("bin/opencode"), &again);
     let id = sandbox.held();
-    let mut chat = Shown::new(&sandbox, &path, &format!("resume {id} --screen"));
+    let begin = "unset NO_COLOR; export TERM=xterm; /bin/stty rows 48 cols 110";
+    let mut chat = Shown::start(&sandbox, &path, begin, &format!("resume {id} --screen"));
     chat.until(&["Renamed", "last 6", "4 replies"]);
-    assert!(!chat.frame().contains("END OF ORIGINAL"));
+    let excerpt = chat.frame();
+    let styled = "\x1b[1m**partial words**\x1b[0m";
+    assert!(excerpt.contains("/thread 3") && excerpt.contains("/thread 4"));
+    assert!(!excerpt.contains("END OF ORIGINAL"));
+    assert!(!excerpt.contains("END OF SECOND") && !excerpt.contains("LASTWORD"));
+    assert!(excerpt.contains(styled));
     chat.press("\x07 \x1b[D\x1b[D\x1b[D \x1b[6~", &["Compare A and B"]);
     let both = chat.frame();
     for part in ["#8 ", "Former", "partial words", "#2 ", "END OF ORIGINAL"] {
         assert!(both.contains(part), "{both:?}");
     }
+    assert!(both.contains(styled));
     assert_eq!(both.matches("Former").count(), 2);
     assert!(!both.contains("its turn ended"));
     chat.press("\x07", &["4 replies"]);
+    chat.frame();
+    let back = "\x1b[D";
+    let keys = format!("\x0f{}", back.repeat(4));
+    chat.press(&keys, &["Message · Former"]);
+    assert!(chat.frame().contains("END OF SECOND"));
+    chat.press(back, &["Message · You"]);
+    assert!(chat.frame().contains("LASTWORD"));
+    chat.press("\x0f", &["4 replies"]);
     chat.quits();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn the_screen_resumes_both_answers_and_the_scrolled_chat_after_a_queued_message() {
-    use support::{Step, chunk, done, expect, opening, opening_as, shell};
+    use support::{Step, chunk, done, expect, opening, opening_as};
     for handoff in [false, true] {
         let sandbox = Sandbox::new();
         std::fs::write(sandbox.work().join("notes.md"), "notes").unwrap();
@@ -1896,10 +2090,7 @@ fn the_screen_resumes_both_answers_and_the_scrolled_chat_after_a_queued_message(
         steps.extend([
             expect("third"),
             chunk(&body),
-            shell(&format!(
-                "until [ -e '{}' ]; do /bin/sleep 0.05; done",
-                release.display()
-            )),
+            wait_for_file(&release),
             done(5, "end_turn"),
         ]);
         if !handoff {
@@ -1982,6 +2173,100 @@ fn handoff_cut_short(sandbox: &Sandbox) -> (String, String) {
     let asked = stderr(&begun);
     assert!(asked.contains("? Send it to Other?"), "{asked}");
     (path, sandbox.held())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_screen_reopens_the_blocks_of_an_edited_retry() {
+    use support::{
+        Step, expect, opening, opening_as, opening_v2, over, plant_agent, prompts, says, state,
+        taken,
+    };
+    for v2 in [false, true] {
+        let sandbox = Sandbox::new();
+        let (path, id) = handoff_cut_short(&sandbox);
+        let log = sandbox.root.join("sent");
+        let start = |name| {
+            if v2 {
+                opening_v2(name)
+            } else {
+                opening_as(name, serde_json::Value::Null)
+            }
+        };
+        let mut fake = if v2 { opening_v2("Fake") } else { opening() };
+        fake.push(Step::UntilInputCloses);
+        plant_agent(&sandbox.root.join("bin/opencode"), &fake);
+        let mut other = start("Other");
+        other.extend([Step::Keep(log.clone()), expect("review it")]);
+        if v2 {
+            other.extend([taken(3, "u1"), state("running", None)]);
+        }
+        other.extend([
+            says("m", "checked"),
+            over(v2, 3, "end_turn"),
+            Step::UntilInputCloses,
+        ]);
+        plant_agent(&sandbox.root.join("other"), &other);
+        let begin = format!(
+            "export TERM=xterm TELMONI_ACP_V2={}; /bin/stty rows 32 cols 120",
+            u8::from(v2)
+        );
+        let resume = || Shown::start(&sandbox, &path, &begin, &format!("resume {id} --screen"));
+        let mut chat = resume();
+        chat.until(&["/retry previews"]);
+        chat.types("/retry\n", &["Answer › "]);
+        chat.types("edit\n", &["change it in"]);
+        let context = if v2 { "" } else { "first line\n\nlast line\n" };
+        let file = sandbox
+            .telmoni_dir()
+            .join("chats")
+            .join(format!("{id}.handover.md"));
+        std::fs::write(file, context).unwrap();
+        chat.types(
+            "yes\n",
+            &[if v2 {
+                "nothing goes before"
+            } else {
+                "last line"
+            }],
+        );
+        assert!(prompts(&log).is_empty());
+        chat.types("yes\n", &["checked", "received"]);
+        let sent = prompts(&log);
+        assert_eq!(sent.len(), 1);
+        let expected = if v2 {
+            vec!["review it"]
+        } else {
+            vec![context, "review it"]
+        };
+        assert_eq!(sent[0], expected);
+        let check = |mut chat: Shown| {
+            let folded = chat.frame();
+            let label = if v2 { "message only" } else { "edited context" };
+            assert!(folded.contains(&format!("▸ Other · {label}")), "{folded:?}");
+            assert!(!folded.contains("last line") && !folded.contains("Saved message:"));
+            chat.press("\x0f\x1b[D", &["Hand-off"]);
+            chat.frame();
+            chat.press(" ", &["▾ Other", "  | review it"]);
+            let detail = chat.frame();
+            let quoted: Vec<_> = detail
+                .split("\x1b[K")
+                .filter_map(|row| row.split_once("  | ").map(|(_, s)| s))
+                .collect();
+            let blocks: Vec<_> = sent[0].iter().flat_map(|s| s.split('\n')).collect();
+            assert_eq!(quoted, blocks, "{detail:?}");
+            chat.press("\x0f", &["checked"]);
+            chat.quits();
+        };
+        check(chat);
+        let mut idle = start("Other");
+        idle.push(Step::UntilInputCloses);
+        plant_agent(&sandbox.root.join("other"), &idle);
+        let mut chat = resume();
+        chat.until(&["checked", "received"]);
+        assert!(!chat.frame().contains("last handoff"));
+        check(chat);
+    }
 }
 
 // While an approved retry waits for the folder, which another chat has, the screen

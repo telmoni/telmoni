@@ -59,11 +59,45 @@ const LABELS: &str = "Put a constraint, a decision, an approach you reject, an o
                       keeps those lines for whoever works next. `Decision 3:` corrects \
                       the one with that number. Only the developer sets the objective.";
 
+/// Categories actually included in the final, filtered hand-off.
+#[derive(Default)]
+pub(super) struct Shared {
+    history: bool,
+    notes: bool,
+    corrections: bool,
+    files: bool,
+    undo: bool,
+    duplicate: bool,
+}
+
+impl Shared {
+    pub(super) fn summary(&self) -> String {
+        [
+            (self.history, "history"),
+            (self.notes, "notes"),
+            (self.corrections, "corrections"),
+            (self.files, "files"),
+            (self.undo, "undo/redo"),
+            (self.duplicate, "possible duplicate"),
+        ]
+        .into_iter()
+        .filter_map(|(sent, label)| sent.then_some(label))
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
 impl Chat<'_> {
     /// What `seat` would be sent to catch up on what it missed: built from
     /// the record, with no model. None when it has missed nothing.
     pub(super) fn hand_over(&self, seat: &Seat) -> Option<String> {
-        self.hand_over_to(&seat.id, &seat.standing.seen, &[], false)
+        self.hand_over_to(
+            &seat.id,
+            &seat.standing.seen,
+            &[],
+            false,
+            &mut Shared::default(),
+        )
     }
 
     /// What the agent `id`, which knows `seen` of the chat, has missed and is
@@ -116,6 +150,7 @@ impl Chat<'_> {
         seen: &Seen,
         again: &[usize],
         uncertain: bool,
+        shared: &mut Shared,
     ) -> Option<String> {
         let record = &self.record;
         let told = |index: usize| {
@@ -181,6 +216,8 @@ impl Chat<'_> {
                  it got is not known. Check what is already done before doing it again.\n",
             );
         }
+        shared.duplicate = uncertain;
+        shared.notes = !retired.is_empty();
         text.push_str(&retired);
         if missed.is_empty() && !pending {
             return Some(text);
@@ -203,11 +240,12 @@ impl Chat<'_> {
             .is_some_and(|(number, _)| *number <= seen.through);
         if seen.nothing() || record.notes.changed > seen.through || included {
             let updated = self.updated_notes(&numbers, &restored, seen);
-            text.push_str(&self.what_stands(id, Some(&updated), omitted));
+            text.push_str(&self.what_stands(id, Some(&updated), omitted, shared));
         }
         if seen.nothing()
             && let Some(task) = self.task(id, told)
         {
+            shared.history = true;
             text.push_str(&task);
         }
         if !missed.is_empty() {
@@ -216,7 +254,7 @@ impl Chat<'_> {
             } else {
                 "\nWhat happened since you last spoke, in order:\n"
             });
-            text.push_str(&self.told_of(&missed, &shapes, id, false));
+            text.push_str(&self.told_of(&missed, &shapes, id, false, shared));
         }
         let copy = self.copy_of(id).filter(|path| path.is_file());
         let new = left_out.iter().filter(|(index, _)| *index >= seen.through);
@@ -228,6 +266,7 @@ impl Chat<'_> {
                 if new == 1 { "it" } else { "them" }
             ));
         }
+        shared.files |= !files.is_empty();
         text.push_str(&files);
         if let Some(path) = copy {
             text.push_str(&format!(
@@ -397,6 +436,7 @@ impl Chat<'_> {
         id: &str,
         updated: Option<&BTreeSet<usize>>,
         mut omitted: BTreeSet<usize>,
+        shared: &mut Shared,
     ) -> String {
         let record = &self.record;
         let whole = updated.is_none();
@@ -429,18 +469,18 @@ impl Chat<'_> {
                 "  ",
             ));
             replaced.extend(before.iter().map(|one| one.id));
-            told.push((*note, text, needed));
+            told.push((*note, text, needed, !before.is_empty()));
         }
         let mut left = last(NOTED);
         let mut out = BTreeSet::new();
         // Give those corrections room before unrelated proposals. Keep
         // newest first within each group and print in the original order.
         let proposals = |needed| {
-            told.iter().rev().filter(move |(note, _, first)| {
+            told.iter().rev().filter(move |(note, _, first, _)| {
                 *first == needed && record.word_of(note, id).is_some()
             })
         };
-        for (note, text, _) in proposals(true).chain(proposals(false)) {
+        for (note, text, ..) in proposals(true).chain(proposals(false)) {
             match left.checked_sub(text.chars().count()) {
                 Some(more) => left = more,
                 None => {
@@ -456,7 +496,11 @@ impl Chat<'_> {
             if of.peek().is_some() {
                 text.push_str(&format!("{}:\n", about.heading()));
             }
-            text.extend(of.map(|(_, told, _)| told.as_str()));
+            for (_, said, _, corrected) in of {
+                shared.notes = true;
+                shared.corrections |= *corrected;
+                text.push_str(said);
+            }
         }
         if !out.is_empty() {
             text.push_str(&format!(
@@ -478,6 +522,7 @@ impl Chat<'_> {
         let mut over: Vec<(&Note, Option<usize>)> = over.collect();
         over.sort_by_key(|(note, _)| note.since);
         if !over.is_empty() {
+            shared.notes = true;
             text.push_str("Done or answered:\n");
         }
         let earlier = over.len().saturating_sub(last(PAST));
@@ -496,6 +541,7 @@ impl Chat<'_> {
         let mut gone: Vec<_> = all.iter().filter(gone).collect();
         gone.sort_by_key(|note| note.since);
         if !gone.is_empty() {
+            shared.corrections = true;
             text.push_str("No longer standing, whatever is said of it below:\n");
         }
         let earlier = gone.len().saturating_sub(last(PAST));
@@ -510,6 +556,7 @@ impl Chat<'_> {
                 omitted.remove(&old);
             }
         }
+        shared.corrections |= !omitted.is_empty();
         for old in omitted {
             text.push_str(&format!("Note {old} no longer stands.\n"));
         }
@@ -673,6 +720,7 @@ impl Chat<'_> {
         seat: Option<&Seat>,
         missed: Option<String>,
         message: &str,
+        shared: &mut Shared,
     ) -> (Option<String>, Option<usize>) {
         let through = Some(self.record.entries.len());
         if seat.is_some_and(|seat| seat.takes(message)) {
@@ -681,6 +729,7 @@ impl Chat<'_> {
         let Some(again) = self.says_again(id, message) else {
             return (missed, through);
         };
+        shared.corrections = true;
         let missed = missed.map(|missed| format!("{missed}\n"));
         let before = format!("{}{again}\n", missed.unwrap_or_default());
         (Some(before), through)
@@ -782,6 +831,7 @@ impl Chat<'_> {
         shapes: &[Shape],
         id: &str,
         whole: bool,
+        shared: &mut Shared,
     ) -> String {
         let named = entries.iter().filter_map(|(_, entry)| match entry {
             Entry::Told(told) => Some(told.names.iter().cloned()),
@@ -806,6 +856,12 @@ impl Chat<'_> {
                 continue;
             }
             more(&mut text, &mut out);
+            match entry {
+                Entry::Told(told) if told.asked.is_some() => shared.undo = true,
+                Entry::Told(told) if told.note => shared.notes = true,
+                Entry::Told(told) if !told.late => shared.files = true,
+                _ => shared.history = true,
+            }
             text.push_str(&format!("- #{number} "));
             match (entry, shape) {
                 (Entry::Told(told), _) => {
@@ -869,7 +925,10 @@ impl Chat<'_> {
                     });
                 }
             }
-            text.push_str(&self.no_longer(*number, id));
+            let warning = self.no_longer(*number, id);
+            shared.corrections |=
+                !warning.is_empty() && self.record.notes.gone_of(*number).next().is_some();
+            text.push_str(&warning);
         }
         more(&mut text, &mut out);
         text
@@ -945,9 +1004,9 @@ impl Chat<'_> {
                  developer decides what you are told of it.\n",
             );
         }
-        text.push_str(&self.what_stands(id, None, BTreeSet::new()));
+        text.push_str(&self.what_stands(id, None, BTreeSet::new(), &mut Shared::default()));
         text.push_str("\nWhat has happened in the chat, in order:\n");
-        text.push_str(&self.told_of(&may, &whole, id, true));
+        text.push_str(&self.told_of(&may, &whole, id, true, &mut Shared::default()));
         lines(&text)
     }
 
@@ -980,7 +1039,7 @@ impl Chat<'_> {
         if !self.may_read(screen, &id)? {
             return Ok(());
         }
-        match self.hand_over_to(&id, &seen, &[], false) {
+        match self.hand_over_to(&id, &seen, &[], false, &mut Shared::default()) {
             Some(hand_over) => {
                 screen.shown(&format!("{} would be sent:", printable(&title)), &hand_over)
             }

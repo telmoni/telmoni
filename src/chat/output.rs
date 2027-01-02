@@ -306,6 +306,37 @@ impl<'a, 'b> Output<'a, 'b> {
         self.asked(&under_heading(heading, text))
     }
 
+    /// Keep the proposed blocks together until the send question is resolved.
+    pub(super) fn proposal(
+        &mut self,
+        heading: &str,
+        context: Option<&str>,
+        room: Option<String>,
+        label: &str,
+        message: &str,
+    ) -> Result<()> {
+        if let Some(live) = self.live {
+            let mut rows = context.map_or_else(Vec::new, |s| under_heading(heading, s));
+            rows.extend(room.map(|s| (s, false)));
+            rows.extend(under_heading(label, message));
+            live.propose(rows.into_iter().map(|(s, _)| (s, Tone::Plain)).collect());
+            return Ok(());
+        }
+        if let Some(context) = context {
+            self.preview(heading, context)?;
+            if let Some(line) = room {
+                self.aside(&line)?;
+            }
+        }
+        self.preview(label, message)
+    }
+
+    pub(super) fn retire_proposal(&self) {
+        if let Some(live) = self.live {
+            live.retire_proposal();
+        }
+    }
+
     /// What is drawn next is of `source`, or of no agent.
     fn turns_to(&mut self, source: Option<&Source>) {
         let now = source.map(whose);
@@ -409,9 +440,15 @@ impl<'a, 'b> Output<'a, 'b> {
     }
 
     /// A message of before the chat was reopened, to the agent `id`, called `to`.
-    pub(super) fn asked_before(&mut self, id: &str, to: &str, text: &str) -> Result<()> {
+    pub(super) fn asked_before(
+        &mut self,
+        id: &str,
+        to: &str,
+        text: &str,
+        full: &str,
+    ) -> Result<()> {
         if let Some(live) = self.live {
-            live.asked_before(id, text);
+            live.asked_before(id, text, full);
             return Ok(());
         }
         self.note(&format!("> {} (to {to})", lines(text)))
@@ -419,9 +456,9 @@ impl<'a, 'b> Output<'a, 'b> {
 
     /// What the agent `id`, which signed as `by`, said before the chat was
     /// reopened.
-    pub(super) fn said_before(&mut self, id: &str, by: &str, text: &str) -> Result<()> {
+    pub(super) fn said_before(&mut self, id: &str, by: &str, text: &str, full: &str) -> Result<()> {
         if let Some(live) = self.live {
-            live.said_before(id, by, text);
+            live.said_before(id, by, text, full);
             return Ok(());
         }
         self.note(&format!("[{by}]"))?;
@@ -812,27 +849,44 @@ pub(crate) fn question(request: &Permission, by: &str) -> Vec<(String, Tone)> {
     Output::question(request, by, false)
 }
 
-/// A complete tool row, using the same command, file and output formatting
-/// as the incremental line renderer. A read tool's result stays private.
-pub(crate) fn tool_row(call: &Call, by: &str, cwd: &Path) -> Vec<(String, Tone)> {
-    let mut tool = Tool::default();
+/// Only the public parts of one call. A read tool's result stays private.
+#[derive(Default)]
+pub(crate) struct ToolRow {
+    pub label: String,
+    pub command: bool,
+    pub state: &'static str,
+    pub changes: Vec<Vec<String>>,
+    pub output: Vec<String>,
+    pub warning: Option<String>,
+}
+
+pub(crate) fn tool_row(call: &Call, by: &str, cwd: &Path) -> ToolRow {
     let done = call.is_done();
-    let heading = tool.heading(call, done, true);
-    let heading = heading.as_deref().unwrap_or("· tool");
+    let command = call.runs().then(|| call.command()).flatten();
+    let label = match &command {
+        Some(command) => exact(command),
+        None => Tool::default()
+            .heading(call, done, true)
+            .unwrap_or_else(|| "· tool".to_owned()),
+    };
     let state = if call.output().running {
         "running"
     } else {
         call.status.name()
     };
-    let mut rows = vec![(format!("{heading}  ({state})"), Tone::Own)];
-    let changes = tool.undrawn(call.tells()).0.into_iter();
-    rows.extend(changes.map(|line| (line, Tone::Change)));
-    if done && !call.is_given_up() {
-        let output = output_lines(call).into_iter();
-        rows.extend(output.map(|line| (line, Tone::Plain)));
-        rows.extend(warning(call, by, cwd).map(|line| (line, Tone::Warns)));
+    let ended = done && !call.is_given_up();
+    ToolRow {
+        label,
+        command: command.is_some(),
+        state,
+        changes: call.tells().into_iter().map(whole).collect(),
+        output: if ended {
+            output_lines(call)
+        } else {
+            Vec::new()
+        },
+        warning: if ended { warning(call, by, cwd) } else { None },
     }
-    rows
 }
 
 /// A command's output and the reason for a failure are public. What

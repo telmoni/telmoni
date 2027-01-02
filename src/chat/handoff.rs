@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::Chat;
+use super::brief::Shared;
 use super::folder::MESSAGE;
 use super::names::Target;
 use super::output::{Output, lines};
@@ -39,6 +40,7 @@ pub(super) struct Delivery {
     /// All that goes before it, as `before` has it, and how much of the record
     /// the agent knows with that.
     pub(super) hand_over: Option<String>,
+    pub(super) shared: Shared,
     /// None where what it missed waits for another message.
     pub(super) context_through: Option<usize>,
     /// What of that is kept from it, by the places in the record.
@@ -173,6 +175,13 @@ impl Change {
         self.stage == Stage::Sending
     }
 
+    pub(super) fn received_at(&self) -> Option<usize> {
+        self.attempts
+            .last()
+            .copied()
+            .filter(|_| self.stage == Stage::Received)
+    }
+
     /// What `/handoff` shows: how it stands, and what was sent or was to be.
     pub(super) fn show(&self, screen: &mut Output<'_, '_>) -> Result<()> {
         screen.listed(&[(self.summary(), false)])?;
@@ -303,12 +312,15 @@ impl Chat<'_> {
         }
         let seat = self.seat(slot)?;
         let seen = &seat.standing.seen;
-        let missed = self.hand_over_to(&seat.id, seen, again.as_slice(), false);
-        let (hand_over, context_through) = self.before(&seat.id, Some(seat), missed, message);
+        let mut shared = Shared::default();
+        let missed = self.hand_over_to(&seat.id, seen, again.as_slice(), false, &mut shared);
+        let (hand_over, context_through) =
+            self.before(&seat.id, Some(seat), missed, message, &mut shared);
         let alone = context_through.is_none();
         let mut delivery = Delivery {
             message: message.to_owned(),
             hand_over,
+            shared,
             context_through,
             held_back: self.held_back(&seat.id, &seat.standing.seen),
             again,
@@ -444,17 +456,13 @@ impl Chat<'_> {
         recipient: Recipient,
         delivery: Delivery,
     ) -> Result<()> {
-        if let Some(hand_over) = &delivery.hand_over {
-            screen.preview(heading, hand_over)?;
-            let id = match &recipient {
-                Recipient::Open(slot) => self.seat(*slot)?.id.clone(),
-                Recipient::Retry(target) => target.id.clone(),
-            };
-            if let Some(line) = self.room(&id, hand_over) {
-                screen.aside(&line)?;
-            }
-        }
-        screen.preview(message, &delivery.message)?;
+        let id = match &recipient {
+            Recipient::Open(slot) => &self.seat(*slot)?.id,
+            Recipient::Retry(target) => &target.id,
+        };
+        let context = delivery.hand_over.as_deref();
+        let room = context.and_then(|text| self.room(id, text));
+        screen.proposal(heading, context, room, message, &delivery.message)?;
         let question = delivery.question.clone();
         self.ask(screen, &question, Asked::Send(recipient, delivery))
     }
@@ -524,6 +532,7 @@ impl Chat<'_> {
             return Ok(None);
         };
         screen.settle()?;
+        screen.retire_proposal();
         delivery.dropped();
         let changing = delivery.edited.is_some();
         let retry = matches!(recipient, Recipient::Retry(_));
@@ -628,6 +637,7 @@ impl Chat<'_> {
     ) -> Result<Option<Turn>> {
         let retry = matches!(recipient, Recipient::Retry(_));
         if !yes {
+            screen.retire_proposal();
             delivery.dropped();
             let wanted = match &recipient {
                 Recipient::Open(slot) => self.seat(*slot)?.signed(),
@@ -650,6 +660,7 @@ impl Chat<'_> {
         let Some((recipient, delivery)) = self.as_edited(screen, recipient, delivery)? else {
             return Ok(None);
         };
+        screen.retire_proposal();
         // ⚠ The chat moves to the agent of a retry only as that is sent: until
         // then the screen has to be told who it is.
         if let Recipient::Retry(target) = &recipient {
@@ -817,10 +828,13 @@ impl Chat<'_> {
         let seat = slot.and_then(|slot| self.seat(slot).ok());
         let seen = seat.map_or_else(Seen::default, |seat| seat.standing.seen.clone());
         let name = target.name.clone();
-        let missed = self.hand_over_to(id, &seen, &change.attempts, change.unknown());
-        let (hand_over, context_through) = self.before(id, seat, missed, &change.message);
+        let mut shared = Shared::default();
+        let missed = self.hand_over_to(id, &seen, &change.attempts, change.unknown(), &mut shared);
+        let (hand_over, context_through) =
+            self.before(id, seat, missed, &change.message, &mut shared);
         let mut delivery = Delivery {
             hand_over,
+            shared,
             context_through,
             held_back: self.held_back(id, &seen),
             again: change.attempts.last().copied(),

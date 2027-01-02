@@ -22,6 +22,7 @@ use super::usage::count;
 use super::{Chat, ENDED, Event, UPDATE};
 use crate::acp::event::{Call, Source, Status, Stop, Tokens, ToolCall, Usage};
 use crate::acp::{AgentEvent, Incoming, Left, Process, RpcError, Work, text, went_to_work};
+use crate::tui::Handoff;
 
 /// How long an agent is listened to after the answer that ends its turn, for
 /// an update sent just behind it, and how long at most.
@@ -68,6 +69,8 @@ pub(super) struct Turn {
     caught_up: bool,
     changed: bool,
     pending_handoff: bool,
+    /// The pending screen row, even when recording failed.
+    disclosure: Option<usize>,
     /// Whether the agent has begun on it: it then has what it was sent.
     pub(super) begun: bool,
     pub(super) cancelling: bool,
@@ -334,6 +337,20 @@ impl Chat<'_> {
         let sent = hand_over.into_iter().chain([delivery.message.as_str()]);
         let block = |text: &str| json!({ "type": "text", "text": text });
         let prompt: Vec<Value> = sent.map(block).collect();
+        let disclosure = screen
+            .live
+            .filter(|_| handoff || moved || hand_over.is_some())
+            .map(|live| {
+                let sent = Handoff::new(
+                    &id,
+                    &signed,
+                    hand_over,
+                    &delivery.message,
+                    delivery.changed,
+                    delivery.shared.summary(),
+                );
+                (live, sent)
+            });
         let index = self.record.entries.len();
         // ⚠ Whoever sends has just looked at the files: the turn's changes
         // are counted from that snapshot.
@@ -387,7 +404,10 @@ impl Chat<'_> {
         (seat.stop_owed, seat.had_turn) = (false, true);
         let work = seat.session.turn(number);
         let title = seat.title.clone();
-        if let Some(line) = notice {
+        let disclosure = disclosure.map(|(live, sent)| live.sent(sent));
+        if disclosure.is_none()
+            && let Some(line) = notice
+        {
             screen.note(&line)?;
         }
         if let Some(line) = as_before {
@@ -410,6 +430,7 @@ impl Chat<'_> {
             caught_up: delivery.hand_over.is_some(),
             changed: delivery.changed,
             pending_handoff: handoff,
+            disclosure,
             begun: false,
             cancelling: false,
             undrawn: false,
@@ -481,6 +502,9 @@ impl Chat<'_> {
             return Ok(None);
         };
         let received = work.answered(result);
+        if let (Some(live), Some(at)) = (screen.live, turn.disclosure.take()) {
+            live.delivered(at, received);
+        }
         if std::mem::take(&mut turn.pending_handoff) {
             match received {
                 Some(true) => self.mark_delivery(screen, Stage::Received)?,
@@ -612,6 +636,9 @@ impl Chat<'_> {
             result = Ok(Stop::Cancelled);
         }
         let unknown = result.as_ref().is_err_and(|why| why.code.is_none());
+        if let (Some(live), Some(at)) = (screen.live, turn.disclosure) {
+            live.delivered(at, (!unknown).then_some(result.is_ok()));
+        }
         if turn.pending_handoff && !unknown {
             let stage = if result.is_ok() {
                 Stage::Received

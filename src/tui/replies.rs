@@ -2,7 +2,7 @@
 
 use super::bars::apart;
 use super::transcript::{Block, Passage, Place, words};
-use super::{Interactive, Key, Paint, ROOMY, Row, View, Who};
+use super::{Interactive, Key, Paint, Row, View, Who};
 use crate::chat::lines;
 use crate::text::{cut_at, is_drawn_wide, printable, width};
 
@@ -284,6 +284,15 @@ impl Reader {
 }
 
 impl Replies {
+    pub(super) fn focused(&self) -> Option<&str> {
+        let reader = self.reader.as_ref().filter(|r| !r.paused)?;
+        let pane = match &reader.selection {
+            Selection::Pair { a, focus: Side::A } => a,
+            _ => &reader.here,
+        };
+        Some(&self.all[pane.at].text)
+    }
+
     pub(super) fn reading(&self) -> bool {
         self.reader.as_ref().is_some_and(|reader| !reader.paused)
     }
@@ -310,6 +319,7 @@ impl Replies {
 
 impl View {
     pub(super) fn pause_reader(&mut self) {
+        self.leave_details();
         if let Some(reader) = &mut self.replies.reader
             && !reader.paused
         {
@@ -335,9 +345,7 @@ impl View {
                 return;
             };
             self.hint.clear();
-            if self.moved != 0 {
-                self.transcript(self.size.0, self.left, self.size.1 >= ROOMY);
-            }
+            self.resolve_scroll();
             let current = reader.get_or_insert(Reader {
                 filter: 0,
                 here: Pane::new(at),
@@ -408,8 +416,13 @@ impl View {
             )
         };
         rows.extend(rule.clone());
-        rows.push(Row::of(Paint::BOLD, format!("Ctrl-G back   {keys}")).cut(wide));
+        rows.push(Row::of(Paint::BOLD, format!("Ctrl-G back   {keys}   Ctrl-Y copy")).cut(wide));
         rows.extend(rule);
-        rows.push(self.who.foot(&summary, None, &[], wide));
+        let summary = if self.feedback.is_empty() {
+            &summary
+        } else {
+            self.feedback
+        };
+        rows.push(self.who.foot(summary, None, &[], wide));
     }
 }
