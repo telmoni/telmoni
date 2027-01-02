@@ -11,34 +11,35 @@ use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
 use uuid::Uuid;
 
 use server::{api, origin::Origin};
-use telmoni::keeper;
+use telmoni::{keeper, tui::terminal};
 
 #[derive(Parser)]
-#[command(name = "telmoni", version, about, arg_required_else_help = true)]
+#[command(name = "telmoni", version, about)]
 struct Cli {
     /// The server for the commands that use one, by default the last signed in to
     #[arg(long, global = true, env = "TELMONI_HOST", value_name = "HOST")]
     host: Option<OsString>,
+    /// Without one, opens the chat
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Chat with the agents you added, in this folder
+    /// Chat with the agents you added, in this folder: what `telmoni` alone does
     Chat {
-        /// Use the interactive screen on a supported terminal
+        /// Print the chat line by line instead of using the interactive screen
         #[arg(long)]
-        screen: bool,
+        lines: bool,
         /// The agent to start with, by default the first you added
         #[arg(long, value_name = "ID")]
         agent: Option<String>,
     },
     /// List the chats held in this folder, or reopen one
     Resume {
-        /// Use the interactive screen on a supported terminal
+        /// Print the chat line by line instead of using the interactive screen
         #[arg(long)]
-        screen: bool,
+        lines: bool,
         /// The chat to reopen, as `telmoni resume` lists it
         chat: Option<String>,
         /// The agent to reopen it with, by default the last that worked in it
@@ -149,18 +150,27 @@ fn server_named(host: Option<OsString>) -> Option<Origin> {
 
 fn main() -> ExitCode {
     let Cli { host, command } = Cli::parse();
+    let command = command.unwrap_or_else(|| {
+        // A script that forgets the command must not wait in a chat.
+        if !terminal::supported() {
+            let help = Cli::command().arg_required_else_help(true);
+            help.get_matches_from(["telmoni"]);
+        }
+        Command::Chat {
+            lines: false,
+            agent: None,
+        }
+    });
     let host = || server_named(host);
     let done = match command {
         Command::Keep { agent } => {
             keeper::keep(&agent);
             Ok(())
         }
-        Command::Chat { agent, screen } => local(commands::chat::execute(agent.as_ref(), screen)),
-        Command::Resume {
-            chat,
-            agent,
-            screen,
-        } => local(commands::chat::resume(chat, agent.as_ref(), screen)),
+        Command::Chat { agent, lines } => local(commands::chat::execute(agent.as_ref(), !lines)),
+        Command::Resume { chat, agent, lines } => {
+            local(commands::chat::resume(chat, agent.as_ref(), !lines))
+        }
         Command::Search { words } => local(commands::search::execute(&words)),
         Command::Forget { chat } => local(commands::chat::forget(&chat)),
         Command::Agent(command) => local(commands::agent::execute(command)),

@@ -381,6 +381,20 @@ fn an_agent_no_scan_finds_is_added_by_its_command() {
         saved.get("agents").is_none() && saved.get("agent_commands").is_none(),
         "{saved}"
     );
+
+    // Without a command, only a terminal gets the chat.
+    let help = sandbox.run(&[], &[]);
+    assert_eq!(help.status.code(), Some(2));
+    assert!(stderr(&help).contains("Usage: telmoni"), "{help:?}");
+    let none = stderr(&sandbox.run(&["chat"], &[]));
+    assert!(none.contains("telmoni agent registry"), "{none}");
+    let bin = sandbox.root.join("bin");
+    support::plant_agent(&bin.join("opencode"), &[]);
+    let found = stderr(&sandbox.run(&["chat"], &[("PATH", bin.to_str().unwrap())]));
+    assert!(
+        found.contains("telmoni agent add opencode, then"),
+        "{found}"
+    );
 }
 
 #[test]
@@ -525,7 +539,7 @@ fn a_chat_is_kept_reopened_and_forgotten() {
     let none = sandbox.run(&["resume"], &[]);
     assert_eq!(
         stdout(&none),
-        "No chats held in this folder yet: telmoni chat starts one\n"
+        "No chats held in this folder yet: telmoni starts one\n"
     );
 }
 
@@ -1140,15 +1154,7 @@ fn ended_within(
     None
 }
 
-/// `telmoni <line>`, a shell's line, at a terminal of its own, too wide to
-/// fold a line: what is typed there is written to its input, and what it
-/// shows is read from its output.
-#[cfg(target_os = "linux")]
-fn at_a_terminal(sandbox: &Sandbox, path: &str, line: &str) -> std::process::Child {
-    at_a_terminal_after(sandbox, path, "/bin/stty cols 1000", line)
-}
-
-/// [`at_a_terminal`], the shell having done `first`.
+/// `telmoni` with `line` at a terminal, the shell having done `first`.
 #[cfg(target_os = "linux")]
 fn at_a_terminal_after(
     sandbox: &Sandbox,
@@ -1158,8 +1164,8 @@ fn at_a_terminal_after(
 ) -> std::process::Child {
     use std::process::Stdio;
     // Dash can report 130 after Ctrl-C even when the chat exits cleanly.
-    // Replace the shell for a plain chat, but keep it for pipelines and follow-up commands.
-    let exec = if line == "chat" { "exec " } else { "" };
+    // Replace the shell, but keep it for follow-up commands.
+    let exec = if line.contains(';') { "" } else { "exec " };
     let line = format!("{first}; {exec}'{}' {line}", env!("CARGO_BIN_EXE_telmoni"));
     Command::new("/usr/bin/script")
         .args(["-qec", &line, "/dev/null"])
@@ -1372,7 +1378,8 @@ fn an_agent_that_does_not_say_what_it_offers_is_not_waited_for_past_an_interrupt
         Step::UntilInputCloses,
     ];
     another_agent(&sandbox, &path, "mute", &mute);
-    let mut chat = at_a_terminal(&sandbox, &path, "chat");
+    let begin = "export TERM=xterm; /bin/stty cols 1000";
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --lines");
     let mut keys = chat.stdin.take().unwrap();
     let screen = chat.stdout.take().unwrap();
     let mut shown = read_until(&screen, "> ");
@@ -1521,7 +1528,7 @@ fn the_screen_fits_a_terminal_that_draws_its_signs_wide() {
     let sandbox = Sandbox::new();
     let path = added_agent(&sandbox, &hello_agent());
     let begin = "export TERM=xterm; /bin/stty rows 24 cols 90";
-    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --screen");
+    let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat");
     let mut keys = chat.stdin.take().unwrap();
     let screen = chat.stdout.take().unwrap();
     read_until(&screen, "\x1b[2;1H·\x1b[6n");
@@ -1738,7 +1745,7 @@ fn the_screen_compares_replies_without_sending_them() {
         "/usr/bin/tty >'{}'; export TERM=xterm; /bin/stty rows 24 cols 120",
         tty.display()
     );
-    let mut chat = Shown::start(&sandbox, &path, &begin, "chat --screen --agent opencode");
+    let mut chat = Shown::start(&sandbox, &path, &begin, "chat --agent opencode");
     chat.until(&["› Fake"]);
     chat.press("hello\n", &["1 reply"]);
     chat.press(
@@ -1835,7 +1842,7 @@ fn the_screen_copies_the_selected_command_and_each_snapshot_diff() {
         Step::UntilInputCloses,
     ]);
     let path = added_agent(&sandbox, &steps);
-    let mut chat = Shown::new(&sandbox, &path, "chat --screen");
+    let mut chat = Shown::new(&sandbox, &path, "");
     chat.until(&["› Fake"]);
     chat.press("hello\n", &["Finished"]);
     let folded = chat.frame();
@@ -1918,7 +1925,7 @@ fn the_screen_styles_a_reply_while_it_streams_and_keeps_the_page_being_read() {
             tty.display(),
             u8::from(v2)
         );
-        let mut chat = Shown::start(&sandbox, &path, &begin, "chat --screen");
+        let mut chat = Shown::start(&sandbox, &path, &begin, "chat");
         chat.until(&["› Fake"]);
         chat.press("go\n", &["**Run"]);
         assert!(chat.frame().contains("\x1b[0m**Run\x1b[K"));
@@ -1982,7 +1989,7 @@ fn the_screen_keeps_what_an_agent_says_once_its_turn_is_over() {
             "export TERM=xterm TELMONI_ACP_V2={}; /bin/stty rows 24 cols 120",
             u8::from(v2)
         );
-        let mut chat = Shown::start(&sandbox, &path, &begin, "chat --screen");
+        let mut chat = Shown::start(&sandbox, &path, &begin, "chat");
         chat.until(&["› Fake"]);
         chat.press("go\n", &["1 reply"]);
         std::fs::write(&late, "").unwrap();
@@ -2009,7 +2016,7 @@ fn the_screen_keeps_what_an_agent_says_once_its_turn_is_over() {
             &sandbox,
             &path,
             &begin,
-            &format!("resume {} --screen", sandbox.held()),
+            &format!("resume {}", sandbox.held()),
         );
         chat.until(&["2 replies"]);
         check(chat);
@@ -2044,7 +2051,7 @@ fn a_reopened_screen_can_compare_an_old_full_reply_with_a_partial_one() {
     plant_agent(&sandbox.root.join("bin/opencode"), &again);
     let id = sandbox.held();
     let begin = "unset NO_COLOR; export TERM=xterm; /bin/stty rows 48 cols 110";
-    let mut chat = Shown::start(&sandbox, &path, begin, &format!("resume {id} --screen"));
+    let mut chat = Shown::start(&sandbox, &path, begin, &format!("resume {id}"));
     chat.until(&["Renamed", "last 6", "4 replies"]);
     let excerpt = chat.frame();
     let styled = "\x1b[1m**partial words**\x1b[0m";
@@ -2112,7 +2119,7 @@ fn the_screen_resumes_both_answers_and_the_scrolled_chat_after_a_queued_message(
             &sandbox,
             &path,
             "export TERM=xterm; /bin/stty rows 20 cols 120",
-            "chat --screen --agent opencode",
+            "chat --agent opencode",
         );
         chat.until(&["› Fake"]);
         chat.press("first\nsecond\nthird\n", &["line 59", "2 replies"]);
@@ -2211,7 +2218,7 @@ fn the_screen_reopens_the_blocks_of_an_edited_retry() {
             "export TERM=xterm TELMONI_ACP_V2={}; /bin/stty rows 32 cols 120",
             u8::from(v2)
         );
-        let resume = || Shown::start(&sandbox, &path, &begin, &format!("resume {id} --screen"));
+        let resume = || Shown::start(&sandbox, &path, &begin, &format!("resume {id}"));
         let mut chat = resume();
         chat.until(&["/retry previews"]);
         chat.types("/retry\n", &["Answer › "]);
@@ -2286,7 +2293,7 @@ fn the_screen_tells_whom_a_retry_that_waits_for_the_folder_goes_to() {
     plant_agent(&sandbox.root.join("other"), &other);
     let [fake_here, fake_next, other_here, other_next, edits] = LISTED;
 
-    let mut chat = Shown::new(&sandbox, &path, &format!("resume {id} --screen"));
+    let mut chat = Shown::new(&sandbox, &path, &format!("resume {id}"));
     chat.until(&["› Fake", "/retry previews"]);
     chat.types("/retry\n", &["no cancels the retry", "Answer › "]);
     let folder = take_folder(&sandbox);
@@ -2337,7 +2344,7 @@ fn waiting_retry(sandbox: &Sandbox) -> (Shown, std::fs::File, [PathBuf; 2]) {
         let agent = opening_as(name, provider_modes("usual"));
         plant_agent(&sandbox.root.join(program), &answering(kept, agent, &[]));
     }
-    let mut chat = Shown::new(sandbox, &path, &format!("resume {id} --screen"));
+    let mut chat = Shown::new(sandbox, &path, &format!("resume {id}"));
     chat.until(&["› Fake", "/retry previews"]);
     chat.types("/retry\n", &["no cancels the retry", "Answer › "]);
     let folder = take_folder(sandbox);
@@ -2424,7 +2431,7 @@ fn the_screen_tells_who_can_edit_apart_from_whom_a_retry_goes_to() {
     another_agent(&sandbox, &path, "other", &other);
     let [fake_here, _, _, other_next, edits] = LISTED;
 
-    let mut chat = Shown::new(&sandbox, &path, "chat --agent opencode --screen");
+    let mut chat = Shown::new(&sandbox, &path, "chat --agent opencode");
     chat.until(&["● Fake 1.0"]);
     chat.types("hello\n", &["hi there"]);
     chat.types("@other review it\n", &["? Send it to Other?"]);
@@ -2486,7 +2493,7 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
         let begin = "trap ':' INT; export TERM=xterm; /bin/stty rows 24 cols 92 || exit 1; \
                      before=$(/bin/stty -g) || exit 1";
         let line = format!(
-            "{command} --screen; status=$?; \
+            "{command}; status=$?; \
              after=$(/bin/stty -g) || exit 1; \
              printf '\\nexit=%s\\nbefore=%s\\nafter=%s\\n' \"$status\" \"$before\" \"$after\"; \
              test \"$before\" = \"$after\" && echo restored; exit \"$status\""
@@ -2559,7 +2566,7 @@ fn the_screen_takes_the_terminal_again_once_it_goes_on() {
         tty.display(),
         id.display()
     );
-    let mut chat = at_a_terminal_after(&sandbox, &path, &begin, "chat --screen");
+    let mut chat = at_a_terminal_after(&sandbox, &path, &begin, "chat");
     let mut keys = chat.stdin.take().unwrap();
     let screen = chat.stdout.take().unwrap();
     read_until(&screen, "● Fake 1.0");
@@ -2597,7 +2604,7 @@ fn the_quit_key_ends_the_screen_and_restores_the_terminal() {
             "trap ':' QUIT; export TERM=xterm{more}; /bin/stty rows 24 cols 92 || exit 1; \
              before=$(/bin/stty -g) || exit 1"
         );
-        let line = "chat --screen; status=$?; after=$(/bin/stty -g) || exit 1; \
+        let line = "chat; status=$?; after=$(/bin/stty -g) || exit 1; \
                     test \"$before\" = \"$after\" && echo \"restored $status\"";
         at_a_terminal_after(sandbox, path, &begin, line)
     };

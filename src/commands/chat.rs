@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail};
 
 use telmoni::acp::Process;
-use telmoni::agents::{Roots, by_program, scan};
+use telmoni::agents::{Agent, Roots, by_program, scan};
 use telmoni::chat::{
     EDITED, Event, Other, Place, Stopped, Terminal, WRITTEN_AS, blank, erase, finish, from_person,
     now, record_rows, run, unshare,
@@ -88,7 +88,7 @@ pub fn resume(chat: Option<String>, agent: Option<&String>, screen: bool) -> Res
         let listed = held_here(&dir, &edge.cwd);
         if listed.is_empty() {
             tell(format_args!(
-                "No chats held in this folder yet: telmoni chat starts one"
+                "No chats held in this folder yet: telmoni starts one"
             ))?;
             return Ok(());
         }
@@ -342,6 +342,21 @@ pub(super) fn ago(seconds: u64) -> String {
     }
 }
 
+/// What to do before a first chat, `found` being the agents on this machine.
+fn no_agent(found: &[Agent]) -> String {
+    let ids: Vec<String> = found.iter().map(|agent| printable(&agent.id)).collect();
+    match ids.first() {
+        Some(first) => format!(
+            "no agent to chat with yet. Found on this machine: {}. Add one, such as with \
+             telmoni agent add {first}, then run telmoni again",
+            ids.join(", ")
+        ),
+        None => "no agent to chat with yet, and none found on this machine: telmoni agent \
+                 registry lists those you can install, and telmoni agent install <ID> adds one"
+            .to_owned(),
+    }
+}
+
 /// Holds a chat, recorded at `record`, starting with the agent `wanted`, or
 /// the first the person added.
 fn hold(
@@ -365,6 +380,7 @@ fn hold(
             "the name of this folder is not text, so no agent can be told of it: chat in another"
         );
     }
+    let all = scan(&edge.roots, &config.agent_commands);
     let id = match wanted.or(config.agents.first()) {
         Some(id) if config.agents.contains(id) => id,
         Some(id) => bail!(
@@ -372,12 +388,8 @@ fn hold(
             printable(id),
             printable(id)
         ),
-        None => bail!(
-            "no agent to chat with: telmoni agent scan shows what is on this machine, \
-             and telmoni agent add <ID> adds one"
-        ),
+        None => bail!(no_agent(&all)),
     };
-    let all = scan(&edge.roots, &config.agent_commands);
     let here = |added: &str| all.iter().find(|agent| agent.id == added);
     if here(id).is_none() {
         bail!(

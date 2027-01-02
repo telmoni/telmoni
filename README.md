@@ -85,15 +85,14 @@ Sign in with each agent's own program: `telmoni agent list` shows where that is.
 
 ```sh
 cd my-project
-telmoni chat                        # starts with the first agent you added
+telmoni                             # starts with the first agent you added
 telmoni chat --agent codex-acp      # or with another
-telmoni chat --screen               # open the interactive screen
-telmoni resume CHAT_ID --screen     # reopen a chat on that screen
+telmoni chat --lines                # print line by line, without the interactive screen
 ```
 
 Type a message and press Enter. The agents work in the folder you started in. A line typed during a turn waits until the turn ends. In the line-by-line chat, a line longer than your terminal takes (4,095 bytes on Linux) isn't sent, because its end is lost. Put long text in a file and ask the agent to read it.
 
-On a Unix terminal, `--screen` shows streaming replies and updates messages and tool calls in place. The screen needs at least 32 columns and 8 rows. Below 14 rows it leaves out its blank rows and lines. Pipes, redirected output and simple terminals keep the line-by-line chat.
+On a Unix terminal, the interactive screen shows streaming replies and updates messages and tool calls in place. The screen needs at least 32 columns and 8 rows. Below 14 rows it leaves out its blank rows and lines. Pipes, redirected output and simple terminals keep the line-by-line chat. There, `telmoni` without a command prints its help, so start the chat with `telmoni chat`. Use `--lines` with `chat` or `resume` to choose the line-by-line chat yourself.
 
 In replies, the screen shows Markdown headings (`#` through `######`) and `**bold phrases**` in bold. It uses the agent's colour for inline code between single backticks and code blocks fenced with three backticks. You can read incomplete lines immediately. The markers stay visible, including in the Ctrl-G reader and with `NO_COLOR`.
 
