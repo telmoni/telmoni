@@ -499,6 +499,7 @@ impl Chat<'_> {
         }
         if let Some(turn) = turn.filter(|turn| !turn.cancelling) {
             self.cancel(screen, turn)?;
+            turn.interrupted = true;
         }
         screen.aside("(stopping this turn; the chat ends after. /quit again ends it now)")
     }

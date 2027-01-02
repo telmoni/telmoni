@@ -6,13 +6,13 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
 use super::keys::Keys;
-use super::{Interactive, Row};
+use super::{Interactive, Key, Row};
 use crate::acp::Process;
 use crate::chat::{Event, Place, run_interactive};
 
@@ -60,17 +60,79 @@ pub fn size() -> Option<(usize, usize)> {
 /// How the terminal was set before the screen took it, for as long as it has
 /// it. Held while it is drawn on or given back, so that nothing is drawn on a
 /// terminal that was given back, and nobody leaves before it is.
-static BEFORE: Mutex<Option<String>> = Mutex::new(None);
+static BEFORE: Mutex<Option<Terminal>> = Mutex::new(None);
 
-fn before() -> MutexGuard<'static, Option<String>> {
+struct Terminal {
+    settings: String,
+    output: Option<std::fs::File>,
+    over: Arc<AtomicBool>,
+}
+
+impl Terminal {
+    fn new(over: &Arc<AtomicBool>) -> Result<Self> {
+        // On Linux we can reopen stderr independently. Changing its flags in
+        // place could also make the shell's input nonblocking.
+        #[cfg(target_os = "linux")]
+        let output = {
+            use nix::fcntl::OFlag;
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::File::options()
+                .write(true)
+                .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
+                .open("/proc/self/fd/2")
+                .ok()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let output = None;
+        Ok(Self {
+            settings: stty(&["-g"])?,
+            output,
+            over: Arc::clone(over),
+        })
+    }
+
+    /// A terminal which stopped taking output must not hold the chat open
+    /// after the person has asked to leave.
+    fn write(&self, mut bytes: &[u8]) -> io::Result<()> {
+        let Some(mut out) = self.output.as_ref() else {
+            return io::stderr().write_all(bytes);
+        };
+        let mut stalled = None;
+        while !bytes.is_empty() {
+            match out.write(bytes) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => {
+                    bytes = &bytes[n..];
+                    stalled = None;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    // Give even the final frame a chance to drain. ⚠ Until the
+                    // chat is over there is no limit: a connection that hangs
+                    // for a while must not end a turn.
+                    let elapsed = stalled.get_or_insert_with(Instant::now).elapsed();
+                    if self.over.load(Ordering::Acquire) && elapsed >= Duration::from_millis(250) {
+                        return Ok(());
+                    }
+                    std::thread::sleep(FRAME);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn before() -> MutexGuard<'static, Option<Terminal>> {
     BEFORE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn restore() {
     let mut before = before();
-    if let Some(settings) = before.take() {
-        let _ = stty(&[&settings]);
-        let _ = io::stderr().write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
+    if let Some(terminal) = before.take() {
+        terminal.over.store(true, Ordering::Release);
+        let _ = stty(&[&terminal.settings]);
+        let _ = terminal.write(b"\x1b[0m\x1b[?25h\x1b[?1049l");
     }
 }
 
@@ -115,13 +177,16 @@ pub fn hold(
     colour: bool,
     settle: Duration,
 ) -> Result<()> {
-    *before() = Some(stty(&["-g"])?);
+    let over = Arc::new(AtomicBool::new(false));
+    *before() = Some(Terminal::new(&over)?);
     let _restore = Restore;
     take()?;
     // No setting says how wide it draws what is narrow in most and wide in some:
     // it is asked where the cursor is behind one. ⚠ In the second row: what it
     // answers of the first is what some keys send.
-    io::stderr().write_all("\x1b[?1049h\x1b[2;1H·\x1b[6n".as_bytes())?;
+    if let Some(terminal) = before().as_ref() {
+        terminal.write("\x1b[?1049h\x1b[2;1H·\x1b[6n".as_bytes())?;
+    }
     let mut drawn = Vec::new();
     let mut display = Interactive::new(settle);
     display.clipboard = Some(copy);
@@ -131,13 +196,10 @@ pub fn hold(
     // ⚠ Before any key is read: it takes none while it has no size.
     display.paint(width, height)?;
     let room = Mutex::new((width, height));
-    let over = AtomicBool::new(false);
     // What fails ends the chat as from the keys.
     let or_end = |result: Result<()>| {
         if result.is_err() {
-            for event in [Event::Interrupt, Event::Interrupt, Event::InputClosed] {
-                let _ = sender.send(event);
-            }
+            let _ = sender.send(Event::Gone);
         }
         result
     };
@@ -203,7 +265,10 @@ fn keep_drawn(
             return Ok(());
         }
         std::thread::sleep(FRAME);
-        display.changed();
+        // The paint may have consumed the wake-up from Ends::drop.
+        if !over.load(Ordering::Acquire) {
+            display.changed();
+        }
     }
 }
 
@@ -241,7 +306,9 @@ fn read_keys(display: &Interactive, sender: &Sender<Event>, over: &AtomicBool) -
         let n = input.read(&mut bytes)?;
         let at = Instant::now();
         if n == 0 {
-            keys.quiet();
+            if keys.quiet() {
+                display.key(Key::Other, at);
+            }
             // ⚠ From a terminal that is gone it returns at once.
             if at - since < Duration::from_millis(50) {
                 size().context("terminal disconnected")?;
@@ -258,7 +325,6 @@ fn read_keys(display: &Interactive, sender: &Sender<Event>, over: &AtomicBool) -
                 // Ctrl-L, for what something else wrote over the screen.
                 12 => {
                     WHOLE.store(true, Ordering::Relaxed);
-                    display.wake();
                 }
                 _ => {}
             }
@@ -297,10 +363,10 @@ fn clipboard_request(text: &str) -> String {
 fn copy(text: &str) -> io::Result<()> {
     let request = clipboard_request(text);
     let before = before();
-    if before.is_none() {
+    let Some(terminal) = before.as_ref() else {
         return Err(io::Error::other("terminal returned"));
-    }
-    io::stderr().write_all(request.as_bytes())
+    };
+    terminal.write(request.as_bytes())
 }
 
 #[test]
@@ -317,16 +383,16 @@ fn the_clipboard_uses_standard_padded_base64() {
 /// one go where the terminal can, so that no part of a frame is seen on its own.
 fn draw(drawn: &mut Vec<String>, rows: &[Row], colour: bool) -> io::Result<()> {
     let before = before();
-    if before.is_none() {
+    let Some(terminal) = before.as_ref() else {
         return Ok(());
-    }
+    };
     let now: Vec<String> = rows.iter().map(|row| row.drawn(colour)).collect();
     let whole = WHOLE.swap(false, Ordering::Relaxed) || drawn.len() != now.len();
     let Some(frame) = frame(drawn, &now, whole, rows.iter().any(Row::is_typed)) else {
         return Ok(());
     };
     *drawn = now;
-    io::stderr().write_all(frame.as_bytes())
+    terminal.write(frame.as_bytes())
 }
 
 /// What makes of the rows `before` those of `now`, all of them where it is drawn

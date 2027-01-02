@@ -301,8 +301,8 @@ impl Chat<'_> {
         let id = self.seat(slot)?.id.clone();
         self.tells_unwatched(screen, &id, true)?;
         self.missed(screen)?;
-        if message.starts_with('/') {
-            self.hear_commands(screen, slot)?;
+        if message.starts_with('/') && !self.hear_commands(screen, slot)? {
+            return self.unsent(screen, slot).map(|()| None);
         }
         if !self.hear_out(screen, slot)? || !self.stands(screen, slot, named)? {
             return Ok(None);
@@ -819,8 +819,10 @@ impl Chat<'_> {
         self.look(screen)?;
         self.keeps_all_late(screen)?;
         self.tells_unwatched(screen, id, true)?;
-        if let Some(slot) = slot.filter(|_| command) {
-            self.hear_commands(screen, slot)?;
+        if let Some(slot) = slot.filter(|_| command)
+            && !self.hear_commands(screen, slot)?
+        {
+            return Ok(());
         }
         if !self.may_read(screen, id)? {
             return Ok(());

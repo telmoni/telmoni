@@ -3,6 +3,8 @@
 
 /// Keys the interactive screen uses. The terminal owns Ctrl-C and EOF.
 pub enum Key {
+    /// A key with no editing action still dismisses an exit warning.
+    Other,
     Text(char),
     Backspace,
     Delete,
@@ -46,10 +48,12 @@ pub(super) struct Keys {
 impl Keys {
     /// Nothing has come for a while: an Esc on its own was that key, and is no
     /// part of what comes next.
-    pub(super) fn quiet(&mut self) {
+    pub(super) fn quiet(&mut self) -> bool {
         if self.sequence == [27] {
             self.sequence.clear();
+            return true;
         }
+        false
     }
 
     pub(super) fn take(&mut self, byte: u8) -> Option<Key> {
@@ -70,7 +74,7 @@ impl Keys {
                 128.. => self.sequence.clear(),
                 _ => {
                     self.sequence.clear();
-                    return with_alt(byte);
+                    return Some(with_alt(byte).unwrap_or(Key::Other));
                 }
             },
             // Cut short by a key of its own.
@@ -106,7 +110,7 @@ impl Keys {
             21 => Some(Key::Clear),
             23 => Some(Key::Word),
             25 => Some(Key::Copy),
-            0..=31 => None,
+            0..=31 => Some(Key::Other),
             _ => {
                 self.character.push(byte);
                 let c = match std::str::from_utf8(&self.character) {
@@ -136,8 +140,8 @@ fn with_alt(byte: u8) -> Option<Key> {
 fn ended(begun: &[u8], last: u8) -> Option<Key> {
     let (kind, numbers) = begun.split_first()?;
     let numbers = std::str::from_utf8(numbers).ok()?;
-    if numbers == "2;3" && last == b'R' {
-        return Some(Key::Wide);
+    if last == b'R' {
+        return (numbers == "2;3").then_some(Key::Wide);
     }
     let all = || numbers.split(';').map(|number| number.split(':').next());
     let mut read = Vec::new();
@@ -170,9 +174,9 @@ fn ended(begun: &[u8], last: u8) -> Option<Key> {
             3 => Some(Key::Delete),
             5 => Some(Key::PageUp),
             6 => Some(Key::PageDown),
-            _ => None,
+            _ => Some(Key::Other),
         },
-        _ => None,
+        _ => Some(Key::Other),
     }
 }
 
@@ -185,11 +189,12 @@ mod tests {
     fn a_key_after_esc_is_typed() {
         let mut keys = Keys::default();
         assert!(keys.take(27).is_none());
-        keys.quiet();
+        assert!(keys.quiet());
         assert!(matches!(keys.take(b'b'), Some(Key::Text('b'))));
         // A sequence that is still coming is not cut.
         assert!(keys.take(27).is_none() && keys.take(b'[').is_none());
-        keys.quiet();
+        assert!(!keys.quiet());
         assert!(matches!(keys.take(b'D'), Some(Key::Left)));
+        assert!(matches!(keys.take(12), Some(Key::Other)));
     }
 }

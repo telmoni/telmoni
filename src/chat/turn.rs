@@ -15,6 +15,7 @@ use super::names::stops;
 use super::notes::Found;
 use super::output::Output;
 use super::permission::Ask;
+use super::questions::Leaving;
 use super::record::{Entry, millis, now, told, with, with_through};
 use super::replies::Messages;
 use super::seats::{Seat, Standing};
@@ -74,6 +75,8 @@ pub(super) struct Turn {
     /// Whether the agent has begun on it: it then has what it was sent.
     pub(super) begun: bool,
     pub(super) cancelling: bool,
+    /// An automatic stop on losing review mode is not a first Ctrl-C.
+    pub(super) interrupted: bool,
     /// Whether what its agent has yet to say is only kept.
     pub(super) undrawn: bool,
     /// Permission requests waiting for the person: the first is the one
@@ -298,6 +301,9 @@ impl Chat<'_> {
         delivery: Delivery,
     ) -> Result<Option<Turn>> {
         let handoff = delivery.journaled;
+        if self.shutting_down(screen) {
+            return self.declined(screen, slot, handoff);
+        }
         let seat = self.seat(slot)?;
         if !self.review_ready(seat) {
             screen.aside("(nothing was sent. The provider no longer confirms review mode.)")?;
@@ -396,6 +402,11 @@ impl Chat<'_> {
         // What it was let have with this it may look up from here on. ⚠ One that
         // cannot be written holds less than that, and no more.
         let _ = self.share(&id);
+        // Recording and writing the shared copy can take time. Check again
+        // before giving the agent the prompt.
+        if self.shutting_down(screen) {
+            return self.declined(screen, slot, handoff);
+        }
         let seat = self.seat_mut(slot)?;
         let request = seat.agent.request(
             "session/prompt",
@@ -433,6 +444,7 @@ impl Chat<'_> {
             disclosure,
             begun: false,
             cancelling: false,
+            interrupted: false,
             undrawn: false,
             asks: VecDeque::new(),
             said: Messages::default(),
@@ -443,9 +455,24 @@ impl Chat<'_> {
         }))
     }
 
+    /// Ctrl-C stops the turn. Only an answer to the pending /quit question
+    /// also asks to leave when the agent stops.
+    fn interrupted(&mut self, screen: &mut Output<'_, '_>, turn: &mut Turn) -> Result<()> {
+        turn.interrupted = true;
+        if matches!(self.leaving, Some(Leaving::Asked(_))) {
+            self.leaving = None;
+            screen.asks_meanwhile(None)?;
+        }
+        Ok(())
+    }
+
     /// Has `turn` stopped as the person asks for that, which is said.
     pub(super) fn stops(&mut self, screen: &mut Output<'_, '_>, turn: &mut Turn) -> Result<()> {
-        self.cancel(screen, turn)?;
+        if !turn.cancelling {
+            self.cancel(screen, turn)?;
+        }
+        self.interrupted(screen, turn)?;
+        screen.ends_next();
         screen.note("(stopping this turn; interrupt again to end the chat)")
     }
 
@@ -580,18 +607,25 @@ impl Chat<'_> {
                     {
                         return Ok(Waited::Begins);
                     }
-                    event if !turn.cancelling && stops_it(event) => {
+                    Event::Gone => {
+                        self.leaving = Some(Leaving::Now);
+                        return Ok(Waited::Rests);
+                    }
+                    event if !turn.interrupted && stops_it(event) => {
                         self.deferred.remove(heard);
                         self.stops(screen, turn)?;
                         return Ok(Waited::Stopped);
                     }
                     // Pressed again, it is to end the chat.
-                    Event::Interrupt => return Ok(Waited::Rests),
+                    Event::Interrupt => {
+                        self.leaving = Some(Leaving::Now);
+                        return Ok(Waited::Rests);
+                    }
                     _ => heard += 1,
                 }
             }
             let left = until.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(left) {
+            match self.receive(screen, left) {
                 Ok(event) => self.deferred.push_back(event),
                 Err(_) => return Ok(Waited::Rests),
             }
@@ -747,7 +781,7 @@ impl Chat<'_> {
             let event = match self.deferred.pop_front() {
                 Some(event) => event,
                 None if left.is_zero() => break,
-                None => match self.events.recv_timeout(left.min(QUIET)) {
+                None => match self.receive(screen, left.min(QUIET)) {
                     Ok(event) => event,
                     Err(_) => break,
                 },
@@ -759,8 +793,18 @@ impl Chat<'_> {
                     let now = self.update(screen, Some(turn), slot, &params);
                     drawn = drawn.and(now.map(|_| ()));
                 }
-                // It was pressed to stop this turn, which has ended.
-                Event::Interrupt if !turn.cancelling => turn.cancelling = true,
+                Event::Gone => {
+                    self.leaving = Some(Leaving::Now);
+                    break;
+                }
+                // The agent has answered, but the screen can still say Working.
+                Event::Interrupt if !turn.undrawn => {
+                    if turn.interrupted || screen.interrupt()? {
+                        self.leaving = Some(Leaving::Now);
+                        break;
+                    }
+                    self.interrupted(screen, turn)?;
+                }
                 event => later.push_back(event),
             }
         }

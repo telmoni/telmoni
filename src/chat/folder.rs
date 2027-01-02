@@ -489,10 +489,18 @@ impl Chat<'_> {
         let until = Instant::now() + long;
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(left) {
-                Ok(Event::Interrupt) => {
-                    screen.aside(&format!("(no longer waiting: {not})"))?;
+            match self.wait_event(screen, left) {
+                Ok(Event::Gone) => {
+                    self.leaving = Some(Leaving::Now);
                     return Ok(false);
+                }
+                Ok(Event::Interrupt) => {
+                    if self.opened {
+                        screen.aside(&format!("(no longer waiting: {not})"))?;
+                    }
+                    if self.stop_wait(screen)? {
+                        return Ok(false);
+                    }
                 }
                 Ok(Event::Typed(text, _)) if super::names::quits(&text) => {
                     self.leaving = Some(Leaving::Soon);

@@ -2,7 +2,7 @@
 
 use super::bars::apart;
 use super::transcript::{Block, Passage, Place, words};
-use super::{Interactive, Key, Paint, Row, View, Who};
+use super::{AGAIN, Interactive, Key, Paint, Row, View, Who};
 use crate::chat::lines;
 use crate::text::{cut_at, is_drawn_wide, printable, width};
 
@@ -418,7 +418,9 @@ impl View {
         rows.extend(rule.clone());
         rows.push(Row::of(Paint::BOLD, format!("Ctrl-G back   {keys}   Ctrl-Y copy")).cut(wide));
         rows.extend(rule);
-        let summary = if self.feedback.is_empty() {
+        let summary = if self.ends_next.is_some() {
+            AGAIN
+        } else if self.feedback.is_empty() {
             &summary
         } else {
             self.feedback

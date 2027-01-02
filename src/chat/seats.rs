@@ -411,12 +411,9 @@ impl Chat<'_> {
         let others = std::thread::scope(|scope| {
             let asking = scope.spawn(|| ask(&enough));
             while !asking.is_finished() {
-                let leaves = match self.events.recv_timeout(GLANCE) {
-                    // Once more, while they are being ended, ends the chat.
-                    Ok(Event::Interrupt) => {
-                        let again = enough.load(Ordering::Relaxed);
-                        again.then_some(Leaving::Soon)
-                    }
+                let leaves = match self.wait_event(screen, GLANCE) {
+                    Ok(Event::Gone) => Some(Leaving::Now),
+                    Ok(Event::Interrupt) => screen.interrupt()?.then_some(Leaving::Now),
                     Ok(Event::Typed(text, _)) if quits(&text) => Some(Leaving::Soon),
                     Ok(event) => {
                         self.deferred.push_back(event);
@@ -432,6 +429,9 @@ impl Chat<'_> {
                     self.leaving = leaves;
                     screen.aside("(the chat ends once they have stopped)")?;
                 }
+                if self.leaving.is_some() {
+                    break;
+                }
             }
             anyhow::Ok(asking.join().ok())
         })?;
@@ -444,23 +444,32 @@ impl Chat<'_> {
 
     /// Waits a moment for the agent in `slot`, its session just open, to
     /// tell of its commands, where it has not: what a line names may be one.
-    pub(super) fn hear_commands(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<()> {
+    pub(super) fn hear_commands(
+        &mut self,
+        screen: &mut Output<'_, '_>,
+        slot: usize,
+    ) -> Result<bool> {
         loop {
             self.hear_deferred(screen, false)?;
             let left = match self.seat(slot)?.commands_by {
                 Some(by) => by.saturating_duration_since(Instant::now()),
-                None => return Ok(()),
+                None => return Ok(true),
             };
             if left.is_zero() {
-                return Ok(());
+                return Ok(true);
             }
-            let Ok(event) = self.events.recv_timeout(left) else {
-                return Ok(());
-            };
-            let stops = matches!(event, Event::Interrupt);
-            self.deferred.push_back(event);
-            if stops {
-                return Ok(());
+            match self.wait_event(screen, left) {
+                Ok(Event::Gone) => {
+                    self.leaving = Some(Leaving::Now);
+                    return Ok(false);
+                }
+                Ok(Event::Interrupt) => {
+                    screen.aside("(no longer waiting: nothing was sent)")?;
+                    self.stop_wait(screen)?;
+                    return Ok(false);
+                }
+                Ok(event) => self.deferred.push_back(event),
+                Err(_) => return Ok(true),
             }
         }
     }
@@ -601,7 +610,7 @@ impl Chat<'_> {
         let slot = self.next_slot;
         self.next_slot += 1;
         screen.aside(&format!("(starting {})", target.name))?;
-        match self.seated(None, slot, &target.id) {
+        match self.seated(screen, None, slot, &target.id) {
             Ok((seat, began)) => {
                 let (slot, title) = (seat.slot, seat.title.clone());
                 self.seats.push(seat);
@@ -630,8 +639,12 @@ impl Chat<'_> {
         let model = old.model().map(str::to_owned);
         let new = self.next_slot;
         self.next_slot += 1;
-        let (seat, began) = match self.seated(None, new, &id) {
+        self.opened = slot != self.current || self.before.is_some_and(|old| self.seat(old).is_ok());
+        let opened = self.seated(screen, None, new, &id);
+        self.opened = true;
+        let (seat, began) = match opened {
             Ok(seated) => seated,
+            Err(_) if self.leaving.is_some() => return Ok(()),
             Err(why) => {
                 let why = printable(&format!("{why:#}"));
                 screen.aside(&format!("({title} could not be started again: {why})"))?;
@@ -661,24 +674,31 @@ impl Chat<'_> {
     /// how it came to that: the one it had here where it can, else a new one.
     pub(super) fn open(
         &mut self,
+        screen: &mut Output<'_, '_>,
         mut agent: Process,
         slot: usize,
         id: String,
     ) -> Result<(Seat, Began)> {
         let offered = (self.place.offered)(&id);
         let started = initialize(offered, |params| {
-            self.answer(&mut agent, slot, "initialize", params)
+            self.answer(screen, &mut agent, slot, "initialize", params)
         })?;
         if !started.capabilities.sessions {
             bail!(NO_SESSIONS);
         }
         let protocol = started.protocol;
-        let (began, again) = self.again(&mut agent, slot, &id, &started)?;
+        let (began, again) = self.again(screen, &mut agent, slot, &id, &started)?;
         let (opened, standing, context) = match again {
             Some(again) => again,
             None => {
                 let opened = self
-                    .answer(&mut agent, slot, NEW_SESSION, new_session(self.place.cwd))?
+                    .answer(
+                        screen,
+                        &mut agent,
+                        slot,
+                        NEW_SESSION,
+                        new_session(self.place.cwd),
+                    )?
                     .map_err(|why| refused(NEW_SESSION, &why))?;
                 self.replaced(slot, protocol, &opened);
                 // Sending a reopened chat's past is shown first, as any
@@ -783,19 +803,21 @@ impl Chat<'_> {
             // Nothing of the one it lost goes on that anybody can hear of.
             self.gone(slot)?;
             screen.unwatches(&self.seat(slot)?.id.clone());
-            let opened = match self.answer_in(slot, NEW_SESSION, new_session(self.place.cwd)) {
-                Ok(Ok(opened)) => {
-                    let protocol = self.seat(slot)?.protocol;
-                    self.replaced(slot, protocol, &opened);
-                    self.seat_mut(slot)?.begin(&opened)
-                }
-                Ok(Err(refusal)) => Err(refused(NEW_SESSION, &refusal)),
-                Err(why) if why.is::<Gone>() => {
-                    self.closed(screen, &mut None, slot)?;
-                    continue;
-                }
-                Err(why) => Err(why),
-            };
+            let opened =
+                match self.answer_in(screen, slot, NEW_SESSION, new_session(self.place.cwd)) {
+                    Ok(Ok(opened)) => {
+                        let protocol = self.seat(slot)?.protocol;
+                        self.replaced(slot, protocol, &opened);
+                        self.seat_mut(slot)?.begin(&opened)
+                    }
+                    Ok(Err(refusal)) => Err(refused(NEW_SESSION, &refusal)),
+                    Err(_) if self.leaving.is_some() => return Ok(()),
+                    Err(why) if why.is::<Gone>() => {
+                        self.closed(screen, &mut None, slot)?;
+                        continue;
+                    }
+                    Err(why) => Err(why),
+                };
             if let Err(why) = opened {
                 let why = printable(&format!("{why:#}"));
                 screen.note(&format!("({title} could open none: {why})"))?;
@@ -818,6 +840,7 @@ impl Chat<'_> {
     /// after, in order.
     pub(super) fn answer(
         &mut self,
+        screen: &mut Output<'_, '_>,
         agent: &mut Process,
         slot: usize,
         method: &str,
@@ -832,7 +855,7 @@ impl Chat<'_> {
         let deadline = Instant::now() + START_LIMIT;
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            let event = match self.events.recv_timeout(left) {
+            let event = match self.wait_event(screen, left) {
                 Ok(event) => event,
                 Err(RecvTimeoutError::Timeout) => {
                     let why = unanswered(method, START_LIMIT);
@@ -857,10 +880,18 @@ impl Chat<'_> {
                     }
                 }
                 Event::Interrupt => {
-                    return Err(unheard("interrupted before it answered".to_owned()).into());
+                    if self.stop_wait(screen)? {
+                        return Err(unheard("interrupted before it answered".to_owned()).into());
+                    }
+                }
+                Event::Gone => {
+                    self.leaving = Some(Leaving::Now);
+                    return Err(unheard("the chat is ending".to_owned()).into());
                 }
                 // Once the chat is open, a person who leaves waits for no agent.
-                Event::Typed(text, _) if self.opened && quits(&text) => {
+                Event::Typed(text, _)
+                    if (self.opened || !self.seats.is_empty()) && quits(&text) =>
+                {
                     self.leaving = Some(Leaving::Soon);
                     return Err(unheard("the chat is ending".to_owned()).into());
                 }
@@ -873,6 +904,7 @@ impl Chat<'_> {
     /// [`Self::answer`], of the agent in `slot`.
     fn answer_in(
         &mut self,
+        screen: &mut Output<'_, '_>,
         slot: usize,
         method: &str,
         params: Value,
@@ -881,7 +913,7 @@ impl Chat<'_> {
             bail!("no agent in slot {slot}");
         };
         let mut seat = self.seats.remove(at);
-        let asked = self.answer(&mut seat.agent, slot, method, params);
+        let asked = self.answer(screen, &mut seat.agent, slot, method, params);
         // Back in its place, whatever came of it: it ends with the chat.
         self.seats.insert(at, seat);
         asked
@@ -897,7 +929,7 @@ impl Chat<'_> {
         params: Value,
         wanted: Wanted,
     ) -> Result<bool> {
-        let asked = self.answer_in(slot, method, params);
+        let asked = self.answer_in(screen, slot, method, params);
         // What was said before the answer comes before it.
         self.hear_deferred(screen, true)?;
         let accepted = matches!(asked, Ok(Ok(_)));

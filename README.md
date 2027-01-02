@@ -114,8 +114,10 @@ The screen uses only your terminal's own text colours and leaves its background 
 | Backspace, Delete | Delete a character. Alt+Backspace or Ctrl-W deletes a word |
 | Ctrl-U, Ctrl-K | Delete the whole input, or what's behind the cursor |
 | Ctrl-L | Draws the screen again |
-| Ctrl-C | Stops a turn |
+| Ctrl-C | Stop the current turn or cancel a wait. Press again while `Ctrl-C again to exit` is visible to close the chat |
 | Ctrl-\ | Ends the chat, also during a turn. Press it again if the chat doesn't end |
+
+When idle, Ctrl-C keeps your draft. The exit hint lasts two seconds on screen, including in the reply reader and details. Another key or a new turn clears it. If the turn you stopped is still stopping, another Ctrl-C closes the chat even after the hint disappears. While the first agent starts, the first press shows the hint and the second exits.
 
 While you read back, the chat keeps your place as agents go on or you resize the terminal. A taller window may show more below your passage. Shrink it again to see the same passage. `PgDn · newer` means there is more below. If an agent shortens or withdraws a reply and you find yourself at the end, `PgDn · follow` means the screen is still holding your place. Scroll down to the end or send a message to follow new output again.
 
@@ -174,7 +176,7 @@ In the line-by-line chat, Telmoni's questions and notes are bold, and so is the 
 | `/usage` | Show the tokens each agent said it used, and what it has left of its context and its plan. |
 | `/help` | List every command. |
 | `/quit`, `/exit` | End the chat. Type it again if an agent doesn't stop. |
-| Ctrl-C | Stop the turn. Press it again to end the chat. |
+| Ctrl-C | Stop the turn, if one is going. In line-by-line chat at a terminal, press again to exit. There is no timeout. Entering a line or starting a new turn resets the warning. |
 | Ctrl-\ | End the chat, also during a turn. Press it again if the chat doesn't end. |
 
 If you add text to a chat command that takes no arguments, Telmoni shows how to use it and sends nothing. For example, `/help topic` stays in the chat. To send an agent its own command of the same name, address it explicitly with `/claude /help topic`.

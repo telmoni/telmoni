@@ -59,6 +59,19 @@ fn body_height(height: usize) -> usize {
 /// scrolling back takes the room of the question for a while.
 const SEEN: usize = 3;
 
+/// What the last row says once Ctrl-C has been pressed, and for how long. It
+/// has to go again: one pressed much later is meant for something else.
+const AGAIN: &str = "Ctrl-C again to exit";
+const AGAIN_FOR: Duration = Duration::from_secs(2);
+
+/// A second press can always get through a slow draw. The time to read the
+/// warning starts only once the terminal has taken the frame that shows it.
+#[derive(Clone, Copy)]
+enum ExitHint {
+    Pending,
+    Until(Instant),
+}
+
 /// What stands before an answer to a question, in place of [`NEXT`].
 const ANSWER: &str = "Answer › ";
 
@@ -161,6 +174,7 @@ struct View {
     response: Input,
     answering: Option<u64>,
     hint: String,
+    ends_next: Option<ExitHint>,
     size: (usize, usize),
     dirty: bool,
 }
@@ -240,12 +254,16 @@ impl Interactive {
         let returned = view.chat_since.is_none() && frame.chat.is_some();
         let question = view.confirmation.is_some() || !view.questions.is_empty();
         let fresh = std::mem::take(&mut view.fresh);
+        let warning = matches!(view.ends_next, Some(ExitHint::Pending));
         if fresh {
             view.shown = None;
         }
         drop(view);
         draw(&frame.rows)?;
         let mut view = self.view();
+        if warning {
+            view.warning_drawn();
+        }
         view.published(frame);
         view.visible = frame.chat.or(view.visible);
         view.question_visible = question;
@@ -261,9 +279,40 @@ impl Interactive {
 
     /// Waits until there is something else to draw.
     pub fn changed(&self) {
-        let view = self.view.lock().expect("interactive display");
-        let wait = self.changed.wait_while(view, |view| !view.dirty);
-        drop(wait.expect("interactive display"));
+        let mut view = self.view.lock().expect("interactive display");
+        while !view.dirty {
+            view = match view.ends_next {
+                None | Some(ExitHint::Pending) => {
+                    self.changed.wait(view).expect("interactive display")
+                }
+                // What the last row says is over by itself.
+                Some(ExitHint::Until(until)) => {
+                    let left = until.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return;
+                    }
+                    let waited = self.changed.wait_timeout(view, left);
+                    waited.expect("interactive display").0
+                }
+            };
+        }
+    }
+
+    pub(crate) fn armed(&self) -> bool {
+        let view = self.view();
+        view.ends_next.is_some() && !view.warning_over()
+    }
+
+    /// Whether Ctrl-C ends the chat, as the last row says. If not, it says so
+    /// now, for a moment or until another key.
+    pub(crate) fn ends_next(&self) -> bool {
+        let mut view = self.view();
+        if view.ends_next.is_some() && !view.warning_over() {
+            return true;
+        }
+        view.ends_next = Some(ExitHint::Pending);
+        view.dirty = true;
+        false
     }
 
     /// Has it drawn again, whether or not anything changed.
@@ -316,6 +365,7 @@ impl Interactive {
         let mut view = self.view();
         view.agent = (id.to_owned(), printable(by));
         view.status = Status::Working;
+        view.ends_next = None;
         view.push(Entry::Asked {
             to: id.to_owned(),
             text: lines(message),
@@ -518,6 +568,7 @@ impl Interactive {
         let mut view = self.view();
         let frame = view.updated(columns, rows)?;
         if self.painter.is_none() {
+            view.warning_drawn();
             view.published(&frame);
         }
         if self.painter.is_none() && frame.chat.is_some() {
@@ -530,17 +581,34 @@ impl Interactive {
 
     /// Submit a message or the response to the selected question.
     pub fn key(&self, key: Key, at: Instant) -> Option<Event> {
+        let mut view = self.view();
+        if !matches!(key, Key::Wide) {
+            view.ends_next = None;
+        }
+        view.dirty = true;
+        if matches!(key, Key::Other) {
+            return None;
+        }
         if matches!(key, Key::Copy) {
+            drop(view);
             self.copy(at);
             return None;
         }
-        let mut view = self.view();
-        view.dirty = true;
         view.key(key, at, self.settle)
     }
 }
 
 impl View {
+    fn warning_drawn(&mut self) {
+        if matches!(self.ends_next, Some(ExitHint::Pending)) {
+            self.ends_next = Some(ExitHint::Until(Instant::now() + AGAIN_FOR));
+        }
+    }
+
+    fn warning_over(&self) -> bool {
+        matches!(self.ends_next, Some(ExitHint::Until(until)) if until <= Instant::now())
+    }
+
     fn retire_proposal(&mut self) {
         if let Some(at) = self.proposal.take() {
             // Discard the content without shifting message and tool indices.
@@ -557,6 +625,10 @@ impl View {
             || self.size.1 != rows
         {
             self.resolve_scroll();
+        }
+        if self.warning_over() {
+            self.ends_next = None;
+            self.dirty = true;
         }
         if self.size != (columns, rows) {
             self.reflow();
@@ -781,8 +853,13 @@ impl View {
 
     fn frame(&mut self, width: usize, height: usize) -> Frame {
         if width < 32 || height < 8 {
+            let mut rows = vec![Row::of(Paint::PLAIN, "Resize terminal (32 x 8)")];
+            if self.ends_next.is_some() {
+                rows.resize(height.saturating_sub(1), Row::default());
+                rows.push(Row::of(Paint::BOLD, AGAIN).cut(width));
+            }
             return Frame {
-                rows: vec![Row::of(Paint::PLAIN, "Resize terminal (32 x 8)")],
+                rows,
                 chat: None,
                 target: None,
             };
@@ -926,6 +1003,9 @@ impl View {
                 "Ctrl-C · stop or exit",
             ],
         };
+        if self.ends_next.is_some() {
+            hint = AGAIN.into();
+        }
         rows.push(self.who.foot(&hint, self.picked.as_ref(), &keys, wide));
         Frame {
             rows,
@@ -1060,6 +1140,11 @@ mod tests {
     fn a_resize_can_never_hide_what_a_person_is_approving() {
         let display = Interactive::new(Duration::ZERO);
         display.frame(24, 7);
+        assert!(!display.ends_next());
+        let small = display.frame(24, 7).unwrap();
+        assert_eq!(small.last().unwrap().to_string(), AGAIN);
+        display.key(Key::Other, Instant::now());
+        assert!(plain(&display.frame(24, 7).unwrap()).contains("Resize terminal"));
         assert!(enter(&display, "yes").is_none());
         display.confirm(Some("Undo these edits?"));
         display.note(&own(&"other output\n".repeat(30)));
@@ -1152,6 +1237,16 @@ mod tests {
             drop(release);
         });
         assert!(matches!(enter(&display, "yes"), Some(Event::Answer(_))));
+
+        let (display, frame, release) = waiting_painter();
+        assert!(!display.ends_next());
+        std::thread::scope(|scope| {
+            scope.spawn(|| display.paint(80, 20).unwrap());
+            assert!(frame().contains(AGAIN));
+            assert!(matches!(display.view().ends_next, Some(ExitHint::Pending)));
+            drop(release);
+        });
+        assert!(matches!(display.view().ends_next, Some(ExitHint::Until(_))));
     }
 
     /// Two agents, the message going to the second.

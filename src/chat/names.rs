@@ -181,7 +181,9 @@ Chat commands
 /quit, /exit        End the chat; asks first while a turn is going
 
 Terminal keys
-Ctrl-C              Stop the turn; press again to end the chat
+Ctrl-C              Stop the turn or cancel a wait. Press again to exit
+                    On screen, press again within two seconds or while still stopping
+                    With --lines, the warning lasts until you enter a line or a turn starts
 Ctrl-D              Close input on an empty line; an active turn can finish
 Shift+Tab           On the interactive screen, pick the working agent's next mode";
 

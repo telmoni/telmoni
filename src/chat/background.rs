@@ -454,6 +454,9 @@ impl Chat<'_> {
                 "(ending {title} with what it has going, and starting it again)"
             ))?;
             self.restart(screen, slot)?;
+            if self.leaving.is_some() {
+                break;
+            }
         }
         Ok(())
     }

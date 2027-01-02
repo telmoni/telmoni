@@ -392,9 +392,14 @@ fn an_agent_no_scan_finds_is_added_by_its_command() {
     support::plant_agent(&bin.join("opencode"), &[]);
     let found = stderr(&sandbox.run(&["chat"], &[("PATH", bin.to_str().unwrap())]));
     assert!(
-        found.contains("telmoni agent add opencode, then"),
+        found.contains("telmoni agent add opencode, then run telmoni chat"),
         "{found}"
     );
+    let path = added_agent(&sandbox, &hello_agent());
+    let cmd = sandbox.command(&[], &[("PATH", &path), ("TELMONI_HOST", "example.invalid")]);
+    let help = typed_to(cmd, b"hello\n");
+    assert_eq!(help.status.code(), Some(2), "{help:?}");
+    assert!(stderr(&help).contains("Usage: telmoni") && help.stdout.is_empty());
 }
 
 #[test]
@@ -539,7 +544,7 @@ fn a_chat_is_kept_reopened_and_forgotten() {
     let none = sandbox.run(&["resume"], &[]);
     assert_eq!(
         stdout(&none),
-        "No chats held in this folder yet: telmoni starts one\n"
+        "No chats held in this folder yet: telmoni chat starts one\n"
     );
 }
 
@@ -1378,7 +1383,7 @@ fn an_agent_that_does_not_say_what_it_offers_is_not_waited_for_past_an_interrupt
         Step::UntilInputCloses,
     ];
     another_agent(&sandbox, &path, "mute", &mute);
-    let begin = "export TERM=xterm; /bin/stty cols 1000";
+    let begin = "export TERM=xterm; /bin/stty rows 24 cols 1000";
     let mut chat = at_a_terminal_after(&sandbox, &path, begin, "chat --lines");
     let mut keys = chat.stdin.take().unwrap();
     let screen = chat.stdout.take().unwrap();
@@ -1407,6 +1412,30 @@ fn an_agent_that_does_not_say_what_it_offers_is_not_waited_for_past_an_interrupt
     }
     let ended = ended_within(&mut chat, Duration::from_secs(8));
     assert_eq!(ended.and_then(|status| status.code()), Some(0), "{shown}");
+
+    // A wait behind a cancelled turn cannot take the promised exit key.
+    let mut first = opening();
+    first.extend([
+        expect("session/prompt"),
+        chunk("Running"),
+        expect("session/cancel"),
+        done(3, "cancelled"),
+        Step::UntilInputCloses,
+    ]);
+    support::plant_agent(&sandbox.root.join("bin/opencode"), &first);
+    support::plant_agent(&sandbox.root.join("mute"), &[Step::UntilInputCloses]);
+    for (cmd, waiting) in [
+        ("/model\n", "asking your other agents"),
+        ("@mute hi\n", "starting mute"),
+    ] {
+        let mut chat = Shown::new(&sandbox, &path, "");
+        chat.until(&["Fake 1.0"]);
+        chat.press("go\n", &["Running"]);
+        chat.press(cmd, &["held until this turn ends"]);
+        chat.press("\x03", &["Ctrl-C again to exit", waiting]);
+        chat.press("\x03", &[]);
+        assert!(ended_within(&mut chat.chat, PATIENCE).is_some_and(|s| s.success()));
+    }
 }
 
 // A copy of the chat that an earlier version left can hold more than its agent
@@ -2535,20 +2564,70 @@ fn the_interactive_screen_answers_by_id_and_restores_the_terminal() {
     read_until(screen, "Finished both.");
     keys.write_all(b"stop me\n").unwrap();
     read_until(screen, "Waiting to stop.");
+    let again = "Ctrl-C again to exit";
     keys.write_all(b"\x03").unwrap();
-    read_until(screen, "(stopped)");
-    keys.write_all(b"/quit\n").unwrap();
+    drawn_until(screen, &["(stopped)", again]);
+    // It is over by itself, and with any key. The draft stays.
+    drawn_until(screen, &["Enter · send"]);
+    for (key, shown) in [
+        ("h", "› h"),
+        ("\x19", "Enter · send"),
+        ("\x0c", "Enter · send"),
+        ("\x1b", "Enter · send"),
+        ("\x0f", "Ctrl-O back"),
+        ("\x0f", "› h"),
+        ("\x07", "Ctrl-G back"),
+        ("\x07", "› h"),
+    ] {
+        keys.write_all(b"\x03").unwrap();
+        drawn_until(screen, &[again]);
+        keys.write_all(key.as_bytes()).unwrap();
+        drawn_until(screen, &[shown]);
+    }
+    keys.write_all(b"\x03").unwrap();
+    drawn_until(screen, &[again]);
+    keys.write_all(b"\x03").unwrap();
     restored(chat);
 
     let mut reopened = opening();
     reopened.push(Step::UntilInputCloses);
     support::plant_agent(&sandbox.root.join("bin/opencode"), &reopened);
-    let mut chat = start(&format!("resume {}", sandbox.held()));
+    let id = sandbox.held();
+    let mut chat = start(&format!("resume {id}"));
     let mut keys = chat.stdin.take().unwrap();
     let screen = chat.stdout.as_ref().unwrap();
     read_until(screen, "Finished both.");
     keys.write_all(b"\x04").unwrap();
     restored(chat);
+
+    let begin = "export TERM=xterm; /bin/stty rows 24 cols 92";
+    let mut lines = at_a_terminal_after(&sandbox, &path, begin, &format!("resume {id} --lines"));
+    let screen = lines.stdout.as_ref().unwrap();
+    let shown = read_until(screen, "Finished both.") + &read_until(screen, "> ");
+    assert!(!shown.contains("\x1b[?1049h"), "{shown:?}");
+    lines.stdin.as_mut().unwrap().write_all(b"/quit\n").unwrap();
+    assert!(output_of(lines).status.success());
+
+    // The provider forced this stop. The person hasn't pressed Ctrl-C yet.
+    configure_review(&sandbox, "opencode", "locked");
+    let mut agent = support::opening_offering(provider_modes("locked"));
+    agent.extend([
+        expect("session/prompt"),
+        support::update(
+            "config_option_update",
+            json!({"configOptions":provider_modes("usual")}),
+        ),
+        expect("session/cancel"),
+        Step::UntilInputCloses,
+    ]);
+    support::plant_agent(&sandbox.root.join("bin/opencode"), &agent);
+    let mut chat = Shown::new(&sandbox, &path, "");
+    chat.until(&["Fake 1.0"]);
+    chat.press("/reviewer look\n", &["Answer ›"]);
+    chat.types("yes\n", &["provider review mode lost"]);
+    chat.press("\x03", &[again]);
+    chat.press("\x03", &[]);
+    assert!(ended_within(&mut chat.chat, PATIENCE).is_some_and(|s| s.success()));
 }
 
 // A chat stopped and gone on with, as by Ctrl-Z and `fg`, has the keys again:

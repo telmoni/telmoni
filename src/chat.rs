@@ -93,6 +93,9 @@ pub enum Event {
     Cut,
     /// The person's input ended.
     InputClosed,
+    /// The terminal went away or the program was told to end. No pending
+    /// line may be sent, even if a wait would consume an ordinary interrupt.
+    Gone,
     /// The person asked to stop: the turn first, then the chat.
     Interrupt,
 }
@@ -289,7 +292,10 @@ fn run_chat(
     // ⚠ Before an agent can read them: an earlier version kept more in them, and
     // the chat can have ended between an exclusion and its copies.
     chat.copies_anew(&mut screen)?;
-    let (seat, began) = chat.seated(Some(first), 0, chat.place.first)?;
+    let (seat, began) = match chat.seated(&mut screen, Some(first), 0, chat.place.first) {
+        Err(_) if chat.leaving.is_some() => return Ok(()),
+        opened => opened?,
+    };
     chat.current = seat.slot;
     let heading = format!("{} {}", seat.title, seat.version);
     chat.seats.push(seat);
@@ -348,9 +354,6 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Output<'_, '_>, turn: &mut Option<Turn
     let mut prompted = false;
     // What is only drawn leaves the names a line can start with as told.
     let mut names_stand = false;
-    // Whether the turn ended with what was taken last, and since when the
-    // prompt that says so can be read.
-    let (mut going, mut rests) = (false, None);
     loop {
         chat.may_end(screen, turn)?;
         if let Some(why) = chat.record.unwritten.take() {
@@ -382,6 +385,9 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Output<'_, '_>, turn: &mut Option<Turn
             chat.rests();
             chat.hear_deferred(screen, false)?;
             chat.renew(screen)?;
+            if chat.leaving.is_some() {
+                return Ok(());
+            }
             match chat.next_line() {
                 Some(line) => {
                     // What an idle agent sent late may have left a line open.
@@ -397,13 +403,9 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Output<'_, '_>, turn: &mut Option<Turn
                         screen.prompt(asked.map(Asked::waits_for))?;
                     }
                     prompted = true;
-                    if std::mem::take(&mut going) {
-                        rests = Some(Instant::now());
-                    }
                 }
             }
         }
-        going |= turn.is_some();
         let line = match chat.next_event(screen, turn.is_some())? {
             Event::Line(text) => Line { text, at: None },
             Event::Typed(text, at) => Line { text, at: Some(at) },
@@ -418,6 +420,7 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Output<'_, '_>, turn: &mut Option<Turn
                 screen.aside(CUT)?;
                 continue;
             }
+            Event::Gone => return Ok(()),
             Event::InputClosed => {
                 chat.input_closed = true;
                 if let Some(turn) = turn.as_mut() {
@@ -426,14 +429,16 @@ fn hold(chat: &mut Chat<'_>, screen: &mut Output<'_, '_>, turn: &mut Option<Turn
                 continue;
             }
             Event::Interrupt => match turn.as_mut() {
-                Some(turn) if !turn.cancelling => {
+                Some(turn) if !turn.interrupted => {
                     chat.stops(screen, turn)?;
                     continue;
                 }
-                // ⚠ Pressed to stop the turn: it ended as the key went down.
-                None if rests.take().is_some_and(|since| !screen.read(since)) => {
-                    prompted = false;
-                    screen.aside("(this turn has ended; interrupt again to end the chat)")?;
+                // ⚠ It may be meant for a turn that ended as the key went down:
+                // only one pressed after the person was told ends the chat.
+                None if !screen.interrupt()? => {
+                    if screen.live.is_none() {
+                        prompted = false;
+                    }
                     continue;
                 }
                 _ => return Ok(()),
@@ -471,7 +476,7 @@ struct Chat<'a> {
     /// The choices last listed with numbers to pick by, and the slot of the
     /// agent they are of: its models, and behind `true` its modes.
     listed: BTreeMap<bool, (usize, Vec<String>)>,
-    /// Whether the first agent has opened a session.
+    /// Whether a wait can be cancelled and leave a working session.
     opened: bool,
     /// What each agent has said of its use, in the order they first did.
     used: Vec<Use>,
@@ -843,12 +848,12 @@ impl Chat<'_> {
     /// What to take next, waited for where nothing has come. ⚠ In a turn an
     /// interrupt is taken before all that came ahead of it: an agent can send
     /// more than is drawn in any time a person waits.
-    fn next_event(&mut self, screen: &Output<'_, '_>, in_turn: bool) -> Result<Event> {
+    fn next_event(&mut self, screen: &mut Output<'_, '_>, in_turn: bool) -> Result<Event> {
         self.shows(screen);
         // What an agent said after its turn can get a number between turns.
         self.replies(screen);
-        while in_turn && let Ok(event) = self.events.try_recv() {
-            if matches!(event, Event::Interrupt) {
+        while in_turn && let Ok(event) = self.receive(screen, Duration::ZERO) {
+            if matches!(event, Event::Interrupt | Event::Gone) {
                 return Ok(event);
             }
             self.deferred.push_back(event);
@@ -864,13 +869,8 @@ impl Chat<'_> {
                     && (self.folder.is_held()
                         || self.folder.is_wanted()
                         || screen.live.is_some() && self.place.folders.is_some());
-                let next = if looks {
-                    self.events.recv_timeout(folder::LOOK)
-                } else {
-                    let next = self.events.recv();
-                    next.map_err(|_| RecvTimeoutError::Disconnected)
-                };
-                match next {
+                let timeout = if looks { folder::LOOK } else { Duration::MAX };
+                match self.receive(screen, timeout) {
                     Ok(event) => return Ok(event),
                     Err(RecvTimeoutError::Timeout) => {
                         self.rests();
@@ -882,13 +882,73 @@ impl Chat<'_> {
         }
     }
 
+    /// A wait can end on its own just as the terminal goes away. Check what
+    /// came before starting more work, keeping ordinary input in order.
+    fn shutting_down(&mut self, screen: &mut Output<'_, '_>) -> bool {
+        if matches!(self.leaving, Some(Leaving::Now)) {
+            return true;
+        }
+        while let Ok(event) = self.receive(screen, Duration::ZERO) {
+            if matches!(event, Event::Gone) || matches!(event, Event::Interrupt) && screen.armed() {
+                self.leaving = Some(Leaving::Now);
+                return true;
+            }
+            if matches!(event, Event::Interrupt) {
+                self.deferred.push_front(event);
+            } else {
+                self.deferred.push_back(event);
+            }
+        }
+        false
+    }
+
+    /// An interrupt can already have arrived while the previous wait was
+    /// unwinding. It must not wait behind a second folder lock or agent.
+    fn wait_event(
+        &mut self,
+        screen: &mut Output<'_, '_>,
+        left: Duration,
+    ) -> Result<Event, RecvTimeoutError> {
+        if matches!(self.leaving, Some(Leaving::Now)) {
+            return Ok(Event::Gone);
+        }
+        if matches!(self.deferred.front(), Some(Event::Interrupt)) {
+            self.deferred.pop_front();
+            return Ok(Event::Interrupt);
+        }
+        self.receive(screen, left)
+    }
+
+    /// A line resets the warning when it arrives. Doing it again when a
+    /// queued line is taken would forget a Ctrl-C pressed after that line.
+    fn receive(
+        &self,
+        screen: &mut Output<'_, '_>,
+        left: Duration,
+    ) -> Result<Event, RecvTimeoutError> {
+        let event = self.events.recv_timeout(left)?;
+        if matches!(event, Event::Typed(..) | Event::Line(_) | Event::Cut) {
+            screen.stays();
+        }
+        Ok(event)
+    }
+
+    /// The first session, or a replacement for the only working agent, is
+    /// needed for the chat to stay open.
+    fn stop_wait(&mut self, screen: &mut Output<'_, '_>) -> Result<bool> {
+        if screen.interrupt()? {
+            self.leaving = Some(Leaving::Now);
+        }
+        Ok(self.opened || self.leaving.is_some())
+    }
+
     /// Takes what the agents have sent by now, before a message goes to the
     /// one in `slot`: that rests on it, and it is no part of the answer.
     /// What the person typed keeps its turn. Whether that agent is still
     /// there: if not, that nothing was sent has been said.
     fn hear_out(&mut self, screen: &mut Output<'_, '_>, slot: usize) -> Result<bool> {
-        while let Ok(event) = self.events.try_recv() {
-            self.deferred.push_back(event);
+        if self.shutting_down(screen) {
+            return Ok(false);
         }
         // Left so where the chat ends over it: that message is not sent.
         self.bound = Some(slot);
@@ -1001,8 +1061,9 @@ impl Chat<'_> {
         if let Some((name, _)) = addressed(line)
             && !self.is_theirs(name)
             && self.matching(name).is_empty()
+            && !self.hear_commands(screen, self.current)?
         {
-            self.hear_commands(screen, self.current)?;
+            return Ok(None);
         }
         if let Some((name, message)) = addressed(line)
             && !self.is_theirs(name)

@@ -150,17 +150,19 @@ fn server_named(host: Option<OsString>) -> Option<Origin> {
 
 fn main() -> ExitCode {
     let Cli { host, command } = Cli::parse();
-    let command = command.unwrap_or_else(|| {
-        // A script that forgets the command must not wait in a chat.
-        if !terminal::supported() {
-            let help = Cli::command().arg_required_else_help(true);
-            help.get_matches_from(["telmoni"]);
-        }
-        Command::Chat {
+    let command = match command {
+        Some(command) => command,
+        None if terminal::supported() => Command::Chat {
             lines: false,
             agent: None,
+        },
+        // A script that forgets the command must never send its input to an
+        // agent. Clap counts TELMONI_HOST as an argument even in a bare call.
+        None => {
+            eprintln!("{}", Cli::command().render_help());
+            return ExitCode::from(2);
         }
-    });
+    };
     let host = || server_named(host);
     let done = match command {
         Command::Keep { agent } => {

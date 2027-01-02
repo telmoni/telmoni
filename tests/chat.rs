@@ -447,7 +447,7 @@ fn a_permission_request_waits_for_an_answer() {
 
 // An interrupt during a turn cancels it and refuses the permission it was
 // waiting on; the turn ends when the agent says so, and a second interrupt
-// ends the chat.
+// ends the chat, which one alone never does.
 #[test]
 fn an_interrupt_stops_the_turn_then_the_chat() {
     let mut steps = opening();
@@ -474,6 +474,54 @@ fn an_interrupt_stops_the_turn_then_the_chat() {
         "Fake 1.0\nworking\n? Fake asks permission: \"Run tests\"\n  (it said no more of what this does)\n  1) Allow\n  2) Always allow\n  3) Reject\n\
          (stopping this turn; interrupt again to end the chat)\n(stopped)\n"
     );
+
+    // With no turn the first only says so, and again once the person went on.
+    let again = "(interrupt again to end the chat)\n> ";
+    let mut steps = opening();
+    steps.push(Step::UntilInputCloses);
+    let (held, _, hints) = chat_at_a_terminal(
+        steps,
+        vec![],
+        vec![],
+        Some(vec![
+            ("> ", vec![Event::Interrupt]),
+            (again, vec![line("/usage")]),
+            ("> ", vec![Event::Interrupt]),
+            (again, vec![Event::Cut]),
+            ("> ", vec![Event::Interrupt]),
+            (again, vec![Event::Interrupt]),
+        ]),
+    );
+    held.unwrap();
+    assert_eq!(hints.matches(again).count(), 3, "{hints}");
+
+    let (held, _, hints) = chat_at_a_terminal(
+        vec![Step::UntilInputCloses],
+        vec![
+            Event::Interrupt,
+            line("/usage"),
+            Event::Interrupt,
+            Event::Interrupt,
+        ],
+        vec![],
+        Some(vec![]),
+    );
+    held.unwrap();
+    assert_eq!(hints.matches("interrupt again").count(), 2, "{hints}");
+
+    // The permission closes after the agent has answered but before any
+    // updates just behind its answer have been drawn.
+    let (held, _, hints) = chat_at_a_terminal(
+        on_go([permission("late", "Test")]),
+        vec![line("go")],
+        vec![],
+        Some(vec![(
+            "turn ended before your answer)",
+            vec![Event::Interrupt, Event::InputClosed],
+        )]),
+    );
+    held.unwrap();
+    assert!(hints.contains("interrupt again"), "{hints}");
 }
 
 // With the person's input already ended, what the agent asks is refused
@@ -1799,6 +1847,19 @@ fn a_command_advertised_just_after_session_new_is_known_on_the_first_line() {
     let (result, drawn) = chat(steps, typed, vec![]);
     result.unwrap();
     assert_eq!(drawn, "Fake 1.0\ncommand received\n");
+
+    // One given up meanwhile is not dropped without a word.
+    let (result, _, hints) = chat_at_a_terminal(
+        idle("Fake"),
+        vec![],
+        vec![],
+        Some(vec![(
+            "> ",
+            vec![line("/summarize it"), Event::Interrupt, Event::InputClosed],
+        )]),
+    );
+    result.unwrap();
+    assert!(hints.contains("nothing was sent"), "{hints}");
 }
 
 // What an agent says while it answers is drawn without the names being told
@@ -2059,6 +2120,27 @@ fn quit_again_ends_a_chat_whose_agent_will_not_stop() {
         drawn, "Fake 1.0\nworking\n(this turn did not finish: the chat was ended)\n",
         "{hints}"
     );
+
+    // Interrupting the question is not the same as answering "stop".
+    let mut steps = opening();
+    steps.extend([
+        prompt("one"),
+        chunk("working"),
+        expect("session/cancel"),
+        done(3, "cancelled"),
+        Step::UntilInputCloses,
+    ]);
+    let (held, _, hints) = chat_at_a_terminal(
+        steps,
+        vec![line("one")],
+        vec![("working", vec![line("/quit")])],
+        Some(vec![
+            ("Still going", vec![Event::Interrupt]),
+            ("> ", vec![Event::Interrupt]),
+        ]),
+    );
+    held.unwrap();
+    assert!(hints.ends_with("> "), "{hints}");
 }
 
 // `/usage` says what each agent said it used in the chat, how full its

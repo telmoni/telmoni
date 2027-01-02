@@ -88,7 +88,7 @@ pub fn resume(chat: Option<String>, agent: Option<&String>, screen: bool) -> Res
         let listed = held_here(&dir, &edge.cwd);
         if listed.is_empty() {
             tell(format_args!(
-                "No chats held in this folder yet: telmoni starts one"
+                "No chats held in this folder yet: telmoni chat starts one"
             ))?;
             return Ok(());
         }
@@ -348,7 +348,7 @@ fn no_agent(found: &[Agent]) -> String {
     match ids.first() {
         Some(first) => format!(
             "no agent to chat with yet. Found on this machine: {}. Add one, such as with \
-             telmoni agent add {first}, then run telmoni again",
+             telmoni agent add {first}, then run telmoni chat",
             ids.join(", ")
         ),
         None => "no agent to chat with yet, and none found on this machine: telmoni agent \
@@ -623,11 +623,12 @@ fn typed_lines(typed: Sender<Event>, at_terminal: bool) {
         };
         // ⚠ With the terminal goes whoever could press Ctrl-C: a turn is not
         // waited for.
-        if at_terminal && gone {
-            let _ = typed.send(Event::Interrupt);
-            let _ = typed.send(Event::Interrupt);
-        }
-        let _ = typed.send(Event::InputClosed);
+        let end = if at_terminal && gone {
+            Event::Gone
+        } else {
+            Event::InputClosed
+        };
+        let _ = typed.send(end);
     });
 }
 
@@ -682,9 +683,7 @@ fn interrupts(chat: &Sender<Event>) -> Result<()> {
                 Ok(_) => break,
             }
         }
-        for event in [Event::Interrupt, Event::Interrupt, Event::InputClosed] {
-            let _ = chat.send(event);
-        }
+        let _ = chat.send(Event::Gone);
         // ⚠ A chat can be held up by a reader that has stopped reading it:
         // it ends all the same, and its agents with it.
         std::thread::spawn(|| {

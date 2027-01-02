@@ -79,6 +79,8 @@ pub(super) struct Output<'a, 'b> {
     speaking: bool,
     /// What ended in the background meanwhile, drawn once that is said.
     later: String,
+    /// Whether the person was told that another interrupt ends the chat.
+    ends_next: bool,
 }
 
 /// An agent, and its session: what an id is known by beside itself.
@@ -113,7 +115,35 @@ impl<'a, 'b> Output<'a, 'b> {
             in_turn: false,
             speaking: false,
             later: String::new(),
+            ends_next: false,
         }
+    }
+
+    pub(super) fn armed(&self) -> bool {
+        self.live.map_or(self.ends_next, Interactive::armed)
+    }
+
+    /// Whether an interrupt ends the chat, as the person was told before it.
+    /// From here on they are. Where there is no person, nobody is to be told.
+    pub(super) fn ends_next(&mut self) -> bool {
+        match self.live {
+            Some(live) => live.ends_next(),
+            None => std::mem::replace(&mut self.ends_next, true) || self.terminal.is_none(),
+        }
+    }
+
+    /// An interrupt outside a running turn. A stopped turn has its own notice.
+    pub(super) fn interrupt(&mut self) -> Result<bool> {
+        let exit = self.ends_next();
+        if !exit && self.live.is_none() {
+            self.aside("(interrupt again to end the chat)")?;
+        }
+        Ok(exit)
+    }
+
+    /// The person goes on, or a turn does: an interrupt is for that again.
+    pub(super) fn stays(&mut self) {
+        self.ends_next = false;
     }
 
     /// What is told the names a line can start with, if anything is.
@@ -181,12 +211,6 @@ impl<'a, 'b> Output<'a, 'b> {
         let settle = self.terminal.as_ref().map(|at| at.settle);
         line.at
             .is_none_or(|at| at >= since + settle.unwrap_or_default())
-    }
-
-    /// Whether what was shown at `since` can have been read by now.
-    pub(super) fn read(&self, since: Instant) -> bool {
-        let settle = self.terminal.as_ref().map(|at| at.settle);
-        since.elapsed() >= settle.unwrap_or_default()
     }
 
     /// What `line` is to the question shown since `shown`, saying so where
@@ -349,6 +373,7 @@ impl<'a, 'b> Output<'a, 'b> {
     /// The turn of `source` begins: what it said before is done with.
     pub(super) fn begin_turn(&mut self, source: &Source) {
         self.in_turn = true;
+        self.stays();
         if let Some(said) = self.messages.get_mut(&whose(source)) {
             said.begins();
         }

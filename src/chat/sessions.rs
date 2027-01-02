@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use super::output::Output;
 use super::record::Record;
 use super::seats::{Gone, Seat, Seen, Standing, Unheard, new_session};
 use super::{Chat, Event, UPDATE};
@@ -248,6 +249,7 @@ impl Chat<'_> {
     /// time, and the chat could not be reopened with it.
     pub(super) fn seated(
         &mut self,
+        screen: &mut Output<'_, '_>,
         started: Option<Process>,
         slot: usize,
         id: &str,
@@ -260,12 +262,12 @@ impl Chat<'_> {
             }
         };
         let had = self.record.sessions.of(id).is_some();
-        match self.open(agent, slot, id.to_owned()) {
+        match self.open(screen, agent, slot, id.to_owned()) {
             Err(why) if why.is::<Gone>() && had && self.record.sessions.of(id).is_none() => {
                 let slot = self.next_slot;
                 self.next_slot += 1;
                 let agent = (self.place.start)(id, slot)?;
-                let (seat, _) = self.open(agent, slot, id.to_owned())?;
+                let (seat, _) = self.open(screen, agent, slot, id.to_owned())?;
                 Ok((seat, Began::Instead("the agent stopped".to_owned())))
             }
             opened => opened,
@@ -277,6 +279,7 @@ impl Chat<'_> {
     /// answered then, and how that session stands to the chat.
     pub(super) fn again(
         &mut self,
+        screen: &mut Output<'_, '_>,
         agent: &mut Process,
         slot: usize,
         id: &str,
@@ -292,7 +295,7 @@ impl Chat<'_> {
         };
         let mut params = new_session(self.place.cwd);
         params["sessionId"] = json!(kept.session);
-        let answer = self.answer(agent, slot, how.method(), params);
+        let answer = self.answer(screen, agent, slot, how.method(), params);
         // ⚠ What it told of one it then did not open is of no session here, and
         // the next can have the same name.
         match &answer {

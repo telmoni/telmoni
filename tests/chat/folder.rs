@@ -96,6 +96,34 @@ fn a_message_waits_until_the_folder_is_free() {
     assert_eq!(seen["processes"].as_array().unwrap().len(), 1);
     let left = std::fs::read_dir(checkout.0.join("folders")).unwrap();
     assert_eq!(left.count(), 0);
+
+    // Losing the terminal or pressing Ctrl-C twice discards the line
+    // behind this wait, even if the folder becomes free meanwhile.
+    for lost in [true, false] {
+        let checkout = Checkout::new();
+        let other = hold(&checkout);
+        let came = between(
+            &checkout,
+            vec![vec![]],
+            vec![],
+            vec![
+                typing("> ", "first"),
+                then(STOPS, || {
+                    if lost {
+                        other.unlock().unwrap();
+                        vec![line("queued"), Event::Gone]
+                    } else {
+                        vec![line("queued"), Event::Interrupt, Event::Interrupt]
+                    }
+                }),
+            ],
+        );
+        assert!(
+            came.fake.is_empty() && !came.record.contains("queued"),
+            "{:?}",
+            came.fake
+        );
+    }
 }
 
 // What a chat that was cut short had started is waited for, as it can still

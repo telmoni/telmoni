@@ -4,7 +4,7 @@
 use std::time::Instant;
 
 use super::transcript::{Block, Entry, Part, Passage, Place};
-use super::{Frame, Interactive, Key, Paint, Row, View, body_height};
+use super::{AGAIN, Frame, Interactive, Key, Paint, Row, View, body_height};
 
 const LIMIT: usize = 64 * 1024;
 
@@ -278,7 +278,9 @@ impl View {
             "Ctrl-O back   ←/→ jump   Space open/close   Tab part   Ctrl-Y copy   PgUp/PgDn read";
         rows.push(Row::of(Paint::BOLD, keys).cut(wide));
         rows.extend(rule);
-        let label = if self.feedback.is_empty() {
+        let label = if self.ends_next.is_some() {
+            AGAIN.to_owned()
+        } else if self.feedback.is_empty() {
             self.label(item)
         } else {
             self.feedback.to_owned()
